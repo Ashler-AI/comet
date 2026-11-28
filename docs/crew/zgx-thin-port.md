@@ -1155,6 +1155,13 @@ reused their sessions on `harness`, as designed.
   values name `scaffold-user-github-pats`, and the deploy script admits that one
   read-only volume. The Secret's `defaultMode: 0400` reads as 400 in the script's YAML
   1.2 parser and as 0o400 in Kubernetes.
+
+  harness-zgx revision 11 (Ready 21:52Z) runs on staging's base `8ab360cb` (source
+  `4e70a8e0`, which has #17395–#17403). It was rolled after the 21:25 alert round, also
+  done on attempt 1 there (10 of 10). The roll brought back the two sessions the 04:02Z
+  roll had stranded, and the rest were cleanly paused. A fresh Board lead task
+  (`bt_6c93yzhysv`, session `rcs_4c3d422e…`) logged `github_credential source=user_pat`,
+  was ready in 5.2 s, and was done on attempt 1.
 - Board tasks on Antigravity won't run there: managed Antigravity isn't ported.
 - Not checked: a web-UI session. The staging web app needs the owner's Google sign-in.
 - harness-zgx's 04:02Z roll cut 5 of 6 shutdown saves (grace 120 s), and the new pod
