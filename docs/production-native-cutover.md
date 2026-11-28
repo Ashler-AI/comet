@@ -1,7 +1,7 @@
 # Native Crew production cutover
 
 Production desktop and production Scaffold run native Crew against `crew.internal.ashler.com`:
-the release channels carry 0.2.159 (since 2026-11-28) and Scaffold's E2B template 0.2.152.
+the release channels carry 0.2.160 (since 2026-11-28) and Scaffold's E2B template 0.2.152.
 Before the cutover, production ran legacy Crew 0.1.156
 (`scaffold.comet-runtime.v1`) on the legacy Edge Worker `ashler-comet-edge-production` at
 `comet.internal.ashler.com`, which keeps serving legacy sessions until step 7 retires it.
@@ -314,5 +314,22 @@ Scaffold's primary pins in ashler-platform are now 0.2.159 / `32d10d33…`, whic
 primary build bakes in. The E2B template still carries 0.2.152, which is compatible.
 
 After this promotion, `comet-release-production` no longer requires a reviewer.
+
+## 2026-11-28: 0.2.160 on the production channels
+
+0.2.160 is `main` at `5ef00dba` (#251). It adds #250. When a credential refresh lands during
+Agent Auth authority issuance, the engine now issues once more for the same principal. Before,
+it failed the turn. On a resumed Scaffold host the engine refreshes its device token about a
+second after start, so the first turn after a resume was often rejected with `credential_changed`.
+
+| Time (UTC) | Step |
+| --- | --- |
+| 11-28 05:14 | Staging release (run 46109452743). |
+| 11-28 21:01 | Production promotion (run 46188898686), reusing that candidate with `scaffold_runtime_deployment=unchanged`: `desktop` and `scaffold` channels moved from 0.2.159 to 0.2.160. |
+
+- **Staging:** the Board ran four resumes on a 0.2.160 harness, and every first turn applied. On
+  0.2.159, three of four were rejected with `credential_changed`.
+- **Production desktop:** `comet update --check` reported `0.2.148 → 0.2.160 available`.
+- **Scaffold:** the primary pins moved to 0.2.160 / `9debafbf…`. The E2B template still carries 0.2.152.
 
 Remaining: retire the legacy Worker (step 7) after the last legacy session stops.
