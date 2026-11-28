@@ -1143,14 +1143,18 @@ payloads with `messageId`, `WatchDocMessages`' full-reset frames, `WatchSessions
 `rcs_d402c24a…` came up in harness-zgx: Crew host enrolled, ready 6.2 s, first save 9 s,
 an OMP turn saved at 04:25:54. The task was done on attempt 1, correct, 52 s end to end.
 
+**The day after.** From the flip to 17:25Z, nine real #alerts-triage rounds (Forge's
+hourly audit, on staging and production alerts) ran on the new Crew in fresh
+harness-zgx sessions, and each was done on attempt 1 with its RCA. Thread follow-ups
+reused their sessions on `harness`, as designed.
+
 **Open or different:**
-- On harness-zgx, git uses the GitHub App (`github_credential source=github_app`), not
-  the requester's token. The release mounts no users' PATs (`0e1405d4b`), and its deploy
-  script refuses secret mounts. While the lane is on, a Board round that starts a new
-  session and does code work commits, pushes and opens PRs as the App. That covers an
-  #alerts-triage fix after "approve" that can't reuse its old session, a Forge lead
-  task, and a #cz-test round. Reviews still gate merges. Mounting
-  `scaffold-user-github-pats` there is the owner's call.
+- On harness-zgx, git used the GitHub App (`github_credential source=github_app`), not
+  the requester's token, because the release mounted no users' PATs (`0e1405d4b`). The
+  owner chose to mount them as scaffold-harness does (task branch `fa3f2a216`). The
+  values name `scaffold-user-github-pats`, and the deploy script admits that one
+  read-only volume. The Secret's `defaultMode: 0400` reads as 400 in the script's YAML
+  1.2 parser and as 0o400 in Kubernetes.
 - Board tasks on Antigravity won't run there: managed Antigravity isn't ported.
 - Not checked: a web-UI session. The staging web app needs the owner's Google sign-in.
 - harness-zgx's 04:02Z roll cut 5 of 6 shutdown saves (grace 120 s), and the new pod
