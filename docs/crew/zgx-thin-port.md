@@ -1175,7 +1175,9 @@ reused their sessions on `harness`, as designed.
   - Sessions paused before the fix stay "ready" in D1 until their next pause.
 - harness-zgx revision 12 (Ready 2026-11-29 17:59Z) runs on staging's base `fb182f96`
   (source `a075c86d`). There, git to the session's own repository uses the App token with
-  `workflows:write` (#17510/#17514/#17524), so sessions log `pushSource=github_app`.
+  `workflows:write` (#17510/#17514/#17524), so sessions log `pushSource=github_app`. A
+  Board lead task cold-resumed a session there (epoch 5, ready in 23.9 s) and pushed, then
+  deleted, a `.github/workflows` change as `ashler-scaffold[bot]`, done on attempt 1.
 - Board tasks on Antigravity won't run there: managed Antigravity isn't ported.
 - Not checked: a web-UI session. The staging web app needs the owner's Google sign-in.
 - harness-zgx's 04:02Z roll cut 5 of 6 shutdown saves (grace 120 s), and the new pod
