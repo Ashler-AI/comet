@@ -1162,6 +1162,20 @@ reused their sessions on `harness`, as designed.
   roll had stranded, and the rest were cleanly paused. A fresh Board lead task
   (`bt_6c93yzhysv`, session `rcs_4c3d422e…`) logged `github_credential source=user_pat`,
   was ready in 5.2 s, and was done on attempt 1.
+- The agent view of a harness-zgx session failed (the owner, 11-28): it went to
+  `/_scaffold/sandbox/attach/opencode/<id>/`, which the gateway sends to the E2B provider.
+  The Worker served a session's crew-web through its harness node, and committed a pause
+  on its completion, only for region `harness`. So the Board's pauses of harness-zgx
+  sessions never reached D1 either. Each thread follow-up then failed its first attempt
+  (`mkdir failed: sandbox_not_running`) and retried in a new session.
+  - Fixed by Platform `scaffold-staging` `e1d4571f` (`harnessRegion()`, tests for the pause
+    commit and the crew-web proxy).
+  - The Board session checked it end to end: a stale session's follow-up recovered, the
+    new session's pause showed in D1, and the next task resumed it on attempt 1.
+  - Sessions paused before the fix stay "ready" in D1 until their next pause.
+- harness-zgx revision 12 (Ready 2026-11-29 17:59Z) runs on staging's base `fb182f96`
+  (source `a075c86d`). There, git to the session's own repository uses the App token with
+  `workflows:write` (#17510/#17514/#17524), so sessions log `pushSource=github_app`.
 - Board tasks on Antigravity won't run there: managed Antigravity isn't ported.
 - Not checked: a web-UI session. The staging web app needs the owner's Google sign-in.
 - harness-zgx's 04:02Z roll cut 5 of 6 shutdown saves (grace 120 s), and the new pod
