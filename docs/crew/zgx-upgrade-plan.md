@@ -1,0 +1,231 @@
+# Upgrading Crew to zgx in place
+
+*Plan, 2026-11-30. It re-baselines [zgx-migration-evaluation.md](zgx-migration-evaluation.md)
+(2026-11-18) against Crew main `b5621e7af` (0.2.160) and `crew/zgx-thin-port` `0b84ccf7c`,
+from a file-level inventory of the desktop app, the engine and its data, and every external
+client. The thin port's state is in [zgx-thin-port.md](zgx-thin-port.md).*
+
+## Goal
+
+The owner's goal: Crew Staging and production users get the zgx Crew as an ordinary update,
+with nothing to migrate by hand and no feature lost.
+
+Today the zgx Crew can only run beside Crew. It has its own data folder, ports, bundle id, link
+scheme, Edge and update feed, and it refuses Crew's by design (thin port, "Isolation rules").
+So none of a user's chats, devices or devboxes would appear in it.
+
+A transparent update means the zgx build *becomes* Crew:
+- the same identities;
+- the store upgraded in place;
+- the same Edges, serving 0.2.160 and zgx clients in the same rooms during the rollout;
+- delivered by the updater users already run;
+- every client kept working: desktop, iOS, crew-web, Scaffold's runtime and devboxes.
+
+## Order
+
+Each step depends on the one before. The parity work (D and E) can run in parallel with A–C.
+
+| # | Step | Why first | Exit gate |
+| --- | --- | --- | --- |
+| A | Data compatibility in the engine | Nothing else matters if the engine can't open a user's store | A copied 0.2.160 profile opens, nothing is lost, and 0.2.160 still opens it afterwards (rollback) |
+| B | Crew identities in the zgx build | The update must land in the same app and folder | A staging-flavour zgx build runs on `~/.crew-staging`'s copy, on Crew's Edge, and its agents resume their sessions |
+| C | One Edge for both versions | zgx engines must not break 0.2.160 rooms, and vice versa | On a staging copy, mixed 0.2.160/zgx desktops, iOS and sandbox hosts share rooms with no dropped rows or refused batches |
+| D | Engine parity | iOS, devboxes, the Crew CLI and Platform call methods the port lacks | Every method in the RPC table below is answered with Crew's shape |
+| E | Desktop parity | Users must keep every feature | Each feature in the table below passes its acceptance check in the headed app |
+| F | Distribution through Crew's pipeline | Users' installed updater must take it | A 0.2.160 Crew Staging install updates itself to the zgx build from `desktop-staging-manifest.json` |
+| G | Rollout | Staging soak first | Crew Staging dogfood, then production only with the owner's approval |
+
+## A. Data compatibility
+
+Measured blockers:
+1. **The store won't open.** `docs.sqlite3` numbers migrations by position.
+   - Crew 0.2.160 has 10. Its 7–10 are `crew_commands`, `legacy_crew_records`,
+     `crew_directory_state` and `processed_commands.outcome` (Crew `crates/sync/src/store.rs:38-100`).
+   - The port has 12. Its 7–12 are upstream's `chat_inbox`, `held_sends`, `snapshot_deltas`
+     plus two columns, and `row_deltas` (port `crates/sync/src/store.rs:58-158`).
+   - On a Crew store the port skips its own 7–10, then its 11 alters a table that doesn't exist,
+     so the engine fails to start.
+   - Fix: detect history by the tables present, create upstream's missing tables, and keep Crew's
+     tables. A rolled-back 0.2.160 reads `user_version ≥ 10` and skips its own migrations, so
+     Crew's tables must stay as they are.
+2. **The command ledger** moved from `docs.sqlite3`'s `crew_commands` to `crew-commands.sqlite3`.
+   Carry it over: Scaffold command ids, `start-association:` and `original-epoch-start:`
+   receipts, so pending Create and Start commands still reconcile.
+3. **Loro:** Crew uses a patched 1.13.9; the port uses 1.17.1. Prove both read each other's
+   snapshots and updates, and that the patch's ordering fix is in 1.17. If it isn't, re-apply
+   the patch.
+4. **Crew-only document data:**
+   - `commandReceipts` (`acceptedAt` receipts);
+   - annotation containers (`crewAnnotations`, `crewAnnotationCommands`);
+   - the typed chat-row `crew` field.
+
+   The port must read and keep all three.
+5. **Enum values 0.2.160 drops.** 0.2.160 skips a whole registry row it can't decode, so the
+   chat disappears for that user (Crew `crates/doc/src/registry.rs:1137-1147`).
+   - zgx must never write a value 0.2.160 lacks while 0.2.160 clients exist.
+   - The values in question: `HarnessId::Fx` and `Registry(acp.*)`, `AccessMode::Auto`, and
+     `crew.environment.source.lifecycle`.
+   - Make it a test over the shared schema, so a new value fails CI.
+6. **Agents' homes.** The port runs agents with `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` in
+   `<data>/home`, so every existing chat's saved agent session fails to resume. A Crew flavour
+   uses the real home, as 0.2.160 does.
+
+## B. Crew identities
+
+Today:
+
+| | Crew prod | Crew Staging | zgx canary today |
+| --- | --- | --- | --- |
+| Data dir / IPC port | `~/.crew` / 27958 | `~/.crew-staging` / 27957 | `~/.crew-zgx-canary` / 27959 |
+| Bundle id / scheme | `ai.ashler.comet` / `comet` | `ai.ashler.comet.staging` / `comet-staging` | `ai.ashler.crew.zgx-canary` / `crew-zgx-canary` |
+| Executables | `MacOS/comet` + `MacOS/Crew Engine` | same | `MacOS/zeron` + `MacOS/zeron-engine` |
+| launchd / systemd | `ai.ashler.crew.production` / `crew-production.service` | `ai.ashler.crew.staging` / `crew-staging.service` | `sh.zeron.app` / `zeron.service` (upstream's, a bug) |
+| Edge | crew.internal.ashler.com | comet-staging.internal.ashler.com | its own staging Edge |
+| Feed | `desktop-manifest.json` | `desktop-staging-manifest.json` | `desktop-zgx-canary-manifest.json` |
+
+Work:
+- **Channel table.** Add `staging` and `production` flavours to `crates/cli/src/crew.rs` with
+  exactly Crew's values. The refusals stay for the canary and dev flavours, and stay for other
+  channels' folders.
+- **Configuration.** Honour `COMET_*` and `desktop-profile.json` as Crew does, with compiled
+  Edge and Scaffold defaults; `crew-runtime.json` stays optional. Allow Crew's own Edge for its
+  own channel.
+- **Executables.** Ship `MacOS/comet` (the zgx app, printing `comet <version>`) and
+  `MacOS/Crew Engine`. The zgx engine manager learns that name; Crew already accepts both
+  (`crates/engine/src/managed.rs:34`).
+- **Daemon labels.** Use Crew's launchd and systemd labels, which also fixes the port's
+  `sh.zeron.app` collision.
+- **Interface settings.** Carry what maps from the GPUI app (theme, layout, shortcuts) into
+  zgx's own interface folder on first launch.
+
+## C. One Edge for both versions
+
+Base: the port's Edge (upstream 0.3.20 rooms plus Crew's auth front). Add:
+1. **From Crew main's Edge:**
+   - #220: a resumed sandbox host's ops from earlier epochs are dropped, not refused;
+   - the push payload's `userId/projectScope/deploymentId`, which iOS needs to act on a tap;
+   - Crew's deployment wrappers: `staging.ts`, `production.ts`, the `native-v2/` R2 prefix,
+     the `Native*` Durable Object classes and migrations, and the legacy release route.
+2. **The union of both Edges' typed allow-lists:**
+   - registry columns: `spaces.icon`, `chats.childKind/sleepUntil/sleptAt/sleepWokeAt`,
+     `sessions.backgroundTasks/waiting`;
+   - scoped host RPCs: the queue methods, `StopWaiting`, `StopBackgroundTask`.
+3. **Rollback safety.**
+   - The relay layer stays off, so chats stay on `roomGen` 2, which crew-web needs.
+   - Run `CHAT_ROOM_WRITE_THROUGH=1` and `REGISTRY_ROOM_WRITE_THROUGH=1` while rollback to
+     0.2.160's Edge is possible.
+4. **Large-checkpoint and attachment routes** (`checkpoint-part`, `/blob/:chatId/attachments`),
+   which 0.2.160 never calls.
+5. **Verification.** Before any zgx client connects, deploy to a staging copy (its own Worker
+   and storage, like `crew-zgx-edge-staging`) and run 0.2.160 desktops, iOS and sandbox hosts
+   against it. Then deploy the same build as Crew Staging's Edge.
+
+## D. Engine parity (RPCs the port must answer with Crew's shape)
+
+| Area | Methods | Used by |
+| --- | --- | --- |
+| Crew controller | `crew.status`, `scaffold.control/reconcile/refresh/outcome`, `ResolveCrewSessionLink`, `crew.route.receipt`, `crew.directory.get` | iOS (sandbox launches, links), the desktop's Sandboxes page, the Crew CLI |
+| Handoff | `HandoffSessionToScaffold`, `RecoverSessionHandoffToScaffold` and the SessionOnly variants | Hand off to Scaffold, `comet session handoff` (release.yml runs `--help`) |
+| Peer agents | `SendPeerMessage`, `ReplyPeerMessage`, `WaitPeerReply`, `DeliverPeerMessage`, `ForkSession`, `SearchSessions`, `FindChats`, `RetainSessionSupervision` | `comet session send/reply/wait/fork`, agents' delegation |
+| Annotations | `ListCrewAnnotations`, `ApplyCrewAnnotation` plus the document containers | Desktop, sandbox hosts |
+| Devboxes | `WakeDevice`, the Boat lease, the device row's `devboxProvider/devboxId` | Desktop wake-on-send, devbox hosts |
+| Accounts | `crew.accounts.list/revoke/importLocal/login.*`, relayed account calls | Desktop, iOS |
+| Settings | `Get/SetHarnessAutoUpdate` | Desktop |
+| Compatibility | `WatchChats`/`WatchSessions`/`WatchDevices` with `listDelta` and `includeArchived`; Mutate `deleteDevice` | 0.2.160 desktops talking to a zgx engine |
+| Import/backup | `Import/ExportCrewBackup`, `ImportNativeProfile`, `Verify/PublishImportedCrewSession` | `comet import-backup` and the remaining import tools |
+
+Also needed:
+- **Antigravity:** managed Antigravity through Agent Auth, its shared accounts, and the
+  computer-use MCP.
+- **OMP:** OMP as the default for Scaffold destinations and `COMET_HARNESS`, its supervisor and
+  fork, the Google provider, and the Zeron MCP tools.
+- **Auth:** the rejection fence (an Edge 401 sends the engine back to Scaffold sign-in).
+- **Scaffold runtime:** a `headless` with Crew's devbox flags, and aarch64 Linux archives.
+
+## E. Desktop parity
+
+Missing or partial in the zgx app (✔ = present already):
+
+| Feature | Status | Note |
+| --- | --- | --- |
+| Settings → Sandboxes (existing, resume, apply model/account, new epoch, inspect, stop) | Missing | The port's "Scaffold owns the lifecycle" choice is replaced by parity |
+| Run on Scaffold with Local/Staging/Production database targets | Partial | Local only; also attachments, model change after create, titles |
+| Sandbox session card (owner/project, Manage sandboxes, Web/Tilt) | Partial | |
+| Shared accounts: Antigravity, "Remove copies…", controller gating | Partial | Claude and ChatGPT ✔ |
+| Devices: add devbox, wake Boat/Namespace hosts, wake-on-send, Boat lease | Missing | Rename/remove ✔ |
+| Session handoff to Scaffold; PR "Hand off to an agent" | Missing | |
+| Shared annotations and Settings → Annotations | Missing | Browser element annotations ✔ |
+| Deep links: `comet(-staging)://session/…`, `scaffold/…`, "Open in Crew" from crew-web | Missing | `open/chat` ✔ |
+| Local → synced import prompt, backups | Missing | |
+| Crew directory, sandbox recovery and original-epoch history | Missing | |
+| Realtime voice mode | Missing | Low impact: off for managed runs in Crew too |
+| Updates on Crew's channels | Partial | The lifecycle ✔ (canary feed, 2026-11-30) |
+| Chats, composer, side chats, git/PRs, terminals, files, notifications, shortcuts, plugins, dictation | ✔ | Upstream's |
+
+## F. Distribution
+
+To arrive as an ordinary update through 0.2.160's updater (Crew `crates/update`):
+- **Bundle:** same bundle ids and names, `MacOS/comet` and `MacOS/Crew Engine`, an XML
+  Info.plist, and `comet --version` printing `comet <version>` within 30 s.
+- **Version:** plain dotted numbers, above 0.2.160 (e.g. 0.3.0), equal to the Cargo workspace
+  version.
+- **Signing:** a designated requirement byte-equal to Crew's pinned Developer ID requirement,
+  notarized, passing Gatekeeper.
+- **Feed:** the same manifest names and tarball names (`comet[-staging]-<v>-macos-arm64-app.tar.gz`,
+  unpacking to `Crew.app` / `Crew Staging.app`).
+- **After the swap:** stop the old engine, which lacks `zgx-interface-v1`; 0.2.160 has
+  `StopEngine`.
+
+Crew's release workflow builds it:
+- the zgx job on macOS 26 with Xcode 26 and Zig 0.16;
+- `verify-macos-app.sh` and the `comet session handoff --help` check (D);
+- x86_64 and aarch64 Linux archives under `scaffold.comet-runtime.v2`, with a version Crew's
+  Linux feed parses.
+
+A bridge release (a 0.2.16x that accepts new names or versions) is only needed if any of
+these must change; the plan keeps them, so none is.
+
+**Repository.** The port lands on Crew main once parity holds: a merge of
+`crew/zgx-thin-port` into main that retires `crates/ui`. Until then the port stays a branch
+with weekly upstream merges.
+
+## G. Rollout
+
+1. **Crew Staging's Edge**, on the version-tolerant build (C). Then soak with 0.2.160
+   clients only.
+2. **Platform's staging runtime pin**, to the zgx Linux archive. The Edge already admits it.
+3. **Crew Staging's desktop**, through `desktop-staging-manifest.json`.
+   - The owner first, by a staging-only manifest held back for others if needed.
+   - Then everyone on Crew Staging.
+4. **iOS (TestFlight)**, if it needs anything beyond the Edge's push fields; it shouldn't.
+5. **Devboxes**, per the devbox skill: rebuild when idle.
+6. **Production**, with the owner's explicit approval: the Edge, the runtime pin, then
+   `desktop-manifest.json`.
+
+Rollback, rehearsed on staging before production:
+- reinstall 0.2.16x (its updater accepts an older build only by hand);
+- 0.2.160 reads the upgraded store (A.1);
+- the Edge writes through (C.3).
+
+## Effort
+
+Remaining, inferred:
+- A: 6–10 days
+- B: 4–6 days
+- C: 8–12 days
+- D: 15–25 days
+- E: 15–25 days
+- F: 5–8 days
+- G: 5–10 days
+
+About 60–95 engineer-days. Done since the evaluation: its phases 0–3 and the updater lifecycle.
+
+## Decisions for the owner
+
+1. **Retire or port legacy import/backup** (8.2k lines, from before the native cutover). Full
+   parity says port; retiring saves about a week.
+2. **Sandboxes.** Settings → Sandboxes, as Crew has it. The port's "Scaffold owns the
+   lifecycle" (no pause/stop/start controls) was the owner's 2026-11-24 direction, and full
+   parity reverses it.
+3. **Production Edge timing.** C deploys to Crew Staging's Edge first; production waits for a
+   staging soak and the owner's approval.
