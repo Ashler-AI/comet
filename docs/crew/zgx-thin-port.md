@@ -1358,6 +1358,23 @@ session `rcs_c1b4108f8761dd1b99215dc4` (Claude Code, Opus 5.5).
     swapped. The render differs from revision 12 by the image reference alone.
 - **Crew Staging's own harness** gets the fix with the next Crew release and Platform's
   runtime pin.
+- **harness-zgx revision 13**, rolled 21:37Z after the 21:25 alert round's session paused.
+  The deploy process died before Helm recorded the release, which left revision 13
+  `pending-upgrade`. The pending record was set aside (copy in
+  `/tmp/crew-tools/helm-v13-pending-backup.yaml`) and the same upgrade re-applied: Helm now
+  records 13 as deployed, and the pod didn't restart.
+- **Existing sessions keep their old crew-web.** Each session installs crew-web into its own
+  workspace when it's created, and that copy travels with its saved state across pod rolls,
+  so `rcs_c1b4…` still answers 503. New sessions get the fixed one.
+- **Verified 2026-11-30 21:56Z on a new Claude Code sandbox** (`rcs_6e3e7d45…`, chat
+  `bab6f138…`), made with the composer's own `Mutate createChat` and `cloud: true`:
+  - `api/session`: 200, connected, `claude-code` on `claude-opus-5-5`, send, answer and stop
+    allowed;
+  - `api/models`: the ten Claude models;
+  - a send through `api/message` with the Worker's forwarded origin headers: 202, the agent
+    replied `VIEWPORTOK` in 6 s, and the command read back `applied`.
+
+  The chat was archived afterwards.
 
 ### Upstream merges
 

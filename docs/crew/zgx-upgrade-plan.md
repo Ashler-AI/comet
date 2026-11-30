@@ -21,6 +21,26 @@ A transparent update means the zgx build *becomes* Crew:
 - delivered by the updater users already run;
 - every client kept working: desktop, iOS, crew-web, Scaffold's runtime and devboxes.
 
+## Who uses production Crew (measured 2026-11-30)
+
+Read-only: production `scaffold-metadata` D1, and the production Edge's request log
+(crew.internal.ashler.com, Cloudflare GraphQL, seven days).
+
+- **The desktop app: only the owner.**
+  - Seven days showed one desktop install, `comet/0.2.148`. That's the Crew.app on the
+    owner's Mac (0.2.148), seen from a home Verizon network and one Charter address. It was
+    last seen on 11-26.
+  - Nothing else spoke to the production Edge but sandboxes and the Scaffold Worker.
+- **The infrastructure: other people, daily.** Production Scaffold's sandboxes run Crew's
+  engine (`comet_remote`) through the production Edge, and are viewed in crew-web.
+  - Since 11-16: clee 618 sessions, lyang 154, acoates 73, nkuo 35, wcai 32, cgoggins 17,
+    jfu 9, rsalman 2, the owner 17, plus 274 owner-less `remote_code` sessions.
+  - Four of them were active within the hour of the check.
+  - About 25,000 Edge requests a day come from the E2B sandbox NAT, and about 570 from the
+    platform cluster's NAT (the production harness, Crew 0.2.160).
+- **So a hard cutover of the desktop affects only the owner.** A hard cutover of the Edge,
+  the Scaffold runtime or crew-web affects colleagues' live sessions.
+
 ## Order
 
 Each step depends on the one before. The parity work (D and E) can run in parallel with A–C.
