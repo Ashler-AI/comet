@@ -1270,6 +1270,32 @@ first gap to close after "Use zgx beside Staging".
   and their version, 0.3.20, is older than any release. Each later one arrives by
   itself.
 
+**Run record (2026-11-30).**
+- Locally: `-p zeron-update --lib` 83 passed (2 ignored); its ignored
+  `a_signed_notarized_canary_passes` passed on the installed 20261127-1 canary (team
+  825LYXGJR6) and refused another team. `-p zeron-rpc --lib` 39 passed.
+  `-p zeron-engine --test scaffold_auth` passed the new
+  `the_sign_in_is_lent_for_update_checks_against_its_own_edge_alone`; the app's
+  `crew::tests` and `about::` passed (27, dev flavour). Edge: 471 unit and 23 Crew workerd
+  tests; the publisher's 4.
+- Edge `crew-zgx-edge-staging-20261130-1` (`5d5d8946d`, run 46456056618). Its first
+  attempt failed on a timing test that this change doesn't touch
+  (`directory-authority.workerd.test.ts` "holds 429 unavailability until its date
+  deadline…", one-second HTTP dates); the rerun passed, provisioned
+  `crew-zgx-staging-releases` and deployed. On the live Edge, the manifest answered 401
+  anonymously and 404 signed in (an empty feed, served from R2).
+- Canary `crew-zgx-canary-20261130-1` (`1197a9fad`, run 46458249984, 41 minutes) published
+  `0.3.20-zgx.20261130.1`. Through the Edge, signed in: the manifest 200 `private,
+  no-store`, the 88.6 MB app 200 `immutable`, its SHA-256 the manifest's. Unpacked here:
+  Gatekeeper "accepted, Notarized Developer ID", `zeron` and `zeron-engine --version` the
+  release's, and the updater's own check passed.
+- Installed by hand over 20261127-1 while its engine was idle (45 chats, none running):
+  the app quit by Apple event, the engine stopped by `StopEngine`, the old bundle kept in
+  `/tmp/crew-tools/old-bundles`, the new one moved in and opened in the background. Its
+  first check read the private feed with the engine's lent sign-in (`latest`
+  `0.3.20-zgx.20261130.1`, `self_updating`, no channels, no error), and so did the
+  engine's own (`install: macApp`, no error).
+
 ### Upstream merges
 
 **Merged upstream 0.3.20 (2026-11-25).** `e393c4a84..fbb4083a4`: 81 commits, Zeron 0.3.10
