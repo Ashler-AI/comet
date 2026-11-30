@@ -13,8 +13,10 @@ const profile = {
 };
 const message = { requestId: 'request-a', text: 'Continue', model: 'openai-codex/gpt-example', reasoning: 'high', attachments: [] };
 const entry = (id, text = 'hello') => ({ id, role: 'assistant', createdAt: 1000, status: 'complete', parts: [{ id: `${id}:text`, kind: 'text', text }] });
+// Each sandbox agent's own model in the fixture's catalog (OMP's is the message's).
+const AGENT_MODEL = { omp: message.model, 'claude-code': 'claude-opus-5-5', codex: 'gpt-6.2-sol', cursor: 'cursor-model' };
 
-async function fixture(t, publish = true, p = profile) {
+async function fixture(t, publish = true, p = profile, harness = 'omp') {
   const root = await mkdtemp(join(tmpdir(), 'crew-native-web-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const env = {
@@ -33,7 +35,7 @@ async function fixture(t, publish = true, p = profile) {
   };
   const context = {
     id: p.sessionId, deviceId: p.targetDeviceId, roomGen: 2, cwd: '/workspace', title: 'Assigned chat',
-    config: { harness: 'omp', model: message.model, reasoning: message.reasoning, sandbox: 'workspace-write', modelOptions: { trusted: true } },
+    config: { harness, model: AGENT_MODEL[harness], reasoning: message.reasoning, sandbox: 'workspace-write', modelOptions: { trusted: true } },
     crew: { ownerSubject: 'opaque-edge-owner', sessionId: p.sessionId, scope: authority.scope },
   };
   const commands = new Map();
@@ -46,7 +48,7 @@ async function fixture(t, publish = true, p = profile) {
   rpc.call = async (method, params) => {
     calls.push({ method, params });
     if (method === 'ScaffoldHostAuthority') return structuredClone(authority);
-    if (method === 'ListModels') return [{ id: message.model, label: 'Example', reasoningLevels: ['high'] }];
+    if (method === 'ListModels') return [{ id: AGENT_MODEL[params.harness], label: 'Example', reasoningLevels: ['high'] }];
     if (method === 'QueueCommand') {
       if (commands.has(params.commandId)) assert.deepEqual(commands.get(params.commandId).payload, params.command);
       else commands.set(params.commandId, { id: params.commandId, status: 'pending', resolution: null, payload: params.command });
@@ -289,4 +291,43 @@ test('native subscriptions cancel their own wire request without closing other s
   assert.deepEqual(frames[2], { id: 1, cancel: true });
   cancelOther();
   assert.equal(rpc.pending.size, 0);
+});
+
+// Scaffold sandboxes run Claude Code and Codex too (#204). Their chats open in the browser
+// on their own agent: its models, and its runs, with no OMP route to authorize first.
+test('a Claude Code or Codex sandbox chat opens, lists its own models and runs on its own agent', async t => {
+  for (const harness of ['claude-code', 'codex']) {
+    const f = await fixture(t, true, profile, harness);
+    const state = await (await f.get('/api/session')).json();
+    assert.equal(state.connection, 'connected');
+    assert.equal(state.session.harness, harness);
+    assert.equal(state.session.model, AGENT_MODEL[harness]);
+    const catalog = await (await f.get('/api/models')).json();
+    assert.deepEqual(catalog.models.map(model => model.id), [AGENT_MODEL[harness]]);
+    assert.ok(f.calls.every(call => call.method !== 'ListModels' || call.params.harness === harness), harness);
+    // OMP's route profile names another model, and doesn't gate these runs.
+    const sent = { ...message, requestId: `run-${harness}`, model: AGENT_MODEL[harness] };
+    assert.equal((await f.post('/api/message', sent)).status, 202);
+    const run = f.commands.get(`crew-web:1:run-${harness}`).payload;
+    assert.equal(run.kind, 'run');
+    assert.equal(run.request.harness, harness);
+    assert.equal(run.request.model, AGENT_MODEL[harness]);
+    assert.equal(run.request.cwd, '/workspace');
+    // A model its agent doesn't offer is refused, never queued.
+    assert.equal((await f.post('/api/message', { ...sent, requestId: `other-${harness}`, model: message.model })).status, 409);
+    assert.equal(f.commands.has(`crew-web:1:other-${harness}`), false);
+  }
+});
+
+test('an OMP chat still needs its Scaffold route authorized for the model it sends', async t => {
+  const f = await fixture(t);
+  assert.equal((await (await f.get('/api/session')).json()).session.harness, 'omp');
+  assert.equal((await f.post('/api/message', { ...message, requestId: 'unrouted', model: 'anthropic/claude-example' })).status, 409);
+  assert.equal((await f.post('/api/message', message)).status, 202);
+  assert.equal(f.commands.get('crew-web:1:request-a').payload.request.harness, 'omp');
+});
+
+test('a chat on an agent sandboxes do not run is still refused', async t => {
+  const f = await fixture(t, false, profile, 'cursor');
+  assert.throws(() => f.watches.get('WatchChats').callback([f.context]), /Invalid Crew session context/);
 });

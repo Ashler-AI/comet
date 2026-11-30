@@ -10,6 +10,9 @@ const JSON_LIMIT = 256 * 1024;
 const UPLOAD_LIMIT = 16 * 1024 * 1024;
 const CAP_CHAT = 'session.chat';
 const CAP_CONTROL = 'session.control';
+// The agents a Scaffold sandbox runs (#204): OMP on the session's Scaffold inference
+// route, Claude Code and Codex on the engine's own (a model per run).
+const SANDBOX_HARNESSES = new Set(['omp', 'claude-code', 'codex']);
 // A session opens only in the Crew app signed in to its project, and that app alone
 // registers the scheme (apps/zeron/src/environment.rs; the engine's HostChannel maps
 // projects to channels the same way).
@@ -160,6 +163,8 @@ export class Viewport {
           throw error;
         }
         this.snapshots.add('context');
+        // The models are the chat's own agent's, once it's known (and again if it changes).
+        if (this.modelsHarness !== this.context.config.harness) this.refreshModels(generation);
         this.emit();
       });
       this.rpc.watch('WatchSessions', {}, rows => {
@@ -186,10 +191,6 @@ export class Viewport {
         catch { if (generation === this.generation) this.rpc.close(); }
         finally { refreshing = false; }
       }, 15000);
-      const models = await this.rpc.call('ListModels', { harness: 'omp' });
-      if (generation !== this.generation) return;
-      this.models = models;
-      this.emit();
     } catch {
       if (generation !== this.generation) return;
       this.connection = 'disconnected';
@@ -226,7 +227,7 @@ export class Viewport {
   acceptContext() {
     const context = this.context;
     requireValue(context?.id === this.config.sessionId && context.deviceId === this.config.deviceId
-      && typeof context.cwd === 'string' && context.cwd.startsWith('/') && context.config?.harness === 'omp'
+      && typeof context.cwd === 'string' && context.cwd.startsWith('/') && SANDBOX_HARNESSES.has(context.config?.harness)
       && context.roomGen === 2, 'Invalid Crew session context', 503);
     if (context.crew) {
       requireValue(context.crew.sessionId === this.config.sessionId
@@ -238,6 +239,22 @@ export class Viewport {
   async readContext() {
     await this.readAuthority();
     return this.acceptContext();
+  }
+  /** The chat's own agent's models (`modelsHarness` names whose), listed once per agent. */
+  async refreshModels(generation = this.generation) {
+    const harness = this.context?.config?.harness;
+    if (!SANDBOX_HARNESSES.has(harness)) return this.models;
+    this.modelsHarness = harness;
+    try {
+      const models = await this.rpc.call('ListModels', { harness });
+      if (generation !== this.generation || this.context?.config?.harness !== harness) return this.models;
+      this.models = Array.isArray(models) ? models : [];
+      this.emit();
+    } catch {
+      // Asked again on the next request or context frame.
+      if (generation === this.generation && this.modelsHarness === harness) this.modelsHarness = null;
+    }
+    return this.models;
   }
   ready() {
     return this.connection === 'connected' && !!this.context
@@ -254,6 +271,7 @@ export class Viewport {
     this.live = null;
     this.messages = [];
     this.models = [];
+    this.modelsHarness = null;
     this.connection = 'disconnected';
     const frame = `event: state\ndata: ${JSON.stringify(this.state())}\n\n`;
     for (const client of this.clients) client.end(frame);
@@ -287,7 +305,7 @@ export class Viewport {
       sandboxId: this.config.sandboxId,
       session: { id: this.config.sessionId, title: context?.title || 'Crew', cwd: context?.cwd || '', branch: context?.branch || '', status,
         turnId: ['working', 'awaitingInput'].includes(status) ? this.messages.at(-1)?.id ?? null : null,
-        model: context?.config?.model, reasoning: context?.config?.reasoning },
+        harness: context?.config?.harness, model: context?.config?.model, reasoning: context?.config?.reasoning },
       messages: page.entries, models: this.models, history: { hasOlder: page.before != null, before: page.before },
       connection: this.connection,
       capabilities: { message: active && caps.includes(CAP_CHAT), input: active && caps.includes(CAP_CHAT), interrupt: active && caps.includes(CAP_CONTROL) },
@@ -344,7 +362,16 @@ export class Viewport {
       // a redacted disconnected state. Reconnect requires fresh snapshots.
     } finally { this.emitting = false; }
   }
-  async approvedModel(model) {
+  async approvedModel(model, harness) {
+    // Claude Code and Codex take the model with the run, on the engine's own route:
+    // only one their agent offers. OMP's runs on the session's Scaffold route, which
+    // the owner authorizes for it first (the Worker's model-route).
+    if (harness !== 'omp') {
+      requireValue(SANDBOX_HARNESSES.has(harness), 'Unsupported Crew agent', 409);
+      const models = this.modelsHarness === harness && this.models.length ? this.models : await this.refreshModels();
+      requireValue(models.some(entry => entry?.id === model), 'Model unavailable for this session', 409);
+      return;
+    }
     const path = join(this.config.runtimeDir, 'omp-inference', 'profile.json');
     requireValue((await stat(path)).size <= 4096, 'Invalid inference profile', 503);
     const profile = await readJson(path);
@@ -398,7 +425,8 @@ export class Viewport {
       requireValue(typeof model === 'string' && model.length < 256, 'Model required');
       const reasoning = Object.hasOwn(input, 'reasoning') ? input.reasoning : state.reasoning ?? null;
       requireValue(reasoning === null || ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode', 'ultrathink'].includes(reasoning), 'Invalid reasoning');
-      await this.approvedModel(model);
+      const harness = this.context.config.harness;
+      await this.approvedModel(model, harness);
       requireValue(generation === this.generation && this.ready(), 'Crew session state changed; retry', 503);
       const currentState = this.state().session;
       if (['working', 'awaitingInput'].includes(currentState.status)) {
@@ -406,7 +434,7 @@ export class Viewport {
         command = { kind: 'steer', prompt, messageId: commandId };
       } else {
         command = { kind: 'run', messageId: commandId, request: {
-          prompt, harness: 'omp', model, reasoning, modelOptions: this.context.config?.modelOptions || {}, cwd: this.context.cwd,
+          prompt, harness, model, reasoning, modelOptions: this.context.config?.modelOptions || {}, cwd: this.context.cwd,
           sandbox: this.context.config?.sandbox || 'workspace-write', autoApprove: false,
           resume: null,
           attachments: images,
@@ -441,7 +469,7 @@ export class Viewport {
     await this.readContext();
     await this.authority(record.command.kind === 'interrupt' ? CAP_CONTROL : CAP_CHAT);
     requireValue(record.lifecycleEpoch === this.config.lifecycleEpoch, 'Command belongs to an earlier lifecycle; use a new request identifier', 409);
-    if (record.command.kind === 'run') await this.approvedModel(record.command.request.model);
+    if (record.command.kind === 'run') await this.approvedModel(record.command.request.model, record.command.request.harness);
     const receipt = await this.rpc.call('QueueCommand', { chatId: this.config.sessionId, commandId: record.commandId,
       command: record.command, ...(record.expectedTurnId ? { expectedTurnId: record.expectedTurnId } : {}) });
     await atomicJson(path, { ...record, receipt });
@@ -545,7 +573,9 @@ export async function createServer(config, viewport = new Viewport(config)) {
       }
       if (req.method === 'GET' && path === '/api/models') {
         await viewport.readAuthority();
-        if (!viewport.models.length) viewport.models = await viewport.rpc.call('ListModels', { harness: 'omp' });
+        // The chat's own agent's (none until its context arrives: the page then reads them
+        // from the live state).
+        if (!viewport.models.length || viewport.modelsHarness !== viewport.context?.config?.harness) await viewport.refreshModels();
         await viewport.readAuthority();
         return respond(res, 200, { models: viewport.models });
       }
