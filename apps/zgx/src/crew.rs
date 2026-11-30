@@ -128,9 +128,21 @@ pub fn release_feed(edge: &str) -> Option<zeron_update::crew::Feed> {
             "UpdateAccessToken",
             json!({ "edgeUrl": edge }),
             std::time::Duration::from_secs(10),
-        )?;
+        )
+        .map_err(|error| lend_refused(&error))?;
         token.as_str().map(str::to_owned).ok_or_else(|| "the engine lent no sign-in".to_owned())
     })))
+}
+
+/// Why the engine lent no sign-in, in words: `call_blocking`'s "offline"
+/// (nothing on its port: not running, or restarting onto an update) and
+/// "unauthorized" (its token isn't this app's), else what it said.
+fn lend_refused(error: &str) -> String {
+    match error {
+        "offline" => "Crew's engine isn't running yet".into(),
+        "unauthorized" => "Crew's engine didn't accept this app".into(),
+        other => other.into(),
+    }
 }
 
 /// The engine's data dir, as src/engine/manager.rs resolves it (none where it

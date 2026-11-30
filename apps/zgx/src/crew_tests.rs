@@ -11,7 +11,16 @@ use std::{
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::{Account, Answers, ENV, MODE, NO_EDGE, PAGES, PROVIDER, Pages, RUNTIME, Runtime, SCAFFOLD_SESSION, TITLE, answer, endpoint_at, provider, sign_in_url_allowed};
+use super::{Account, Answers, ENV, MODE, NO_EDGE, PAGES, PROVIDER, Pages, RUNTIME, Runtime, SCAFFOLD_SESSION, TITLE, answer, endpoint_at, lend_refused, provider, sign_in_url_allowed};
+
+/// An update check that found no sign-in to borrow says what happened: an
+/// engine restarting onto an update isn't a signed-out account.
+#[test]
+fn a_sign_in_not_lent_says_why() {
+    assert_eq!(lend_refused("offline"), "Crew's engine isn't running yet");
+    assert_eq!(lend_refused("unauthorized"), "Crew's engine didn't accept this app");
+    assert_eq!(lend_refused("not signed in"), "not signed in");
+}
 
 /// Scaffold's https page opens, and a loopback test authority's plain http
 /// one; no other plain http page, however it's dressed up.

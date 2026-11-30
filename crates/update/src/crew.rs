@@ -129,10 +129,13 @@ pub(crate) fn bundle_name() -> &'static str {
     feed().map_or("Zeron.app", |feed| feed.bundle)
 }
 
+/// The sign-in for one request. A failure says what happened (the app's
+/// engine not running yet, as while it restarts onto an update, isn't the
+/// same as being signed out: 2026-11-30).
 async fn token(feed: &Feed) -> anyhow::Result<String> {
     let token = (feed.token)()
         .await
-        .context("Sign in to Crew to check for or download updates")?;
+        .context("Couldn't borrow the engine's sign-in for updates")?;
     anyhow::ensure!(!token.trim().is_empty(), "Sign in to Crew to check for or download updates");
     Ok(token)
 }
@@ -385,10 +388,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_out_nothing_is_asked() {
+    async fn without_a_sign_in_nothing_is_asked() {
+        // The engine couldn't lend one: what it said, not a sign-in prompt.
         let (origin, server) = serve(vec![]).await;
         let error = fetch_latest(&feed_with(None), &origin).await.unwrap_err();
-        assert!(format!("{error:#}").contains("Sign in to Crew"), "{error:#}");
+        let said = format!("{error:#}");
+        assert!(said.contains("Couldn't borrow the engine's sign-in") && said.contains("signed out"), "{said}");
+        // It lent an empty one: signed out.
+        let empty = fetch_latest(&feed_with(Some(" ")), &origin).await.unwrap_err();
+        assert!(format!("{empty:#}").contains("Sign in to Crew"), "{empty:#}");
         assert!(server.await.unwrap().is_empty());
     }
 

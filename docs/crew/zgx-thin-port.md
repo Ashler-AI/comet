@@ -1295,6 +1295,27 @@ first gap to close after "Use zgx beside Staging".
   first check read the private feed with the engine's lent sign-in (`latest`
   `0.3.20-zgx.20261130.1`, `self_updating`, no channels, no error), and so did the
   engine's own (`install: macApp`, no error).
+- `crew-zgx-canary-20261130-2` (same commit, run 46466560645) published
+  `0.3.20-zgx.20261130.2`; the publisher logged "replacing 0.3.20-zgx.20261130.1".
+- The installed release 1 updated itself, with nothing done to it:
+  - 17:51:41Z, its hourly check found release 2; at 17:52:01Z it was downloaded (88.6
+    MB), checked (digest, team, Gatekeeper, `--version`) and staged in
+    `~/.crew-zgx-canary/updates/`. The engine's own check found it at 17:52:01Z too.
+  - Quit by Apple event, it did **not** install: see the fix below. Relaunched, it
+    re-checked the staged bundle and was ready again in 10 s.
+  - Closed with the app's own Close command (the window's last close ends the event
+    loop normally), it installed: the bundle became release 2 at 18:07:20Z, the old one
+    kept beside it as `.Crew zgx Canary.app.old-52996` while its engine ran.
+  - Opened again (in the background): the app on release 2, and its engine restarted
+    itself into the new bundle 9 s later, being idle. The engine's next check pruned
+    the old bundle; the staging folder was empty. Same device, its 47 chats, and the
+    installed bundle passes `codesign` and Gatekeeper.
+- **Found: ⌘Q and every `terminate:` skipped the install.** On macOS, Quit in the app
+  menu, an Apple event's quit and logging out end the app through AppKit's `terminate:`,
+  which runs the event loop's exit and then exits the process, so `run` never returns to
+  src/main.rs and its quit hook never ran. Upstream's Zeron app has the same gap. Fixed
+  in `11fef99e7`: the install also runs from AppKit's will-terminate notification (at
+  most once). Releases 3 and 4 (`e54259a62`) carry it.
 
 ### Upstream merges
 
