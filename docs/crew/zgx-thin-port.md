@@ -111,7 +111,8 @@ Deferred:
 - OMP: the test flavour defaults to Claude Code. OMP is needed before any cutover, for imported history and sandboxes.
 - Scaffold pause/resume/stop/recovery, handoff, devbox/Boat.
 - Collaboration and annotations, settlement, imports and backups.
-- Deep links, Crew update channels, iOS, web.
+- Deep links, Crew update channels, iOS, web. (Deep links are done. The canary updates
+  itself from one feed of its own: "Updates".)
 
 ## Seam notes
 
@@ -189,12 +190,9 @@ Deferred:
   - Settings swaps Profile for `settings/crew_account.luau` (same id) and
     drops Members, from the index too.
   - Window titles and About read "Crew (zgx dev)".
-- **Updates:** no release feed yet (update channels are deferred), so a Crew build
-  starts no updater (`about.rs` `Desktop::start`): nothing asks an Edge for Zeron's
-  releases from the app. About says a canary is updated by installing a newer build,
-  shows no check, beta channel, release notes or website, and still calls a canary
-  packaged. The engine's own updater still asks its Edge (the local one refuses,
-  401).
+- **Updates:** a signed canary updates itself from Crew's private feed on its Edge
+  (see "Updates" below), with no beta channel, release notes or website. A build that
+  doesn't update itself (one built here) says it's replaced by hand and asks nothing.
 - **Links:** a Crew build's links are in its own scheme (`zeron_cli::crew::URL_SCHEME`,
   `crew-zgx-canary` for the canary, which its bundle registers). The app and the
   engine call `zeron_notify::set_scheme` as they start, so a chat's "Copy link", a
@@ -250,9 +248,9 @@ Deferred:
     DELETE an attachment it collects.
   - Registry `/chat-host` is never reached: chat rooms get no org header.
   - Caller-device proof is closed: the Worker never stamps `fromDevice`.
-  - `/releases/*` is Crew's authenticated feed: 503 without its bucket. The
-    engine's unauthenticated harness-compatibility fetch gets 401 and keeps its
-    built-in list.
+  - `/releases/*` is Crew's authenticated feed: 503 without a bucket. The staging
+    Edge's own R2 bucket serves it there ("Updates"). The engine's unauthenticated
+    harness-compatibility fetch gets 401 and keeps its built-in list.
 - **Run:** `scripts/crew/clean-env npm --prefix edge run dev:crew-zgx` serves
   `http://127.0.0.1:27961` (environment `crew-zgx-local`). Durable Objects and
   R2 are local, with no routes or crons, and wrangler's telemetry and `cf.json`
@@ -1195,6 +1193,83 @@ Earlier notes:
   A v0.3.4 desktop needs a v0.3.4-based runtime archive that Platform admits.
 - Create sends no idempotency key, so a lost response must be reconciled by session id and never re-created.
 
+### Updates (2026-11-30)
+
+The Crew zgx Canary updates itself as Zeron.app does, with upstream's `crates/update`
+desktop lifecycle: an hourly check, a background download, "Restart to update" or an
+install when the app quits, and the engine following the new bundle once nothing runs.
+It reads Crew's private feed instead of Zeron's public one. The owner chose this as the
+first gap to close after "Use zgx beside Staging".
+
+- **Feed:**
+  - Where: `crew-zgx-edge-staging`'s own R2 bucket, `crew-zgx-staging-releases`
+    (binding `RELEASES`).
+  - Served by: Crew's authenticated route, `/api/releases/<file>`, to callers with
+    `session.read`. `edge/src/crew/release-feed.ts` reads R2 when the binding is there,
+    and Crew's GCS bucket otherwise.
+  - Objects:
+    - `releases/desktop-zgx-canary-manifest.json`, which is
+      `{version, files: {<tarball>: {sha256}}}`;
+    - `releases/crew-zgx-canary-<version>-macos-arm64-app.tar.gz`.
+  - Nothing of Crew Staging's feed is shared, so a bad manifest here can't reach a Crew
+    Staging install.
+- **Versions:**
+  - A canary's version comes from its tag: `crew-zgx-canary-YYYYMMDD-N` becomes
+    `<workspace>-zgx.YYYYMMDD.N`, for example `0.3.20-zgx.20261130.1`.
+  - It is newer by date, then by number, and older than upstream's next release.
+    `0.3.21-zgx.…` is newer still. It is never a beta (`Channel::of_version`).
+  - All of these carry it:
+    - the app (`ZERON_BETA_VERSION`, so `zeron --version`);
+    - the engine (`ZERON_ENGINE_VERSION`);
+    - the bundle (`ZeronVersion`, `ZeronEngineVersion`). The short version stays
+      numeric.
+  - A build without a tag keeps the workspace's version, which is never offered over a
+    release.
+- **Publishing:** `.github/workflows/crew-zgx-canary.yml`.
+  - The macOS job also writes the feed's files: `scripts/crew/package-zgx-app` with
+    `CREW_ZGX_VERSION`. The tarball is the stapled app, without AppleDouble files or
+    extended attributes.
+  - It checks the release's versions, then unpacks the tarball and runs the same
+    signature, Gatekeeper and staple checks the updater makes.
+  - The `publish` job (environment `comet-staging`) runs
+    `scripts/crew/publish-zgx-canary.mjs`, which:
+    - writes only to `crew-zgx-staging-releases`;
+    - publishes only the packager's files, with matching checksum, name and version;
+    - publishes only a version newer than the one already published;
+    - uploads the tarball first and the manifest last, then reads the manifest back.
+- **Client:** `crates/update/src/crew.rs`.
+  - It is configured by:
+    - the app: `src/about.rs` `Desktop::start`, through `src/crew.rs` `release_feed`;
+    - the app's engine: `crew_auth.rs` `crew_release_feed`. Not a sandbox host, and
+      not a build outside the app.
+  - Once configured, the manifest and the tarball come from `{edge}/api/releases` with
+    the engine's sign-in. The app borrows it for each request through
+    `UpdateAccessToken`.
+  - There is no `latest.txt`, no channel and no `ZERON_RELEASES_URL`. A file without a
+    SHA-256 is refused.
+  - Before a staged app runs (`--version`) or replaces anything, it must have:
+    - this app's bundle id and executable;
+    - a Developer ID signature from the team pinned at build time
+      (`CREW_ZGX_SIGNING_TEAM`, from `COMET_MACOS_SIGNING_TEAM_ID`), on the app and on
+      its engine (`<id>.engine`);
+    - Gatekeeper's approval, so it is notarized.
+  - A build without the pin, such as a local one, stages nothing.
+- **`UpdateAccessToken`** (`{edgeUrl}` → the bearer), as Crew has it:
+  - only for the engine's own Edge;
+  - never a sandbox host's grant;
+  - local IPC only, and not an agent's method.
+
+  It is the one way the `sc_rc_` bearer leaves the engine, as in Crew.
+- **UI:**
+  - About shows upstream's self-updating rows in Crew's wording, with no beta switch:
+    `channels` is false and `about.channel` is ignored.
+  - A build that doesn't update itself (built here, or one that can't replace itself)
+    keeps the "install by hand" line.
+  - The top bar's updates button offers the app's own update, as upstream's does.
+- **The first one is installed by hand.** Canaries from before this have no updater,
+  and their version, 0.3.20, is older than any release. Each later one arrives by
+  itself.
+
 ### Upstream merges
 
 **Merged upstream 0.3.20 (2026-11-25).** `e393c4a84..fbb4083a4`: 81 commits, Zeron 0.3.10
@@ -1630,8 +1705,8 @@ Decided by the owner on 2026-11-20:
   - With shared accounts: `crew-zgx-canary-20261120-5` (run 44828398975, from
     `c0856a4f5`, 38 minutes). An 86 MB zip; `spctl` "accepted, source=Notarized
     Developer ID", the staple valid, `CrewSourceCommit` the tag's commit.
-  - No updater yet. About now says so (a canary is updated by installing a newer
-    build), and the app no longer asks its Edge's `/releases`.
+  - No updater until 2026-11-30: a canary was updated by installing a newer build.
+    Since then a signed canary updates itself from Crew's feed ("Updates").
   - Packaged 2026-11-19 from `9bca77d5c`: 361 MB debug bundle, `zeron` and
     `zeron-engine` 0.3.9, both the canary flavour.
   - Repackaged from `8df181726` (358 MB, without Parallax scenes) and driven again:
