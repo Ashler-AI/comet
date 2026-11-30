@@ -1333,6 +1333,32 @@ first gap to close after "Use zgx beside Staging".
   Notarized Developer ID", team 825LYXGJR6, `CrewSourceCommit` `ffea367e2`). Left
   staged: it installs at the owner's next quit (⌘Q now included) or "Restart to update".
 
+### The agent view of a Claude Code or Codex sandbox (2026-11-30)
+
+Scaffold's agent view (`/sessions/<id>/opencode/`) never loaded for the owner's harness-zgx
+session `rcs_c1b4108f8761dd1b99215dc4` (Claude Code, Opus 5.5).
+- **Diagnosed from inside the harness pod** with its own provider secret, never printed. The
+  page and its assets answered 200 from `/sessions/<id>/code/crew-web/`. Every data call
+  (`api/session`, `api/events`, `api/models`) answered `503 "Crew engine request failed"`.
+- **Cause.** crew-web accepted only OMP chats: `acceptContext` required
+  `config.harness === 'omp'`. For any other chat it closed its engine connection and
+  reconnected every 1.5 s. The session's profile identity matched its chat exactly; the
+  harness was the only failing check.
+- **Not zgx's alone.** Crew #204 (2026-11-10) runs Claude Code and Codex in Scaffold
+  sandboxes and never touched crew-web, so Crew Staging's own non-OMP sandbox views fail the
+  same way.
+- **Fixed on Crew main** in #253 (`497e77981`): crew-web takes the chat's own agent, meaning
+  its models, its runs, and per-run models for Claude Code and Codex. OMP keeps its Scaffold
+  route authorization. 27 crew-web tests pass, 3 of them new.
+- **Shipped to harness-zgx:**
+  - archive `0.3.20-zgx.4` (tag `crew-zgx-linux-0.3.20-zgx.4`, run 46510482509; its
+    manifest's `crewWeb.commit` is `497e77981`);
+  - overlay `…crew-zgx@sha256:8b35274294ef…`, built on revision 12's base
+    `scaffold-session@sha256:fb182f96491c…` (source `a075c86d`), with only the archive
+    swapped. The render differs from revision 12 by the image reference alone.
+- **Crew Staging's own harness** gets the fix with the next Crew release and Platform's
+  runtime pin.
+
 ### Upstream merges
 
 **Merged upstream 0.3.20 (2026-11-25).** `e393c4a84..fbb4083a4`: 81 commits, Zeron 0.3.10
