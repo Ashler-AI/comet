@@ -1144,6 +1144,23 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
+    /// The ids of the snapshots saved for a chat's subagents
+    /// (`{chat_id}--sub--…`, nested ones included) — profile import carries
+    /// them with their chat.
+    pub fn subagent_doc_ids(&self, chat_id: &str) -> Result<Vec<String>, StoreError> {
+        let prefix = format!("{chat_id}--sub--");
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT doc_id FROM snapshots WHERE substr(doc_id, 1, length(?1)) = ?1 ORDER BY doc_id",
+            )?;
+            let ids = stmt
+                .query_map(params![prefix], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })
+    }
+
     /// The full command ledger — profile-import reads the source's claims so
     /// imported pending commands can never re-execute under the new profile.
     pub fn processed_commands(&self) -> Result<Vec<(String, i64)>, StoreError> {

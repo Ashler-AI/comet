@@ -41,6 +41,58 @@ Read-only: production `scaffold-metadata` D1, and the production Edge's request 
 - **So a hard cutover of the desktop affects only the owner.** A hard cutover of the Edge,
   the Scaffold runtime or crew-web affects colleagues' live sessions.
 
+## The owner's choice: a one-time import (2026-11-30)
+
+Instead of the in-place upgrade below, for now:
+- **Desktop only.** The owner moves from Crew's desktop apps to the zgx app on staging.
+  Production Scaffold's Edge, runtime and crew-web stay on Crew 0.2.x for colleagues.
+- **Crew Staging's chats come along once.** Crew Staging's local store is copied into the zgx
+  app (the original is only read), with the agents' saved sessions, so this Mac's chats
+  continue there. They then sync to the zgx Edge.
+
+How (`crates/engine/src/local_import.rs`, `scripts/crew/import-crew-profile.mjs`):
+1. `snapshot`: a consistent copy of Crew's signed-in profile, taken with SQLite's `VACUUM INTO`
+   over a read-only connection. Its uploads are APFS clones. Both go to
+   `<zgx data>/imports/<name>/`, with `crew-source.json` naming Crew's device id and the
+   uploads folder its transcripts name.
+2. `sessions`: clones each saved session this Mac's chats resume from into the zgx engine's
+   agent home. Existing files are kept. The sources:
+   - Claude Code `projects/<folder>/<id>.jsonl` and its folder;
+   - Codex rollouts;
+   - OMP journals;
+   - Antigravity conversations from Crew's managed home or `~/.gemini`.
+3. `status`, then `import`: the engine's `CrewImportStatus` and `ImportCrewProfile`. These
+   are local-only, and a person's Scaffold profile only; a sandbox host's imports nothing.
+   The import is the local→synced import with a Crew source:
+   - **Moved to this device:** chats and projects Crew ran on this Mac. A project this device
+     already has (same folder) is used instead. Checkout ids and git checks are left to be
+     made again.
+   - **History only:** other hosts' chats (devboxes, Scaffold sandboxes) come along when the
+     copy holds their transcript.
+   - **Projects:** a chat whose project isn't carried gets none. Otherwise this device's
+     orphan sweep would delete it.
+   - **Subagent transcripts** come along with their chat.
+   - **Journals stay behind:** Crew's events aren't this build's, and boot recovery would
+     take them for runs that died. A command's full output is lost; its tail stays in the
+     transcript.
+   - **Uploads:** Crew's upload paths read from the copy, on every boot (the marker).
+
+Measured on a copy of Crew Staging's store (`crew_profile_probe`, 2026-11-30): this build
+decodes all of it.
+- **Rows:** 897 chats, 10 projects, 447 devices. No row is malformed.
+- **Transcripts:** 638 chat transcripts and 631 subagent transcripts, none failing.
+- **Where the chats are:**
+  - this Mac: 456 (42 active), all with transcripts;
+  - the two devboxes: 95 (86 with transcripts);
+  - about 190 Scaffold sandboxes: 346, nearly all archived.
+- **Saved sessions referenced by this Mac's chats, and found:**
+  - Claude Code 203 of 205;
+  - Codex 47 of 47;
+  - OMP 104 of 108;
+  - Antigravity 26 of 88. The rest predate Crew's managed home.
+
+Not carried: Crew's sidebar pins and preferences, and the command ledger's Crew-only tables.
+
 ## Order
 
 Each step depends on the one before. The parity work (D and E) can run in parallel with A–C.

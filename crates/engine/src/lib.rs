@@ -469,6 +469,15 @@ impl EngineCore {
         {
             uploads.add_read_only_root(&root);
         }
+        // Crew: transcripts an earlier Crew profile import carried name
+        // Crew's uploads folder; they read from the import's copy.
+        if profile.scope() != WorkspaceScope::Local {
+            for (named, served) in
+                local_import::marker_crew_uploads(data_dir, profile.org_id(), profile.user_id())
+            {
+                uploads.add_read_only_alias(&named, &served);
+            }
+        }
         // Queued-attachment support: the doc host resolves `pending://` refs
         // against this store and pushes staged bytes to remote hosts.
         doc_host.set_uploads(uploads.clone());
@@ -480,7 +489,12 @@ impl EngineCore {
             agent_accounts_config.codex_home.clone()
         };
         sessions.set_generated_images(uploads.clone(), codex_home.join("generated_images"));
-        let local_import = (profile.scope() == WorkspaceScope::Synced && !profile.managed_scaffold()).then(|| {
+        // Crew: a person's Scaffold profile takes a Crew profile copy asked for
+        // by name, never its data dir's local profile; a sandbox host's
+        // (device credential) imports nothing.
+        let imports = profile.scope() == WorkspaceScope::Synced
+            && (!profile.managed_scaffold() || profile.device_id_override().is_none());
+        let local_import = imports.then(|| {
             local_import::LocalImporter::new(
                 data_dir,
                 &device_id,
@@ -490,6 +504,7 @@ impl EngineCore {
                 profile.store_root().join("journals"),
                 workspace.clone(),
                 uploads.clone(),
+                !profile.managed_scaffold(),
             )
         });
         // Logins started from another device publish their callback port to

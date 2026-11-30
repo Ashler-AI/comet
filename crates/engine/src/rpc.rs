@@ -1601,7 +1601,22 @@ impl EngineRpc {
     fn local_importer(&self) -> Result<&crate::local_import::LocalImporter, RpcError> {
         self.local_import
             .as_ref()
+            .filter(|importer| importer.imports_local_profile())
             .ok_or_else(|| RpcError::Failed("local import requires a synced workspace".into()))
+    }
+
+    /// Crew: the importer for the Crew profile copy `params.source` names.
+    fn crew_importer(&self, params: &serde_json::Value) -> Result<crate::local_import::LocalImporter, RpcError> {
+        let source = params
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .filter(|source| !source.is_empty())
+            .ok_or_else(|| RpcError::BadParams("source (a Crew profile copy's folder) is required".into()))?;
+        self.local_import
+            .as_ref()
+            .ok_or_else(|| RpcError::Failed("a Crew import needs this person's synced workspace".into()))?
+            .for_crew(std::path::Path::new(source))
+            .map_err(|err| RpcError::Failed(err.to_string()))
     }
 
     fn local_project_action_space(&self, space_id: &str) -> Result<Space, RpcError> {
@@ -4800,16 +4815,24 @@ impl RpcService for EngineRpc {
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))
             }
-            methods::LOCAL_IMPORT_STATUS => {
-                let importer = self.local_importer()?.clone();
+            methods::LOCAL_IMPORT_STATUS | methods::CREW_IMPORT_STATUS => {
+                let importer = if method == methods::CREW_IMPORT_STATUS {
+                    self.crew_importer(&params)?
+                } else {
+                    self.local_importer()?.clone()
+                };
                 let status = tokio::task::spawn_blocking(move || importer.status())
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&status)
             }
-            methods::IMPORT_LOCAL_WORKSPACE => {
-                let importer = self.local_importer()?.clone();
+            methods::IMPORT_LOCAL_WORKSPACE | methods::IMPORT_CREW_PROFILE => {
+                let importer = if method == methods::IMPORT_CREW_PROFILE {
+                    self.crew_importer(&params)?
+                } else {
+                    self.local_importer()?.clone()
+                };
                 // Progress rides an unbounded channel: the importer is
                 // blocking (sqlite + fs) and must never wedge on a slow
                 // viewer; items are tiny and bounded by the chat count.

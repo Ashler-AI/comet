@@ -168,6 +168,10 @@ struct UploadsInner {
     /// them. RwLock: a local-profile import adds its source root at runtime so
     /// imported transcripts resolve without an engine restart.
     read_only_roots: std::sync::RwLock<Vec<PathBuf>>,
+    /// `(named, served)`: a path under `named` reads from the same place
+    /// under `served` (a read-only root). A Crew profile import's transcripts
+    /// name its uploads by Crew's own folder; the import serves its copy.
+    aliases: std::sync::RwLock<Vec<(PathBuf, PathBuf)>>,
 }
 
 #[derive(Clone)]
@@ -198,6 +202,7 @@ impl Uploads {
                         .map(Path::to_path_buf)
                         .collect(),
                 ),
+                aliases: std::sync::RwLock::new(Vec::new()),
             }),
         }
     }
@@ -219,6 +224,42 @@ impl Uploads {
         if !roots.iter().any(|r| r == root) {
             roots.push(root.to_path_buf());
         }
+    }
+
+    /// Accept `served` for reads, and read paths under `named` from there
+    /// (idempotent). A Crew profile import calls this: its transcripts name
+    /// uploads under Crew's own folder, and it serves them from its copy. A
+    /// later copy of the same folder adds to it: each is looked in.
+    pub fn add_read_only_alias(&self, named: &Path, served: &Path) {
+        self.add_read_only_root(served);
+        let mut aliases = self
+            .inner
+            .aliases
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !aliases.iter().any(|(n, s)| n == named && s == served) {
+            aliases.push((named.to_path_buf(), served.to_path_buf()));
+        }
+    }
+
+    /// Where an aliased path ([`Self::add_read_only_alias`]) reads from: the
+    /// first copy that has the file. Only plain components follow an alias,
+    /// so it never leads out of the served folder.
+    fn aliased(&self, path: &str) -> Option<String> {
+        let aliases = self
+            .inner
+            .aliases
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        aliases.iter().find_map(|(named, served)| {
+            let rest = Path::new(path).strip_prefix(named).ok()?;
+            let plain = rest.components().next().is_some()
+                && rest
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            let candidate = served.join(rest);
+            (plain && candidate.is_file()).then(|| candidate.to_string_lossy().to_string())
+        })
     }
 
     /// Stage one base64 chunk. Positional (`seq`) writes are IDEMPOTENT: a client
@@ -320,10 +361,18 @@ impl Uploads {
     /// This device's own copy of an upload named by a path made elsewhere:
     /// another device's or another OS user's uploads dir (its absolute path
     /// means nothing here), whose bytes were also committed here under the
-    /// same deterministic `{id8}-{name}`. `None` when `path` is readable as it
-    /// is, isn't an upload's, or this device has no such file.
+    /// same deterministic `{id8}-{name}`; or, for a path an imported Crew
+    /// transcript names, the import's copy ([`Self::add_read_only_alias`]).
+    /// `None` when `path` is readable as it is, isn't an upload's, or this
+    /// device has no such file.
     pub fn local_copy(&self, path: &str) -> Option<String> {
-        if is_pending_ref(path) || Path::new(path).is_file() {
+        if is_pending_ref(path) {
+            return None;
+        }
+        if let Some(copy) = self.aliased(path) {
+            return Some(copy);
+        }
+        if Path::new(path).is_file() {
             return None;
         }
         let name = foreign_file_name(path);
@@ -971,6 +1020,42 @@ mod tests {
             None
         );
         assert_eq!(uploads.local_copy(r"C:\x\..\2fbd2b3b-image.png\.."), None);
+    }
+
+    /// A Crew import's transcripts name Crew's uploads folder, which still
+    /// exists beside this build: those paths read from the import's copy,
+    /// and nothing leads out of it.
+    #[test]
+    fn a_crew_transcripts_upload_reads_from_the_imports_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let crew = dir.path().join("crew/uploads");
+        let copy = dir.path().join("imports/crew/uploads");
+        for folder in [&crew, &copy] {
+            std::fs::create_dir_all(folder.join("nested")).unwrap();
+        }
+        std::fs::write(crew.join("0badf00d-shot.png"), b"crew's").unwrap();
+        std::fs::write(copy.join("0badf00d-shot.png"), b"copy's").unwrap();
+        std::fs::write(copy.join("nested/1234abcd-pic.png"), b"copy's").unwrap();
+        std::fs::write(dir.path().join("imports/crew/secret.png"), b"no").unwrap();
+        let uploads = Uploads::new(&dir.path().join("profile"));
+        let named = crew.join("0badf00d-shot.png");
+        let named = named.to_str().unwrap();
+        assert_eq!(uploads.local_copy(named), None, "no alias yet: read as it is");
+
+        uploads.add_read_only_alias(&crew, &copy);
+        let served = copy.join("0badf00d-shot.png").to_string_lossy().to_string();
+        assert_eq!(uploads.local_copy(named), Some(served.clone()));
+        assert_eq!(uploads.localize(named), Some(served));
+        let chunk = uploads.read_chunk(named, 0, &[]).unwrap();
+        assert_eq!(BASE64.decode(chunk.data).unwrap(), b"copy's");
+        let nested = crew.join("nested/1234abcd-pic.png");
+        assert_eq!(uploads.read_chunk(nested.to_str().unwrap(), 0, &[]).unwrap().name, "1234abcd-pic.png");
+
+        let escape = format!("{}/../secret.png", crew.display());
+        assert_eq!(uploads.local_copy(&escape), None);
+        assert!(uploads.read_chunk(&escape, 0, &[]).is_err());
+        assert!(uploads.read_chunk(crew.to_str().unwrap(), 0, &[]).is_err(), "the folder itself");
+        assert_eq!(uploads.local_copy(&crew.join("missing.png").to_string_lossy()), None);
     }
 
     #[test]

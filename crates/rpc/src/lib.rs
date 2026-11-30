@@ -252,6 +252,11 @@ pub mod methods {
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
     /// One-time local→synced profile import: run it (stream of progress items).
     pub const IMPORT_LOCAL_WORKSPACE: &str = "ImportLocalWorkspace";
+    /// Crew: what a Crew 0.2 profile copy (`{source}` under the data dir's
+    /// `imports/`) would bring (unary; `LocalImportStatus`'s shape).
+    pub const CREW_IMPORT_STATUS: &str = "CrewImportStatus";
+    /// Crew: import a Crew 0.2 profile copy (`ImportLocalWorkspace`'s stream).
+    pub const IMPORT_CREW_PROFILE: &str = "ImportCrewProfile";
     // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
@@ -763,6 +768,10 @@ pub fn local_only(method: &str) -> bool {
         method,
         methods::ACCESS_TOKEN
             | methods::UPDATE_ACCESS_TOKEN
+            // A Crew profile copy is a folder on this device, imported into
+            // this device's account by its own app.
+            | methods::CREW_IMPORT_STATUS
+            | methods::IMPORT_CREW_PROFILE
             | methods::STEP_UP
             // This device's background engine: whether it outlives its app.
             | methods::GET_BACKGROUND_SETTINGS
