@@ -48,12 +48,29 @@ Measured blockers:
    - Fix: detect history by the tables present, create upstream's missing tables, and keep Crew's
      tables. A rolled-back 0.2.160 reads `user_version ≥ 10` and skips its own migrations, so
      Crew's tables must stay as they are.
+   - **Done 2026-11-30 (`151e3915d`, `crates/sync/src/crew_store.rs`).** Tested from 0.2.160's
+     exact migrations:
+     - a store from any Crew (part way through or done) opens with nothing lost;
+     - 0.2.160 reads and writes its tables after the upgrade;
+     - upstream's re-run migrations are checked to stay re-runnable.
 2. **The command ledger** moved from `docs.sqlite3`'s `crew_commands` to `crew-commands.sqlite3`.
    Carry it over: Scaffold command ids, `start-association:` and `original-epoch-start:`
    receipts, so pending Create and Start commands still reconcile.
-3. **Loro:** Crew uses a patched 1.13.9; the port uses 1.17.1. Prove both read each other's
-   snapshots and updates, and that the patch's ordering fix is in 1.17. If it isn't, re-apply
-   the patch.
+3. **Loro:** Crew uses a patched 1.13.9; the port uses 1.17.1.
+   - **Format: verified 2026-11-30.** Two builds of one program, one on Crew's exact patched
+     Loro and one on 1.17.1, cover every container kind both engines use (maps, lists,
+     movable lists, text) and every export mode (snapshot, all updates, updates since a
+     version, shallow snapshot):
+     - each side read the other's snapshots and updates to an identical state;
+     - concurrent edits from both merged to the same 3,106-byte state on both sides.
+   - **Still to do: the ordering half of Crew's patch, not in 1.17.1.**
+     - Crew stages each commit's local update under the commit lock and drains them in order
+       (vendored `loro-internal-1.13.9`, `txn.rs`).
+     - 1.17.1 still emits after releasing the lock and after observers run, so a reentrant or
+       concurrent commit can publish out of causal order.
+     - Both engines publish to the Edge through local updates (`doc_host.rs`,
+       `chat2_host.rs`).
+     - Re-apply it as a vendored `loro-internal-1.17.1`, with Crew's tests.
 4. **Crew-only document data:**
    - `commandReceipts` (`acceptedAt` receipts);
    - annotation containers (`crewAnnotations`, `crewAnnotationCommands`);
