@@ -93,6 +93,21 @@ decodes all of it.
 
 Not carried: Crew's sidebar pins and preferences, and the command ledger's Crew-only tables.
 
+Rehearsed offline before the real run (`crew_import_rehearsal`). The setup:
+- a live snapshot taken by the script;
+- a read-only copy of the canary's own synced store, as its device;
+- no Edge.
+
+The results:
+- **Imported:** 631 chats and 9 projects in 5.8 s, with no errors. 5,420 ledger rows merged.
+- **Skipped:** 267 chats (sandbox chats whose transcripts aren't in the copy) and 1 project,
+  mapped onto the canary's own project at that folder.
+- **After:** the canary's workspace went from 57 chats to 688. 458 are on this device
+  (43 active); 230 are history from other hosts.
+- **No orphans:** none of this device's chats names a missing project.
+- **Transcripts:** 15 active ones open through the doc host (1,063 entries).
+- **Uploads:** 25 of 25 of Crew's upload paths read from the copy.
+
 ## Order
 
 Each step depends on the one before. The parity work (D and E) can run in parallel with A–C.
