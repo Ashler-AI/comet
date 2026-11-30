@@ -101,7 +101,7 @@
         "off_any": "Try the next Crew early."
       },
       "updates_self_description": "Crew updates itself: a new version downloads in the background and installs when you restart.",
-      "updates_description": "Crew's canary builds don't update themselves yet."
+      "updates_description": "This copy of Crew doesn't update itself."
     }
   },
   "shell": {

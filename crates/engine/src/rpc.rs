@@ -3436,6 +3436,7 @@ impl AuthRpc {
                 | methods::COMPLETE_SIGN_IN
                 | methods::SIGN_OUT
                 | methods::ACCESS_TOKEN
+                | methods::UPDATE_ACCESS_TOKEN
                 | methods::STEP_UP
                 | methods::DELETE_ACCOUNT
                 | methods::LIST_ORGS
@@ -3470,6 +3471,11 @@ impl RpcService for AuthRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "url": url }))
+            }
+            // Crew: the bearer for its private release feed alone (crew_auth.rs).
+            methods::UPDATE_ACCESS_TOKEN => {
+                let token = self.auth.update_access_token(params).await?;
+                RpcReply::value(&token)
             }
             methods::ACCESS_TOKEN => {
                 // Local IPC only: the relay refuses it (`zeron_rpc::local_only`).
@@ -7271,6 +7277,7 @@ mod tests {
         assert!(!forwardable(methods::ENGINE_READY));
         // The bearer is for local clients only, never a remote device's ask.
         assert!(!forwardable(methods::ACCESS_TOKEN));
+        assert!(!forwardable(methods::UPDATE_ACCESS_TOKEN));
         // An API key never leaves the device it was typed on: not forwarded,
         // not served to a peer through the relay, not an agent's to call.
         assert!(!forwardable(methods::ADD_AGENT_API_KEY));

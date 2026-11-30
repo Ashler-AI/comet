@@ -13,8 +13,10 @@
 //! - Signed in: `SignedIn { user, orgId: projectScope }`. No organizations,
 //!   runner, step-up, Cloud, vault or plugin keys ([`SCAFFOLD_UNSUPPORTED`]).
 //! - The bearer is an `sc_rc_` credential, good until revoked, with exec and
-//!   lifecycle scopes; it never leaves the engine. Its verification is kept
-//!   until sign-out, replacement or rejection; only outages expire.
+//!   lifecycle scopes. It leaves the engine only for the local app's update
+//!   checks against this engine's own Edge ([`Auth::update_access_token`]), as
+//!   Crew's app has it. Its verification is kept until sign-out, replacement
+//!   or rejection; only outages expire.
 //!
 //! Deferred: Crew's rejection fence (`AccessToken { generation }` through
 //! `TokenSource::invalidate`). Without it an Edge 401 doesn't send the engine
@@ -141,6 +143,55 @@ impl Auth {
     /// Crew's Scaffold authority (or a sandbox device grant) is this engine's.
     pub fn scaffold_enabled(&self) -> bool {
         self.inner.crew.enabled
+    }
+
+    /// `UpdateAccessToken` (`{edgeUrl}` → the bearer): Crew's release feed is
+    /// private (crates/update `crew`), so the app on this computer borrows
+    /// the sign-in for its update checks, as Crew's app does. Only a user's
+    /// sign-in, never a sandbox host's grant, and only for the Edge this
+    /// engine syncs with: the app names the origin it sends it to. (Local
+    /// IPC and the app's own token: `zeron_rpc::local_only`, `agent_allowed`.)
+    pub async fn update_access_token(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<String, zeron_rpc::RpcError> {
+        use zeron_rpc::RpcError;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Params {
+            edge_url: String,
+        }
+        let params: Params =
+            serde_json::from_value(params).map_err(|error| RpcError::BadParams(error.to_string()))?;
+        if self.device_mode()
+            || params.edge_url.trim().trim_end_matches('/') != self.edge_url().trim_end_matches('/')
+        {
+            return Err(RpcError::Failed(
+                "Update checks borrow the sign-in only for this engine's own Edge".into(),
+            ));
+        }
+        self.access_token()
+            .await
+            .map_err(|error| RpcError::Failed(error.to_string()))
+    }
+
+    /// The release feed this engine's updater follows: a signed-in Crew
+    /// zgx Canary app's engine reads Crew's private feed with its own sign-in
+    /// (crates/update `crew`), so its report is true and nothing asks Zeron's
+    /// public paths. None for a sandbox host or a build outside the app.
+    pub fn crew_release_feed(&self) -> Option<zeron_update::crew::Feed> {
+        if !cfg!(target_os = "macos")
+            || !self.scaffold_enabled()
+            || self.device_mode()
+            || !matches!(zeron_update::detect_install(), zeron_update::InstallKind::MacApp { .. })
+        {
+            return None;
+        }
+        let auth = self.clone();
+        Some(zeron_update::crew::Feed::canary(Arc::new(move || {
+            let auth = auth.clone();
+            Box::pin(async move { auth.access_token().await.map_err(anyhow::Error::from) })
+        })))
     }
 
     /// A sandbox host, signed in with its device grant (never a user).

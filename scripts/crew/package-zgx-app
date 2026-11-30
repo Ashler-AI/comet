@@ -27,6 +27,16 @@
 #   NOTARYTOOL_KEYCHAIN_PROFILE=name                  then notarize and staple it,
 #                                                     and zip the stapled app
 #                                                     (<target>/package-crew-zgx/*.zip)
+#   COMET_MACOS_SIGNING_TEAM_ID=team                  the identity's team, which the
+#                                                     app pins to check its updates
+#                                                     against (crates/update `crew`)
+#   CREW_ZGX_VERSION=0.3.20-zgx.20261130.1            a release's own version (the
+#                                                     workflow's, from its tag): each
+#                                                     canary newer than the last, its
+#                                                     app and engine alike; with it,
+#                                                     a notarized build also writes
+#                                                     the release feed's files
+#                                                     (<target>/package-crew-zgx/feed)
 #
 # Needs Zig 0.16 for zgx's terminals (Ghostty): ZIG, or ~/.crew-zgx-dev/zig/zig.
 set -euo pipefail
@@ -52,10 +62,33 @@ zig="${ZIG:-$HOME/.crew-zgx-dev/zig/zig}"
 out="$target/package-crew-zgx"
 app="$out/$APP_NAME.app"
 
+workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml")"
+[[ -n "$workspace" ]] || die "no workspace version in Cargo.toml"
+# A release's version is the workspace's with -zgx.<date>.<n> (semver: newer
+# by date, then number, and older than the workspace's next release), so the
+# updater takes each canary over the last, and the engine restarts into the
+# bundle that replaced it. Without one, the workspace's: a build to install
+# by hand, never offered over a release.
+version="${CREW_ZGX_VERSION:-$workspace}"
+[[ "$version" == "$workspace" || "$version" =~ ^${workspace//./\\.}-zgx(\.[1-9][0-9]*)+$ ]] ||
+  die "CREW_ZGX_VERSION is the workspace's with -zgx.<date>.<n> ($workspace-zgx.20261130.1), not '$version'"
+# Every build stamps its version (the app's `zeron --version` and its updater,
+# the engine's own), and a signed one pins its team for its updates.
+stamp=()
+if [[ "$version" != "$workspace" ]]; then
+  stamp+=(ZERON_ENGINE_VERSION="$version" ZERON_BETA_VERSION="$version")
+fi
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+  [[ "${COMET_MACOS_SIGNING_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]] ||
+    die "a Developer ID build needs COMET_MACOS_SIGNING_TEAM_ID, its team, to pin for its updates"
+  stamp+=(CREW_ZGX_SIGNING_TEAM="$COMET_MACOS_SIGNING_TEAM_ID")
+fi
+
 cargo_build() {
   # (CI kept: scripts/local-cargo.py runs as cargo would there, not one
   # build at a time at two jobs as on a development Mac.)
-  "$root/scripts/crew/clean-env" CREW_FLAVOR="$FLAVOR" ZIG="$zig" ${CI:+CI="$CI"} ${build_env[@]+"${build_env[@]}"} \
+  "$root/scripts/crew/clean-env" CREW_FLAVOR="$FLAVOR" ZIG="$zig" ${CI:+CI="$CI"} \
+    ${stamp[@]+"${stamp[@]}"} ${build_env[@]+"${build_env[@]}"} \
     python3 "$root/scripts/local-cargo.py" build "$@"
 }
 # The engine (the root workspace), then the interface: apps/zgx is a
@@ -74,7 +107,6 @@ engine="$target/$profile/zeron-engine"
 interface="$target/zgx/$profile/zeron-zgx"
 [[ -x "$engine" && -x "$interface" ]] || die "the build left no $engine or $interface"
 
-version="$(grep -m1 '^version' "$root/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
 # What it was built from (the engine's own build id can name an older commit:
 # crates/engine/build.rs reads git only when it changes).
 commit="$(git -C "$root" rev-parse HEAD)"
@@ -85,7 +117,12 @@ install -m 755 "$interface" "$app/Contents/MacOS/zeron"
 install -m 755 "$engine" "$app/Contents/MacOS/zeron-engine"
 
 plist="$app/Contents/Info.plist"
-sed "s/__VERSION__/$version/" "$root/dist/macos/Info.plist" >"$plist"
+# (The short version stays numeric, as macOS wants; the app's and engine's
+# own are upstream's keys, which crates/update reads: `bundle_app_version`,
+# `bundle_engine_version`.)
+sed "s/__VERSION__/$workspace/" "$root/dist/macos/Info.plist" >"$plist"
+plutil -replace ZeronVersion -string "$version" "$plist"
+plutil -replace ZeronEngineVersion -string "$version" "$plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$plist"
 plutil -replace CFBundleName -string "$APP_NAME" "$plist"
 plutil -replace CFBundleDisplayName -string "$APP_NAME" "$plist"
@@ -148,6 +185,22 @@ if [[ -n "${NOTARYTOOL_KEYCHAIN_PROFILE:-}" ]]; then
   rm -rf "$notes" "$zip"
   ditto -c -k --keepParent "$app" "$zip"
   echo "zipped:   $zip"
+  # A release's files for Crew's feed (crates/update `crew`; the workflow
+  # publishes them): the stapled app as the updater unpacks it (`tar -xzf`,
+  # the bundle at the top, no AppleDouble or extended attributes: the
+  # signature and the ticket are files in the bundle), and its manifest.
+  if [[ "$version" != "$workspace" ]]; then
+    [[ "$(uname -m)" == arm64 ]] || die "the feed's app is Apple silicon's"
+    feed="$out/feed"
+    tarball="crew-zgx-canary-$version-macos-arm64-app.tar.gz"
+    rm -rf "$feed"
+    mkdir -p "$feed"
+    COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$feed/$tarball" -C "$out" "$APP_NAME.app"
+    sha256="$(shasum -a 256 "$feed/$tarball" | cut -d' ' -f1)"
+    printf '{"version":"%s","files":{"%s":{"sha256":"%s"}}}\n' "$version" "$tarball" "$sha256" \
+      >"$feed/desktop-zgx-canary-manifest.json"
+    echo "feed:     $feed ($tarball, sha256 $sha256)"
+  fi
 fi
 
 echo "packaged: $app ($profile, $(du -sh "$app" | cut -f1), from $commit)"

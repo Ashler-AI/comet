@@ -4174,7 +4174,7 @@
     },
     "about": {
       "updates": "通过安装新版本来更新",
-      "updates_line": "下载最新的 Crew canary 版本，并在“应用程序”中替换当前版本。"
+      "updates_line": "在“应用程序”中安装已签名的 Crew canary 版本：之后它会自动更新。"
     }
   }
 }

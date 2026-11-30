@@ -1474,6 +1474,10 @@ impl Engine {
         // The release channel a macOS app install follows lives in the data
         // dir (update-channel.json), so this report follows the app's choice.
         zeron_update::channel::set_data_dir(&config.data_dir);
+        // Crew: the app's engine reads Crew's private feed with its sign-in.
+        if let Some(feed) = auth.crew_release_feed() {
+            zeron_update::crew::configure(feed);
+        }
         let updater = zeron_update::Updater::spawn(config.edge_url.clone(), Some(quiescent));
         // A check that came due while the machine slept runs as it wakes,
         // so the loop needn't look at the clock each minute.

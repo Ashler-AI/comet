@@ -229,6 +229,12 @@ pub mod methods {
     /// calls refresh; the refresh token never leaves the engine. Local IPC
     /// only ([`crate::local_only`]): the device-room relay refuses it.
     pub const ACCESS_TOKEN: &str = "AccessToken";
+    /// Crew: `{edgeUrl}` → the bearer, for the app's update checks against
+    /// Crew's private release feed (crates/update `crew`), as Crew's app has
+    /// it. Only for the engine's own Edge, never a sandbox host's grant, and
+    /// local IPC only ([`crate::local_only`]): neither the relay nor an
+    /// agent's token reaches it.
+    pub const UPDATE_ACCESS_TOKEN: &str = "UpdateAccessToken";
     /// `{}` → `{url}`: a fresh interactive sign-in (as `SignIn`) whose
     /// exchange leaves the engine a one-time step-up ticket, kept in memory
     /// and never handed out. Needed before `DeleteAccount`.
@@ -756,6 +762,7 @@ pub fn local_only(method: &str) -> bool {
     matches!(
         method,
         methods::ACCESS_TOKEN
+            | methods::UPDATE_ACCESS_TOKEN
             | methods::STEP_UP
             // This device's background engine: whether it outlives its app.
             | methods::GET_BACKGROUND_SETTINGS

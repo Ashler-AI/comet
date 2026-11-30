@@ -4174,7 +4174,7 @@
     },
     "about": {
       "updates": "Updated by installing a newer build",
-      "updates_line": "Download the newest Crew canary and put it in Applications in place of this one."
+      "updates_line": "Install a signed Crew canary in Applications: it updates itself from then on."
     }
   }
 }

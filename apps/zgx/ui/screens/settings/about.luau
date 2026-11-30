@@ -178,9 +178,10 @@ end
 export type Update = { title: string, line: string, action: string?, accent: boolean? }
 
 function M.describe(a: About, doing: string): Update
-	-- Crew: no release feed yet (docs/crew/zgx-thin-port.md): a newer build
-	-- is installed by hand, and there's nothing to check.
-	if crew.on then
+	-- Crew: a canary updates itself from Crew's feed (src/about.rs), as the
+	-- Zeron app does below. A build that doesn't (one built here, or one that
+	-- can't replace itself) is replaced by hand, with nothing to check.
+	if crew.on and not a.self_updating then
 		return { title = ui.t("crew.about.updates"):get(), line = ui.t("crew.about.updates_line"):get() }
 	end
 	local current = a.engine_version

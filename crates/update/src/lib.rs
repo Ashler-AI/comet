@@ -43,6 +43,8 @@ use tokio::sync::watch;
 pub mod windows;
 
 pub mod channel;
+// Crew: its private release feed, once a process configures it.
+pub mod crew;
 pub mod desktop;
 pub mod transaction;
 pub use channel::Channel;
@@ -203,6 +205,9 @@ pub fn managed_dir(version: &str) -> String {
 
 /// `zeron-<ver>-macos-<arch>-app.tar.gz` — the macOS app update payload.
 pub fn mac_app_artifact(version: &str) -> String {
+    if let Some(feed) = crew::feed() {
+        return crew::artifact(&feed, version);
+    }
     let (_, arch) = platform_key();
     format!("zeron-{version}-macos-{arch}-app.tar.gz")
 }
@@ -385,6 +390,9 @@ pub async fn fetch_latest(edge_url: &str) -> anyhow::Result<Manifest> {
 
 /// [`fetch_latest`] from `channel`'s feed.
 pub async fn fetch_latest_on(edge_url: &str, channel: Channel) -> anyhow::Result<Manifest> {
+    if let Some(feed) = crew::feed() {
+        return crew::fetch_latest(&feed, edge_url).await;
+    }
     let mut manifest = fetch_latest_from(&channel.base(&release_base(edge_url)?)).await?;
     manifest.channel = channel;
     Ok(manifest)
@@ -550,6 +558,10 @@ pub const RELEASES_PAGE: &str = "https://github.com/zeronsh/zeron/releases";
 pub const LATEST_RELEASE_PAGE: &str = "https://github.com/zeronsh/zeron/releases/latest";
 
 fn release_base(edge_url: &str) -> anyhow::Result<String> {
+    // (Crew's feed first: no override reaches it.)
+    if crew::feed().is_some() {
+        return crew::release_base(edge_url);
+    }
     if let Ok(url) = std::env::var("ZERON_RELEASES_URL")
         && !url.trim().is_empty()
     {
@@ -1056,8 +1068,8 @@ pub(crate) async fn download_release_file_from(
         );
     }
     let partial = dest.with_extension("partial");
-    let resp = http_client()?
-        .get(&url)
+    let resp = crew::authorize(http_client()?.get(&url), expected, file)
+        .await?
         .send()
         .await
         .with_context(|| format!("downloading {url}"))?
@@ -1601,9 +1613,14 @@ pub async fn stage_mac_app(
     );
     let updates = data_dir.join("updates");
     let dir = updates.join(version);
-    let staged = dir.join("Zeron.app");
+    // (Crew: its own app's bundle, checked before anything in it runs.)
+    let bundle_name = crew::bundle_name();
+    let staged = dir.join(bundle_name);
     let staged_binary = staged.join("Contents/MacOS/zeron");
-    if staged_binary.exists() && verify_staged_binary(&staged_binary, version).await.is_ok() {
+    if staged_binary.exists()
+        && crew::verify_staged(&staged).is_ok()
+        && verify_staged_binary(&staged_binary, version).await.is_ok()
+    {
         return Ok(staged);
     }
     prune_stale_stages(&updates, version);
@@ -1623,13 +1640,17 @@ pub async fn stage_mac_app(
             &unpack.to_string_lossy(),
         ],
     )
-    .map(|()| unpack.join("Zeron.app"));
+    .map(|()| unpack.join(bundle_name));
     std::fs::remove_file(&tarball).ok();
     let unpacked = unpacked?;
     let unpacked_binary = unpacked.join("Contents/MacOS/zeron");
     if !unpacked_binary.exists() {
         let _ = std::fs::remove_dir_all(&dir);
-        bail!("app tarball {file} did not contain Zeron.app");
+        bail!("app tarball {file} did not contain {bundle_name}");
+    }
+    if let Err(err) = crew::verify_staged(&unpacked) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(err);
     }
     if let Err(err) = verify_staged_binary(&unpacked_binary, version).await {
         let _ = std::fs::remove_dir_all(&dir);

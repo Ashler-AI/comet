@@ -1,12 +1,17 @@
 name: Crew zgx canary (signed)
 
 # A Developer ID signed, notarized "Crew zgx Canary.app" from the thin port
-# (docs/crew/zgx-thin-port.md, slice 7), for people to install by hand beside
-# their other Crews. Built only when a `crew-zgx-canary-*` tag is pushed, so
-# pushes to the branch run nothing; never published: the zipped app is this
-# run's artifact.
+# (docs/crew/zgx-thin-port.md, slice 7), which installs beside the other Crews
+# and then updates itself. Built only when a `crew-zgx-canary-*` tag is pushed,
+# so pushes to the branch run nothing:
 #
 #   git tag crew-zgx-canary-YYYYMMDD-N <commit> && git push origin crew-zgx-canary-YYYYMMDD-N
+#
+# The tag names the release: <workspace>-zgx.YYYYMMDD.N (0.3.20-zgx.20261130.1),
+# newer than every earlier tag's. The zipped app is this run's artifact, and the
+# publish job puts the release in Crew zgx's private feed (crew-zgx-edge-staging's
+# own bucket: docs/crew/zgx-thin-port.md, "Updates"), where installed canaries
+# find it within the hour.
 #
 # Signing is Crew's release credentials (release.yml's macos job), packaging
 # scripts/crew/package-zgx-app, the zgx toolchain upstream's (Zig 0.16 for
@@ -33,10 +38,27 @@ jobs:
       CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
       NOTARYTOOL_KEYCHAIN_PROFILE: crew-zgx-canary
       CREW_ZGX_PROFILE: release
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Require Apple silicon runner
         run: test "$(uname -m)" = arm64
+      - name: Name the release from its tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^crew-zgx-canary-(20[0-9]{6})-([1-9][0-9]*)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME isn't crew-zgx-canary-YYYYMMDD-N"
+            exit 1
+          fi
+          workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          test -n "$workspace"
+          version="$workspace-zgx.${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          echo "CREW_ZGX_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Crew zgx Canary $version" >> "$GITHUB_STEP_SUMMARY"
       - name: Import Developer ID and notarization credentials
         shell: bash
         env:
@@ -150,10 +172,56 @@ jobs:
           xcrun stapler validate "$app"
           du -sh "$app"
           ls -la target/package-crew-zgx/
+      # What the updater compares (crates/update): the app's and the
+      # engine's version are the tag's, and so are the bundle's.
+      - name: Check the release's versions
+        run: |
+          set -euo pipefail
+          app="target/package-crew-zgx/Crew zgx Canary.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract ZeronVersion raw "$plist")" = "$CREW_ZGX_VERSION"
+          test "$(plutil -extract ZeronEngineVersion raw "$plist")" = "$CREW_ZGX_VERSION"
+          test "$("$app/Contents/MacOS/zeron" --version)" = "zeron $CREW_ZGX_VERSION"
+          test "$("$app/Contents/MacOS/zeron-engine" --version)" = "zeron-engine $CREW_ZGX_VERSION"
+      # The feed's app as an installed canary will see it: unpacked as the
+      # updater unpacks it, then the checks crates/update `crew` makes before
+      # anything in it runs (this team's Developer ID on the app and its
+      # engine, notarized).
+      - name: Check the feed's files
+        run: |
+          set -euo pipefail
+          feed=target/package-crew-zgx/feed
+          name="crew-zgx-canary-$CREW_ZGX_VERSION-macos-arm64-app.tar.gz"
+          manifest="$feed/desktop-zgx-canary-manifest.json"
+          test -f "$feed/$name" && test -f "$manifest"
+          test "$(find "$feed" -mindepth 1 | wc -l | tr -d ' ')" = 2
+          test "$(jq -r .version "$manifest")" = "$CREW_ZGX_VERSION"
+          test "$(jq -r --arg f "$name" '.files[$f].sha256' "$manifest")" = "$(shasum -a 256 "$feed/$name" | cut -d' ' -f1)"
+          check="$RUNNER_TEMP/feed-check"
+          rm -rf "$check"
+          mkdir -p "$check"
+          tar -xzf "$feed/$name" -C "$check"
+          test "$(ls "$check")" = "Crew zgx Canary.app"
+          copy="$check/Crew zgx Canary.app"
+          requirement() {
+            printf 'identifier "%s" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "%s"' \
+              "$1" "$COMET_MACOS_SIGNING_TEAM_ID"
+          }
+          codesign --verify --deep --strict --test-requirement "=$(requirement ai.ashler.crew.zgx-canary)" "$copy"
+          codesign --verify --strict --test-requirement "=$(requirement ai.ashler.crew.zgx-canary.engine)" "$copy/Contents/MacOS/zeron-engine"
+          spctl --assess --type execute --ignore-cache --no-cache --verbose=2 "$copy"
+          xcrun stapler validate "$copy"
+          ls -la "$feed"
       - uses: actions/upload-artifact@v4
         with:
           name: crew-zgx-canary-macos-arm64
           path: target/package-crew-zgx/*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-zgx-canary-feed
+          path: target/package-crew-zgx/feed/
           if-no-files-found: error
           retention-days: 14
       - name: Remove temporary signing credentials
@@ -165,3 +233,41 @@ jobs:
             security delete-keychain "$CODESIGN_KEYCHAIN"
           fi
           rm -f "$RUNNER_TEMP/crew-signing.p12"
+
+  publish:
+    # The release into Crew zgx's private feed: crew-zgx-edge-staging's own
+    # bucket, which it serves to the signed in (docs/crew/zgx-thin-port.md,
+    # "Updates"). The comet-staging environment's Cloudflare token can write
+    # any bucket in Crew's account, so scripts/crew/publish-zgx-canary.mjs
+    # names its one bucket itself and publishes only a newer release: the app
+    # first, then the manifest that names it.
+    needs: macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: comet-staging
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install the Edge's wrangler
+        run: npm ci --prefix edge
+      - name: Test the publisher
+        run: node --test scripts/crew/publish-zgx-canary.test.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: crew-zgx-canary-feed
+          path: ${{ runner.temp }}/feed
+      - name: Publish to Crew zgx's feed
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+          VERSION: ${{ needs.macos.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test -n "$VERSION"
+          node scripts/crew/publish-zgx-canary.mjs "$RUNNER_TEMP/feed" "$VERSION" edge/node_modules/.bin/wrangler
+          echo "### Published Crew zgx Canary $VERSION to its feed" >> "$GITHUB_STEP_SUMMARY"

@@ -838,6 +838,50 @@ async fn scaffold_mode_refuses_the_access_token_and_upstream_account_calls() {
     assert_eq!(dev_rpc.call(methods::ACCESS_TOKEN, serde_json::json!({})).await.unwrap()["token"], "dev-user");
 }
 
+/// Crew's release feed is private (crates/update `crew`): the app on this
+/// computer borrows the sign-in for its update checks (`UpdateAccessToken`),
+/// only for the Edge this engine syncs with, never a sandbox host's grant,
+/// and never over the relay or to an agent.
+#[tokio::test]
+async fn the_sign_in_is_lent_for_update_checks_against_its_own_edge_alone() {
+    use zeron_sync::scaffold_auth::DeviceConfig;
+    let server = ManagedServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth = server.auth(dir.path());
+    let rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(auth.clone())));
+    let ask = |edge: String| rpc.call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({ "edgeUrl": edge }));
+    for elsewhere in ["https://edge.example", "http://127.0.0.1:9", ""] {
+        assert!(matches!(ask(elsewhere.into()).await, Err(RpcError::Failed(_))), "{elsewhere}");
+    }
+    assert_eq!(server.calls(), (0, 0), "a refusal asks nobody anything");
+    assert_eq!(ask(server.origin.clone()).await.unwrap(), "sc_rc_old");
+    assert_eq!(ask(format!("{}/", server.origin)).await.unwrap(), "sc_rc_old");
+    // (Over a transport only a capability error keeps its kind.)
+    let missing = rpc.call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({})).await.unwrap_err();
+    assert!(missing.to_string().contains("edgeUrl"), "{missing}");
+    assert!(zeron_rpc::local_only(methods::UPDATE_ACCESS_TOKEN));
+    assert!(!zeron_rpc::agent_allowed(methods::UPDATE_ACCESS_TOKEN));
+
+    // A sandbox host's grant isn't lent, for any Edge (and nothing is asked).
+    let host = tempfile::tempdir().unwrap();
+    let mut config = AuthConfig::new(&server.origin, host.path());
+    config.scaffold = Some(server.scaffold());
+    config.device = Some(DeviceConfig {
+        join_grant: format!("cg1.{}.grant", "0123456789abcdef0123456789abcdef"),
+        device_id: "device-e9".into(),
+        session_id: "session".into(),
+        deployment_id: "deployment".into(),
+        sandbox_id: "sandbox".into(),
+        lifecycle_epoch: 9,
+    });
+    let host_rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(Auth::new(config))));
+    let refused = host_rpc
+        .call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({ "edgeUrl": server.origin }))
+        .await;
+    assert!(matches!(refused, Err(RpcError::Failed(_))), "{refused:?}");
+    assert_eq!(server.device_calls(), 0);
+}
+
 async fn consumers(auth: &Auth) -> Vec<Result<String, TokenError>> {
     let barrier = Arc::new(tokio::sync::Barrier::new(20));
     let mut tasks = tokio::task::JoinSet::new();

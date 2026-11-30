@@ -11,6 +11,10 @@
 //! release even when it's older. The engine follows the new bundle by
 //! itself once nothing runs.
 //!
+//! **Crew zgx Canary** does the same from Crew's private feed on its Edge
+//! (crates/update `crew`, configured in [`Desktop::start`]), with the sign-in
+//! its engine lends (`UpdateAccessToken`), and has no channels.
+//!
 //! **A development build** has no bundle to update: the page shows the
 //! engine's updater (the engine on this computer, which knows its version and the
 //! newest release and updates an install it manages), as before.
@@ -121,12 +125,6 @@ impl Desktop {
     /// The app's own updater, in an install that updates itself (a macOS
     /// app bundle); none in a development build.
     fn start() -> Option<Rc<Self>> {
-        // Crew: no release feed yet (Crew's update channels are deferred:
-        // docs/crew/zgx-thin-port.md), so nothing asks the Edge for Zeron's
-        // releases; About says how a canary is updated instead.
-        if crate::crew::MODE {
-            return None;
-        }
         let install = zeron_update::detect_install();
         if !install.supports_desktop_update() {
             return None;
@@ -152,6 +150,11 @@ impl Desktop {
             }
         }
         let edge = crate::auth::endpoint().edge;
+        // Crew: Crew's private feed on its Edge (crates/update `crew`), read
+        // with the sign-in the engine lends for it, never Zeron's.
+        if crate::crew::MODE {
+            zeron_update::crew::configure(crate::crew::release_feed(&edge)?);
+        }
         let checker = {
             let _runtime = tokio().enter();
             Updater::spawn_desktop(edge.clone())
@@ -282,7 +285,8 @@ impl Desktop {
         let status = status.as_ref();
         let channel = zeron_update::channel::read(&self.data_dir).channel;
         fields.push(("self_updating", Value::Bool(self.self_updating())));
-        fields.push(("channels", Value::Bool(self.install.follows_channels())));
+        // (Crew's feed has one channel.)
+        fields.push(("channels", Value::Bool(self.install.follows_channels() && !crate::crew::MODE)));
         fields.push(("channel", Value::from(channel.as_str())));
         // (The floor is macOS's alone.)
         if matches!(self.install, InstallKind::MacApp { .. }) {
@@ -434,6 +438,9 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let a = about.clone();
     host.action("about.channel", move |beta| {
         let Some(desktop) = a.desktop.borrow().clone() else { return };
+        if crate::crew::MODE {
+            return;
+        }
         *desktop.note.borrow_mut() = None;
         match zeron_update::desktop::choose_channel(&desktop.data_dir, beta.truthy()) {
             Ok(_) => {
@@ -568,8 +575,8 @@ impl About {
             ("switch", Value::Bool(false)),
             ("flow", Value::from("idle")),
         ];
-        // Crew: a canary is an app bundle that doesn't update itself (no
-        // updater: `Desktop::start`), packaged all the same.
+        // Crew: whether this is a packaged app, for when it doesn't update
+        // itself (no `Desktop`: it can't replace itself, or no engine yet).
         if crate::crew::MODE {
             let packaged = matches!(zeron_update::detect_install(), InstallKind::MacApp { .. });
             fields.push(("packaged", Value::Bool(packaged)));

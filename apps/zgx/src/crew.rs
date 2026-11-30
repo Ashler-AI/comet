@@ -113,6 +113,26 @@ pub fn endpoint_at(data_dir: Option<&Path>) -> Endpoint {
     }
 }
 
+/// Crew's release feed for this app (crates/update `crew`, src/about.rs):
+/// each request borrows the engine's sign-in on a connection of its own
+/// (`UpdateAccessToken`, which the engine lends for `edge` alone). None
+/// without an engine to ask.
+pub fn release_feed(edge: &str) -> Option<zeron_update::crew::Feed> {
+    let engine = crate::engine::get();
+    let config = engine.config()?;
+    let (port, data_dir, edge) = (config.port, config.data_dir.clone(), edge.to_owned());
+    Some(zeron_update::crew::Feed::canary(zeron_update::crew::blocking_token(move || {
+        let token = crate::engine::rpc::call_blocking(
+            port,
+            &data_dir,
+            "UpdateAccessToken",
+            json!({ "edgeUrl": edge }),
+            std::time::Duration::from_secs(10),
+        )?;
+        token.as_str().map(str::to_owned).ok_or_else(|| "the engine lent no sign-in".to_owned())
+    })))
+}
+
 /// The engine's data dir, as src/engine/manager.rs resolves it (none where it
 /// refuses one). (The edge and client it's given don't move it.)
 fn engine_data_dir() -> Option<PathBuf> {
