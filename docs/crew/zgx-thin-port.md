@@ -1316,6 +1316,17 @@ first gap to close after "Use zgx beside Staging".
   src/main.rs and its quit hook never ran. Upstream's Zeron app has the same gap. Fixed
   in `11fef99e7`: the install also runs from AppKit's will-terminate notification (at
   most once). Releases 3 and 4 (`e54259a62`) carry it.
+- Release 2 → 3 (run 46479438236): a check from Check for Updates… staged release 3 in
+  16 s; closed, it installed; opened again, its engine followed in 6 s.
+- **The fix, verified.** Release 3 → 4 (run 46481205504, published 19:19Z): staged at
+  19:20:12Z; quit by Apple event (`terminate:`, as ⌘Q) at 19:20:19Z, it installed
+  release 4 as it quit (the old bundle aside, staging emptied, the quit still 2 s).
+  Opened again: the app on release 4, its engine on release 4 within 6 s, the old bundle
+  pruned at the engine's first check, same device and its 47 chats.
+- An app's first check, 2 s after it opens on an update, can come while its engine is
+  still restarting onto the new bundle: it failed with "Sign in to Crew …: offline",
+  and the 60 s retry passed. `6126f43b8` words it as what happened ("Crew's engine
+  isn't running yet").
 
 ### Upstream merges
 
