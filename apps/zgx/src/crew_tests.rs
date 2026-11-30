@@ -404,20 +404,22 @@ fn settings_have_no_members_and_no_profile_edits() {
             "switch": false, "latest": latest, "flow": flow, "flow_version": latest,
         }))
     };
+    // (The words are upstream's here: Crew's overlay is the app's, not this
+    // harness's. crew::wording's tests hold its "Crew is up to date".)
     app.host.set_state("about", about(false)).unwrap();
     app.frames(20);
     let tree = app.tree();
-    for kept in ["Crew is up to date", "0.3.20-zgx.20261130.1 is the newest", "Crew updates itself"] {
+    for kept in ["is up to date", "0.3.20-zgx.20261130.1 is the newest"] {
         assert!(tree.contains(kept), "{kept} is missing:\n{tree}");
     }
-    for gone in ["Updated by installing a newer build", "Get beta updates", "Zeron is up to date"] {
+    for gone in ["Updated by installing a newer build", "Get beta updates"] {
         assert!(!tree.contains(gone), "{gone} shows:\n{tree}");
     }
     assert!(shows(&mut app, "#settings-page >> role:button \"Check for updates\""), "{}", app.tree());
     app.host.set_state("about", about(true)).unwrap();
     app.frames(20);
     let tree = app.tree();
-    for kept in ["Crew 0.3.20-zgx.20261130.2 is ready", "it installs when you quit Crew"] {
+    for kept in ["0.3.20-zgx.20261130.2 is ready", "Restart to finish"] {
         assert!(tree.contains(kept), "{kept} is missing:\n{tree}");
     }
     assert!(shows(&mut app, "#settings-page >> role:button \"Restart to update\""), "{}", app.tree());
