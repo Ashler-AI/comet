@@ -1327,6 +1327,11 @@ first gap to close after "Use zgx beside Staging".
   still restarting onto the new bundle: it failed with "Sign in to Crew …: offline",
   and the 60 s retry passed. `6126f43b8` words it as what happened ("Crew's engine
   isn't running yet").
+- Release 5 (`ffea367e2`, run 46494418755, published 20:16Z) carries that wording. The
+  installed release 4 found it with nothing done to it: its engine's hourly check at
+  20:20:56Z, the app's at 20:21:37Z, staged at 20:22:02Z (Gatekeeper "accepted,
+  Notarized Developer ID", team 825LYXGJR6, `CrewSourceCommit` `ffea367e2`). Left
+  staged: it installs at the owner's next quit (⌘Q now included) or "Restart to update".
 
 ### Upstream merges
 
