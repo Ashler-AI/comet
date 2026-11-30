@@ -1392,6 +1392,8 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             applied_at INTEGER NOT NULL
          ) STRICT",
     )?;
+    // Crew: a store Crew 0.2.x numbered past the shared migrations (crew_store.rs).
+    crew_store::reconcile(conn)?;
     let current: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
@@ -1403,35 +1405,45 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             continue;
         }
         let tx = conn.transaction()?;
-        if let Some(column) = sql.strip_prefix("ADD COLUMN IF MISSING ") {
-            // `table column declaration`: an earlier build may have the
-            // column already (pre-release schemas were edited in place).
-            let mut parts = column.splitn(3, ' ');
-            let (Some(table), Some(name), Some(declaration)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                unreachable!("malformed migration: {sql}");
-            };
-            let present = tx
-                .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|column| column == name);
-            if !present {
-                tx.execute_batch(&format!("ALTER TABLE \"{table}\" ADD COLUMN {name} {declaration}"))?;
-            }
-        } else {
-            tx.execute_batch(sql)?;
-        }
+        apply_migration(&tx, sql)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, now_ms()],
         )?;
         tx.commit()?;
     }
+    // Crew: its own schema stays on every store, for a rollback to 0.2.x.
+    crew_store::ensure_crew_schema(conn)?;
     Ok(())
 }
+
+/// One migration's statements. `ADD COLUMN IF MISSING table column
+/// declaration` adds the column only where it's missing: an earlier build
+/// may have it already (pre-release schemas were edited in place).
+fn apply_migration(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<(), StoreError> {
+    if let Some(column) = sql.strip_prefix("ADD COLUMN IF MISSING ") {
+        let mut parts = column.splitn(3, ' ');
+        let (Some(table), Some(name), Some(declaration)) = (parts.next(), parts.next(), parts.next())
+        else {
+            unreachable!("malformed migration: {sql}");
+        };
+        let present = tx
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|column| column == name);
+        if !present {
+            tx.execute_batch(&format!("ALTER TABLE \"{table}\" ADD COLUMN {name} {declaration}"))?;
+        }
+    } else {
+        tx.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+#[path = "crew_store.rs"]
+mod crew_store;
 
 /// Fold and truncate a bloated WAL, then reclaim free pages if they dominate
 /// the file. Every step is best-effort — failures (including SQLITE_BUSY from
