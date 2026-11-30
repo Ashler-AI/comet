@@ -145,3 +145,71 @@ describe("authenticated private GCS release feed", () => {
     expect(upstream).toHaveBeenCalledTimes(2);
   });
 });
+
+// Crew zgx's own feed (wrangler.crew-zgx-staging.jsonc binds RELEASES): the
+// same files and headers, from its R2 bucket, never from Google.
+describe("Crew zgx's R2 release feed", () => {
+  const uploaded = new Date("2026-11-30T12:00:00Z");
+  const bucket = (objects: Record<string, string>) => {
+    const meta = (key: string) => ({ key, size: objects[key].length, httpEtag: `"etag-${key}"`, uploaded });
+    return {
+      get: vi.fn(async (key: string) => key in objects ? { ...meta(key), body: new Response(objects[key]).body } : null),
+      head: vi.fn(async (key: string) => key in objects ? meta(key) : null)
+    };
+  };
+  const tarball = "crew-zgx-canary-0.3.20-zgx.20261130.1-macos-arm64-app.tar.gz";
+  const manifest = JSON.stringify({ version: "0.3.20-zgx.20261130.1", files: { [tarball]: { sha256: "b".repeat(64) } } });
+
+  it("serves the manifest uncached and the app as immutable, without asking Google", async () => {
+    const upstream = vi.fn();
+    vi.stubGlobal("fetch", upstream);
+    const releases = bucket({ "releases/desktop-zgx-canary-manifest.json": manifest, [`releases/${tarball}`]: "app bytes" });
+    const feed = { ...env, RELEASES: releases as unknown as R2Bucket };
+    const token = vi.fn(async () => "unused");
+
+    const listed = await fetchReleaseObject(feed, "desktop-zgx-canary-manifest.json", "GET", token);
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe(manifest);
+    expect(listed.headers.get("content-type")).toBe("application/json");
+    expect(listed.headers.get("cache-control")).toBe("private, no-store");
+
+    const app = await fetchReleaseObject(feed, tarball, "GET", token);
+    expect(await app.text()).toBe("app bytes");
+    expect(app.headers.get("content-type")).toBe("application/octet-stream");
+    expect(app.headers.get("content-length")).toBe("9");
+    expect(app.headers.get("etag")).toBe(`"etag-releases/${tarball}"`);
+    expect(app.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+
+    expect(releases.get).toHaveBeenCalledWith(`releases/${tarball}`);
+    expect(upstream).not.toHaveBeenCalled();
+    expect(token).not.toHaveBeenCalled();
+  });
+
+  it("answers HEAD from metadata alone, and 404 for what isn't there", async () => {
+    const releases = bucket({ [`releases/${tarball}`]: "app bytes" });
+    const feed = { RELEASES: releases as unknown as R2Bucket };
+    const head = await fetchReleaseObject(feed, tarball, "HEAD");
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect(head.headers.get("content-length")).toBe("9");
+    expect(releases.get).not.toHaveBeenCalled();
+    const missing = await fetchReleaseObject(feed, "desktop-zgx-canary-manifest.json", "GET");
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "not_found" });
+  });
+
+  it("still refuses names outside the feed's alphabet before reading the bucket", async () => {
+    const releases = bucket({});
+    const feed = { RELEASES: releases as unknown as R2Bucket };
+    for (const file of ["../blobs", "releases/x", "a b"]) {
+      expect((await fetchReleaseObject(feed, file, "GET")).status).toBe(400);
+    }
+    expect(releases.get).not.toHaveBeenCalled();
+  });
+
+  it("is unavailable, not Google's, when a bucket read fails", async () => {
+    const feed = { RELEASES: { get: async () => { throw new Error("r2 down"); } } as unknown as R2Bucket };
+    const response = await fetchReleaseObject(feed, tarball, "GET");
+    expect(response.status).toBe(502);
+  });
+});

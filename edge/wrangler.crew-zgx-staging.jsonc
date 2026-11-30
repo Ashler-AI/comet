@@ -40,7 +40,13 @@
       "new_sqlite_classes": ["AuthGrant", "DeviceRoom", "PreviewRoom", "RegistryRoom", "ChatRoom"]
     }
   ],
-  "r2_buckets": [{ "binding": "BLOBS", "bucket_name": "crew-zgx-staging-blobs" }],
+  // RELEASES: the Crew zgx Canary app's private release feed (Crew's
+  // authenticated /api/releases, src/crew/release-feed.ts), which
+  // .github/workflows/crew-zgx-canary.yml publishes to.
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "crew-zgx-staging-blobs" },
+    { "binding": "RELEASES", "bucket_name": "crew-zgx-staging-releases" }
+  ],
   "vars": {
     "AUTH_MODE": "scaffold",
     "ENVIRONMENT": "crew-zgx-staging",

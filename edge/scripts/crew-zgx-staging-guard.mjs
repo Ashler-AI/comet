@@ -11,7 +11,8 @@ import { readFileSync } from "node:fs";
 
 const NAME = "crew-zgx-edge-staging";
 const ENVIRONMENT = "crew-zgx-staging";
-const BUCKET = "crew-zgx-staging-blobs";
+// Its own buckets: attachments, and the canary app's release feed.
+const BUCKETS = { BLOBS: "crew-zgx-staging-blobs", RELEASES: "crew-zgx-staging-releases" };
 const MIGRATION_PREFIX = "crew-zgx-staging-";
 const BINDINGS = {
   AUTH_GRANTS: "AuthGrant",
@@ -82,9 +83,11 @@ export function problems(config) {
     );
   }
   const buckets = config.r2_buckets ?? [];
+  const named = Object.entries(BUCKETS);
   check(
-    buckets.length === 1 && buckets[0].binding === "BLOBS" && buckets[0].bucket_name === BUCKET,
-    `buckets aren't exactly BLOBS → ${BUCKET}`,
+    buckets.length === named.length &&
+      named.every(([binding, name]) => buckets.some((b) => b.binding === binding && b.bucket_name === name)),
+    `buckets aren't exactly ${named.map(([binding, name]) => `${binding} → ${name}`).join(", ")}`,
   );
   for (const bucket of buckets) check(!("jurisdiction" in bucket), "a bucket names a jurisdiction");
   check(config.vars?.AUTH_MODE === "scaffold", "AUTH_MODE isn't scaffold");

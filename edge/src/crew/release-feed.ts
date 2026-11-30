@@ -2,6 +2,10 @@ export type ReleaseFeedEnv = {
   COMET_RELEASES_GCS_BUCKET?: string;
   GCP_RELEASE_SERVICE_ACCOUNT_EMAIL?: string;
   GCP_RELEASE_SERVICE_ACCOUNT_PRIVATE_KEY?: string;
+  /** Crew zgx's own feed (docs/crew/zgx-thin-port.md, "Updates"): bound only
+   * on its Edges (wrangler.crew-zgx-staging.jsonc), where it replaces Crew's
+   * GCS bucket. Its objects are `releases/<file>`, as in the GCS bucket. */
+  RELEASES?: R2Bucket;
 };
 
 type AccessTokenSource = (env: ReleaseFeedEnv) => Promise<string>;
@@ -9,7 +13,7 @@ type AccessTokenSource = (env: ReleaseFeedEnv) => Promise<string>;
 const encoder = new TextEncoder();
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const STORAGE_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only";
-const LATEST_ALIAS_RE = /^(?:(?:desktop(?:-staging)?|scaffold)-(?:manifest\.json|SHA256SUMS|latest\.txt)|manifest\.json|SHA256SUMS|install\.sh|latest\.txt)$/;
+const LATEST_ALIAS_RE = /^(?:(?:desktop(?:-staging|-zgx-canary)?|scaffold)-(?:manifest\.json|SHA256SUMS|latest\.txt)|manifest\.json|SHA256SUMS|install\.sh|latest\.txt)$/;
 
 const base64Url = (bytes: Uint8Array): string => {
   let binary = "";
@@ -89,6 +93,7 @@ export const fetchReleaseObject = async (
   if (!/^[A-Za-z0-9._-]{1,200}$/.test(file) || file.includes("..")) {
     return errorResponse("bad_request", 400, method);
   }
+  if (env.RELEASES) return fetchR2ReleaseObject(env.RELEASES, file, method);
   const bucket = env.COMET_RELEASES_GCS_BUCKET?.trim();
   if (!bucket) return errorResponse("release_feed_unavailable", 503, method);
 
@@ -117,9 +122,40 @@ export const fetchReleaseObject = async (
     const value = response.headers.get(name);
     if (value) headers.set(name, value);
   }
-  headers.set(
-    "cache-control",
-    LATEST_ALIAS_RE.test(file) ? "private, no-store" : "private, max-age=31536000, immutable"
-  );
+  headers.set("cache-control", cacheControl(file));
   return new Response(method === "HEAD" ? null : response.body, { status: 200, headers });
+};
+
+// A manifest moves with each release; an artifact's name is its version's.
+const cacheControl = (file: string): string =>
+  LATEST_ALIAS_RE.test(file) ? "private, no-store" : "private, max-age=31536000, immutable";
+
+/** The same bytes and headers from Crew zgx's R2 bucket (the router has
+ * authenticated the caller, as for GCS). */
+const fetchR2ReleaseObject = async (
+  bucket: R2Bucket,
+  file: string,
+  method: "GET" | "HEAD"
+): Promise<Response> => {
+  const key = `releases/${file}`;
+  let object: R2Object | R2ObjectBody | null;
+  try {
+    object = method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
+  } catch {
+    return errorResponse("release_fetch_failed", 502, method);
+  }
+  if (!object) return errorResponse("not_found", 404, method);
+  const headers = new Headers({
+    "content-type": file.endsWith(".json")
+      ? "application/json"
+      : file.endsWith(".txt") || file.endsWith("SHA256SUMS")
+        ? "text/plain; charset=utf-8"
+        : "application/octet-stream",
+    "content-length": String(object.size),
+    etag: object.httpEtag,
+    "last-modified": object.uploaded.toUTCString(),
+    "cache-control": cacheControl(file)
+  });
+  const body = method === "GET" && "body" in object ? object.body : null;
+  return new Response(body, { status: 200, headers });
 };
