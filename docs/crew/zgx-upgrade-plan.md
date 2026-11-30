@@ -108,6 +108,27 @@ The results:
 - **Transcripts:** 15 active ones open through the doc host (1,063 entries).
 - **Uploads:** 25 of 25 of Crew's upload paths read from the copy.
 
+**Run on the owner's canary (2026-11-30, release `crew-zgx-canary-20261130-6`).**
+- **Snapshot:** `imports/crew-staging-20261130T2318`, 1,278 docs, over a read-only connection.
+- **Sessions carried:** Claude Code 205 of 207, Codex 47 of 47, OMP 104 of 108, Antigravity
+  28 of 90.
+- **Import:** 636 chats and 9 projects in 5.6 s, with no errors. The canary went from 58
+  chats to 694; 461 are on this device.
+- **Edge:** the registry's pending pushes are 0, so every row is acknowledged. Transcripts
+  are served whole (the largest has 653 entries).
+- **Uploads:** a Crew upload path reads from the copy through `ReadAttachmentChunk`.
+- **Resume:** a migrated Claude Code chat continued its carried session.
+  - Its first message had asked for an exact reply; asked what that was, it answered
+    `MIGRATION_PROBE_OK` in 5 s.
+  - The canary's copy of the session grew, and the original in `~/.claude` is unchanged.
+- **Check scripts:** read `WatchDocMessages` items at the top level. The frame is
+  `#[serde(flatten)]` (`{reset: […]}`), so an item has no `frame` key.
+
+The owner disliked the default (Zeron v3) interface, so the canary now uses upstream's
+built-in **Zeron v2** template (Settings → Templates): the single-page layout from before
+v3. Upstream kept it in step with the default since #1199 (2026-11-03). Whether to move to
+zgx waits on the owner's look at it.
+
 ## Order
 
 Each step depends on the one before. The parity work (D and E) can run in parallel with A–C.
