@@ -629,7 +629,9 @@ ui.composer.addEventListener('submit', async (event) => {
       }
     }
     if (!retrying && running() && (payload.model !== state.session.model || payload.reasoning !== (state.session.reasoning ?? null))) throw new Error('Stop the current turn before changing model or reasoning. Your message has been kept.');
-    if (!retrying && !running() && payload.model) {
+    // OMP's model runs on the session's Scaffold route, which is switched here first;
+    // Claude Code's and Codex's go with the run itself. (No harness: an older server, OMP.)
+    if (!retrying && !running() && payload.model && (state.session.harness ?? 'omp') === 'omp') {
       const separator = payload.model.indexOf('/');
       const providerId = payload.model.slice(0, separator);
       const provider = providerId === 'openai-codex' ? 'openai' : providerId === 'anthropic' ? 'anthropic' : null;
