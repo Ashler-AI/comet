@@ -171,7 +171,8 @@ in the browser panel.
 
 Canary `.4` (engine `41eeab422`), the trigger tests above:
 
-- three rounds of three ran at once, past the staging pool's six, and all finished;
+- three rounds of three overlapped. Staging's crew pool held at six running at once, and the
+  rest queued for a slot. All ten workers (nine tasks and one retry) finished;
 - an agent that died was retried by the Board and finished;
 - after the restart the boards came back on the same page addresses;
 - the pages showed the Board's markdown (bold, code) as text, never markup.
