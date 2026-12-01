@@ -11,11 +11,18 @@
 //   node scripts/crew/import-crew-profile.mjs sessions <copy> [--home <agent home>] [--from <home>]
 //       Clone the saved agent sessions this Mac's Crew chats resume from (Claude
 //       Code, Codex, OMP, Antigravity) into the zgx engine's agent home
-//       (<data>/home), so those chats continue there. Existing files are kept.
+//       (<data>/home), so those chats continue there. From a later copy, a
+//       session file that only grew in Crew is cloned again; one written here
+//       is kept.
 //   node scripts/crew/import-crew-profile.mjs status <copy> [--port 27959]
 //   node scripts/crew/import-crew-profile.mjs import <copy> [--port 27959]
 //       Ask the zgx engine serving <data> what the copy brings, or import it
 //       (CrewImportStatus / ImportCrewProfile, crates/engine/src/local_import.rs).
+//       A later copy also refreshes the chats an earlier one brought.
+//   node scripts/crew/import-crew-profile.mjs refresh [--crew …] [--into …] [--port 27959]
+//       All of it at once, for the moment Crew stops being used: a new copy,
+//       its sessions, its import; then the older copies' stores are let go
+//       (their uploads stay: transcripts read from them).
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -209,7 +216,36 @@ export function sessionFiles(session, { from, antigravityHomes }) {
   return [];
 }
 
-/** Clone each referenced session into `toHome`, keeping what's there. */
+/** Whether `copy` holds the first bytes of `source` and `source` has more:
+ * a session journal (append-only JSONL) that grew where it came from, while
+ * the copy here wasn't written to. */
+export function grewFrom(copy, source) {
+  const ours = readFileSync(copy);
+  const theirs = readFileSync(source);
+  return ours.length < theirs.length && theirs.subarray(0, ours.length).equals(ours);
+}
+
+/** A session's file or folder into `target`, file by file: one not there is
+ * cloned; one that only grew at its source (a later copy, Crew used
+ * meanwhile) is cloned again; any other is kept (written here). */
+function carry(file, target, tally) {
+  if (statSync(file).isDirectory()) {
+    for (const entry of readdirSync(file)) carry(path.join(file, entry), path.join(target, entry), tally);
+    return;
+  }
+  if (!existsSync(target)) {
+    clone(file, target);
+    tally.carried = true;
+  } else if (grewFrom(target, file)) {
+    rmSync(target);
+    clone(file, target);
+    tally.refreshed = true;
+  } else {
+    tally.kept = true;
+  }
+}
+
+/** Clone each referenced session into `toHome` (see `carry`). */
 export function carrySessions(copy, { toHome, from = home }) {
   const description = JSON.parse(readFileSync(path.join(copy, CREW_SOURCE_FILE), "utf8"));
   const antigravityHomes = [
@@ -218,21 +254,19 @@ export function carrySessions(copy, { toHome, from = home }) {
   ];
   const counts = {};
   for (const session of agentSessions(registryRows(copy), description.deviceId)) {
-    const count = (counts[session.harness] ??= { sessions: 0, carried: 0, kept: 0, missing: 0 });
+    const count = (counts[session.harness] ??= { sessions: 0, carried: 0, refreshed: 0, kept: 0, missing: 0 });
     count.sessions += 1;
     const files = sessionFiles(session, { from, antigravityHomes });
-    if (!files.length) count.missing += 1;
-    let carried = false;
-    for (const [file, rel] of files) {
-      const target = path.join(toHome, rel);
-      if (existsSync(target)) {
-        count.kept += 1;
-        continue;
-      }
-      clone(file, target);
-      carried = true;
+    if (!files.length) {
+      count.missing += 1;
+      continue;
     }
-    if (carried) count.carried += 1;
+    const tally = { carried: false, refreshed: false, kept: false };
+    for (const [file, rel] of files) carry(file, path.join(toHome, rel), tally);
+    // (A session counts once: carried, else refreshed, else kept.)
+    if (tally.carried) count.carried += 1;
+    else if (tally.refreshed) count.refreshed += 1;
+    else count.kept += 1;
   }
   return counts;
 }
@@ -261,6 +295,27 @@ export async function call(data, port, method, params, onItem = () => {}) {
 
 const dataOf = (copy) => path.dirname(path.dirname(copy));
 
+/** Import `copy` into the engine serving `data`, printing progress. */
+async function importCopy(data, port, copy) {
+  return await call(data, port, "ImportCrewProfile", { source: copy }, (item) => {
+    if (item.kind === "start") console.error(`importing ${item.chats} chats and ${item.spaces} projects`);
+    else if (item.kind === "chat" && (item.index + 1) % 50 === 0) console.error(`  ${item.index + 1}/${item.total}`);
+  });
+}
+
+/** The stores of copies older than `keep` (their uploads stay). */
+export function pruneCopies(into, keep) {
+  const imports = path.join(into, IMPORTS_DIR);
+  const pruned = [];
+  for (const name of readdirSync(imports)) {
+    const store = path.join(imports, name, "docs.sqlite3");
+    if (path.join(imports, name) === keep || !existsSync(path.join(imports, name, CREW_SOURCE_FILE)) || !existsSync(store)) continue;
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(store + suffix, { force: true });
+    pruned.push(name);
+  }
+  return pruned;
+}
+
 async function main(argv) {
   const [command, ...rest] = argv;
   const flags = {};
@@ -268,6 +323,17 @@ async function main(argv) {
   for (let i = 0; i < rest.length; i++) {
     if (rest[i].startsWith("--")) flags[rest[i].slice(2)] = rest[++i];
     else positional.push(rest[i]);
+  }
+  if (command === "refresh") {
+    const into = expand(flags.into ?? "~/.crew-zgx-canary");
+    const port = Number(flags.port ?? 27959);
+    const made = snapshot({ crew: expand(flags.crew ?? "~/.crew-staging"), into, profile: flags.profile });
+    const sessions = carrySessions(made.copy, { toHome: path.join(into, "home"), from: home });
+    const summary = await importCopy(into, port, made.copy);
+    const pruned = summary?.errors?.length === 0 ? pruneCopies(into, made.copy) : [];
+    console.log(JSON.stringify({ copy: made.copy, sessions, import: summary, pruned }, null, 2));
+    if (summary?.errors?.length) process.exitCode = 1;
+    return;
   }
   if (command === "snapshot") {
     const made = snapshot({
@@ -291,14 +357,11 @@ async function main(argv) {
   } else if (command === "status") {
     console.log(JSON.stringify(await call(data, port, "CrewImportStatus", { source: copy })));
   } else if (command === "import") {
-    const summary = await call(data, port, "ImportCrewProfile", { source: copy }, (item) => {
-      if (item.kind === "start") console.log(`importing ${item.chats} chats and ${item.spaces} projects`);
-      else if (item.kind === "chat" && (item.index + 1) % 50 === 0) console.log(`  ${item.index + 1}/${item.total}`);
-    });
+    const summary = await importCopy(data, port, copy);
     console.log(JSON.stringify(summary, null, 2));
     if (summary?.errors?.length) process.exitCode = 1;
   } else {
-    throw new Error("usage: import-crew-profile.mjs snapshot|sessions|status|import …");
+    throw new Error("usage: import-crew-profile.mjs snapshot|sessions|status|import|refresh …");
   }
 }
 

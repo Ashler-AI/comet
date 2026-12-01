@@ -4850,6 +4850,7 @@ impl RpcService for EngineRpc {
                             "importedChats": 0, "importedSpaces": 0,
                             "skippedChats": 0, "skippedSpaces": 0,
                             "journalsCopied": 0, "ledgerRowsMerged": 0,
+                            "refreshedChats": 0, "refreshDeferred": 0,
                             "errors": [format!("{err}")],
                         }));
                     }

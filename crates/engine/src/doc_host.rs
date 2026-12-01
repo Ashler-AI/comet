@@ -1987,6 +1987,13 @@ impl DocHost {
         &self.inner.config.device_id
     }
 
+    /// Whether `chat_id`'s doc is open here (a handle is held): its store
+    /// rows are then the handle's to write (a Crew import's refresh leaves
+    /// such a chat for another run, local_import.rs).
+    pub fn is_open(&self, chat_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(chat_id)
+    }
+
     /// Open (or return) the chat's doc handle: load the local snapshot (or init fresh),
     /// start the change-driven task, and request budgeted sync when configured.
     pub fn open(&self, chat_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {

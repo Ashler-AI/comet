@@ -12,6 +12,7 @@ import {
   checkInto,
   claudeProjectDir,
   copyName,
+  pruneCopies,
   sessionFiles,
   snapshot,
 } from "./import-crew-profile.mjs";
@@ -93,7 +94,7 @@ test("each harness's saved session is found where it keeps them", () => {
   assert.deepEqual(rel({ harness: "claude-code", sessionId: "gone", cwd: "/w/repo" }), []);
 });
 
-test("a snapshot copies the store and uploads, reading Crew only; sessions keep what's there", { skip: !hasSqlite }, () => {
+test("a snapshot copies the store and uploads, reading Crew only; sessions keep what's written here and follow what grew", { skip: !hasSqlite }, () => {
   const root = mkdtempSync(path.join(tmpdir(), "crew-import-"));
   const crew = path.join(root, ".crew-staging");
   const profile = path.join(crew, "profiles/scaffold/k1");
@@ -129,8 +130,31 @@ test("a snapshot copies the store and uploads, reading Crew only; sessions keep 
   write(path.join(from, ".claude/projects/-w-repo/c3.jsonl"), "crew's");
   const toHome = path.join(into, "home");
   write(path.join(toHome, ".claude/projects/-w-repo/c3.jsonl"), "zgx's own");
-  assert.deepEqual(carrySessions(copy, { toHome, from }), { "claude-code": { sessions: 2, carried: 1, kept: 1, missing: 0 } });
+  assert.deepEqual(carrySessions(copy, { toHome, from }), { "claude-code": { sessions: 2, carried: 1, refreshed: 0, kept: 1, missing: 0 } });
   assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c1.jsonl"), "utf8"), "crew's");
   assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c3.jsonl"), "utf8"), "zgx's own");
   assert.ok(existsSync(path.join(from, ".claude/projects/-w-repo/c1.jsonl")), "the original stays");
+
+  // Crew goes on: c1 grows there (untouched here), c3 too (written here).
+  write(path.join(from, ".claude/projects/-w-repo/c1.jsonl"), "crew's\nmore");
+  write(path.join(from, ".claude/projects/-w-repo/c3.jsonl"), "crew's\nmore");
+  assert.deepEqual(carrySessions(copy, { toHome, from }), { "claude-code": { sessions: 2, carried: 0, refreshed: 1, kept: 1, missing: 0 } });
+  assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c1.jsonl"), "utf8"), "crew's\nmore");
+  assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c3.jsonl"), "utf8"), "zgx's own");
+});
+
+test("a refresh lets go of older copies' stores, keeping their uploads and the new copy", () => {
+  const into = mkdtempSync(path.join(tmpdir(), "crew-prune-"));
+  for (const name of ["crew-staging-1", "crew-staging-2"]) {
+    write(path.join(into, "imports", name, "crew-source.json"), "{}");
+    write(path.join(into, "imports", name, "docs.sqlite3"), "db");
+    write(path.join(into, "imports", name, "uploads", "ab12cd34-shot.png"), "png");
+  }
+  write(path.join(into, "imports", "something-else", "docs.sqlite3"), "not a copy");
+  const keep = path.join(into, "imports", "crew-staging-2");
+  assert.deepEqual(pruneCopies(into, keep), ["crew-staging-1"]);
+  assert.ok(!existsSync(path.join(into, "imports/crew-staging-1/docs.sqlite3")));
+  assert.ok(existsSync(path.join(into, "imports/crew-staging-1/uploads/ab12cd34-shot.png")), "its uploads stay");
+  assert.ok(existsSync(path.join(keep, "docs.sqlite3")), "the new copy stays");
+  assert.ok(existsSync(path.join(into, "imports/something-else/docs.sqlite3")), "not a Crew copy: left alone");
 });

@@ -506,6 +506,7 @@ impl EngineCore {
                 uploads.clone(),
                 !profile.managed_scaffold(),
             )
+            .with_doc_host(doc_host.clone())
         });
         // Logins started from another device publish their callback port to
         // the P2P service, which serves it to that device alone.

@@ -124,10 +124,22 @@ The results:
 - **Check scripts:** read `WatchDocMessages` items at the top level. The frame is
   `#[serde(flatten)]` (`{reset: […]}`), so an item has no `frame` key.
 
-The owner disliked the default (Zeron v3) interface, so the canary now uses upstream's
-built-in **Zeron v2** template (Settings → Templates): the single-page layout from before
-v3. Upstream kept it in step with the default since #1199 (2026-11-03). Whether to move to
-zgx waits on the owner's look at it.
+The owner disliked the default (Zeron v3) interface. Zeron v2 (upstream's earlier layout,
+a built-in template) barely differed, so the canary took Crew's look instead
+(zgx-thin-port.md, "Crew's look", releases 7–9). On that, the owner chose to move to zgx
+(2026-12-01).
+
+**The cutover's refresh.** Crew Staging kept being used after the first copy. A second
+copy at 2026-12-01T03:45Z had:
+- 5 new chats, all other hosts';
+- 28 transcripts that grew, 16 on this Mac.
+
+So a later copy refreshes what an earlier one brought:
+- **Engine:** `refresh_chat`. Crew's messages the chat lacks go into its chat outbox as one
+  Loro delta, under an id stable per copy. The doc host applies it on open and pushes it
+  as it syncs, and the row takes Crew's. A chat open here is deferred to another run.
+- **Script:** `sessions` clones again a session file that only grew in Crew, since its copy
+  here is a prefix of the original. One written here is kept.
 
 ## Order
 
