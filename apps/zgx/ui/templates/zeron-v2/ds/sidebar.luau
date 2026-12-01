@@ -262,6 +262,10 @@ export type Props = {
 -- Widths: Zeron's default, the inset either side, and the leading slot (a
 -- compact row's height); collapsed, the slot and its insets.
 local WIDE, PAD, SLOT = 256, 8, 30
+-- Crew (docs/crew/zgx-thin-port.md, "Crew's look"): a row's slot leads with
+-- its state (ds/session_row `mark`), set in this much further from the
+-- row's edge, about where Crew's sits.
+local CREW_INSET = if status.CREW then 8 else 0
 -- How far it resizes (Zeron's: 242 to 400, 256 by default).
 local MIN_W, MAX_W = 242, 400
 -- A regular session row: two lines (the title's 17, a gap, the detail's 14)
@@ -916,11 +920,13 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		-- Its slot: the rail's own size there; closed, the words' inset.
 		local slot = if railed() and not r.wide then RAIL_SLOT else SLOT
 		local leads = r.leads
+		-- (Crew: a session row's slot set in from its edge, `CREW_INSET`.)
+		local inset = if leads and not (railed() and not r.wide) then CREW_INSET else 0
 		local function slot_w(): number
 			if leads and not leads() then
 				return words_inset()
 			end
-			return slot
+			return slot + inset
 		end
 		-- Its words. (The rail's: its icon alone; no words to keep,
 		-- invisible, over the page.)
@@ -949,6 +955,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			ui.div {
 				w = if leads then eased(slot_w, SLIDE) else slot,
 				h = slot,
+				pl = inset,
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -1146,7 +1153,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	-- (14, centred in its slot); hidden, its words (its project's icon, or
 	-- its title), at their inset.
 	local function lead_at(): number
-		return if details.harness:get() then (SLOT - 14) / 2 else words_inset()
+		return if details.harness:get() then (SLOT - 14) / 2 + CREW_INSET else words_inset()
 	end
 	-- (`tree`: under a group's header, a branch off its trunk; `last`, the
 	-- trunk ending at it.)

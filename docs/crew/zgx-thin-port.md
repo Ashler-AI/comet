@@ -1506,6 +1506,19 @@ three restyles, each matching Crew's desktop. All are Crew-only (`ui.shared("cre
   - Upstream draws with swash and its own hinting, which zgx `05c9762e` measured
     furthest from Core Text at 1x. See `vendor/zgx-text/CREW.md` for moving the pin.
 
+Then, after a look at release 7, two more:
+- **The state further from the row's edge.** A session row's slot is 8 points wider for
+  Crew, set in on its left (`ds/sidebar.luau` `CREW_INSET`), so the state sits about as
+  far inside the row's highlight as Crew's (14 points).
+- **The transcript a size smaller, as Crew's.** The `zeron.prose.*` tokens take Crew's:
+  - body 14 on 22, headings 19/27, 16/24 and 15/22;
+  - code 12.5 on 18 (`markdown/render.rs`), where zgx had 15 on 24.
+
+  Settings → Appearance's text size still scales them.
+
+Zeron v2 replaces both files: its copies take the same changes, and its `.base.json`
+records the new defaults (zgx's `DefaultHasher`, as `live::hash`).
+
 Previewed live on the owner's canary before release, as a template overlay of the changed
 files: `templates/crew-look-preview` (Settings → Templates). Tests:
 - the UI suites for project (84), sidebar (54), status (7) and tile (8) pass;
