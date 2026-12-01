@@ -204,7 +204,9 @@ async fn the_follower_reads_on_from_its_cursor_and_each_change_reaches_the_files
         "worker": { "id": "bw_1", "status": "running", "sessionId": "rcs_1", "sessionUrl": "https://scaffold.example/s/rcs_1",
             "crew": { "sessionId": "agent-chat-1", "targetDeviceId": "comet-scaffold-sb1-e1" } } }));
     world.api.answer("lead-read", Ok(read_answer(vec![working], vec![], vec![], json!({ "claimed": 1, "blocked": 1 }), "c1", false)));
-    let done = task("bt_1first", "Count server lines", "done", json!({ "attempts": 1, "result": "server.mjs has 983 lines." }));
+    // Done, its worker finished: the Board no longer names its chat.
+    let done = task("bt_1first", "Count server lines", "done", json!({ "attempts": 1, "result": "server.mjs has 983 lines.",
+        "worker": { "id": "bw_1", "status": "finished", "sessionId": "rcs_1", "crew": null } }));
     let next = task("bt_2second", "Add them up", "done", json!({ "attempts": 1, "result": "The total is 3060." }));
     let summary = json!({ "seq": 7, "id": "bms_7", "kind": "summary", "text": "2 of 2 done: the total is 3060.", "createdAt": "2026-12-01T17:09:00Z" });
     world.api.answer("lead-read", Ok(read_answer(vec![done, next], vec![summary], vec![], json!({ "done": 2 }), "c2", false)));
@@ -219,7 +221,10 @@ async fn the_follower_reads_on_from_its_cursor_and_each_change_reaches_the_files
     assert!(!view.open_work());
     assert_eq!(view.cursor.as_deref(), Some("c2"));
     let card = std::fs::read_to_string(folder(&world).join("BOARD.md")).unwrap();
-    assert!(card.contains("[done] **Count server lines** `bt_1first`: server.mjs has 983 lines."), "{card}");
+    assert!(
+        card.contains("[done] **Count server lines** `bt_1first`: server.mjs has 983 lines. · chat `agent-chat-1`"),
+        "the finished worker keeps the chat it ran in: {card}"
+    );
     assert!(card.contains("## Latest summary"), "{card}");
     assert!(card.contains("2 of 2 done: the total is 3060."), "{card}");
 }
@@ -522,4 +527,141 @@ fn a_board_without_a_thread_yet_says_so_in_words() {
     assert!(card.starts_with("# Board\n"), "{card}");
     assert!(card.contains("None yet."), "{card}");
     assert!(!view.open_work());
+}
+
+#[tokio::test]
+async fn a_board_s_page_shows_its_state_and_follows_its_changes() {
+    let world = world();
+    world.api.answer("lead-start", Ok(started()));
+    world.api.then_always("lead-read", Ok(quiet("c1", json!({ "ready": 1, "blocked": 1 }))));
+    let port = world.boards.serve_pages().await.unwrap();
+    let view = world.boards.start(round()).await.unwrap();
+    let page = view.page.clone().expect("a page once they're served");
+    assert!(page.starts_with(&format!("http://127.0.0.1:{port}/b/")) && page.ends_with('/'), "{page}");
+
+    let http = reqwest::Client::new();
+    let html = http.get(&page).send().await.unwrap();
+    assert_eq!(html.status(), 200);
+    assert_eq!(html.headers()["referrer-policy"], "no-referrer", "a link out never carries the address");
+    assert!(html.headers()["content-security-policy"].to_str().unwrap().contains("connect-src 'self'"));
+    assert!(html.text().await.unwrap().contains("<title>Board</title>"));
+
+    let state: Value = http.get(format!("{page}state")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(state["threadKey"], format!("crew:{CHAT}"));
+    assert!(state.get("cursor").is_none() && state.get("pageToken").is_none(), "no secret in the state: {state}");
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 2);
+    assert!(state["linkScheme"].is_string());
+
+    let mut events = http.get(format!("{page}events")).send().await.unwrap();
+    assert_eq!(events.headers()["content-type"], "text/event-stream");
+    let first = String::from_utf8(events.chunk().await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(first.starts_with("data: {") && first.contains(&format!("crew:{CHAT}")), "{first}");
+    // A note changes the board: the stream says so.
+    world.api.answer("lead-say", Ok(json!({ "ok": true, "message": { "seq": 4, "id": "bms_4", "kind": "human",
+        "text": "Count blank lines too.", "createdAt": "2026-12-01T17:04:00Z" } })));
+    world.boards.say(CHAT, "Count blank lines too.", "note-0001").await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let chunk = String::from_utf8(events.chunk().await.unwrap().unwrap().to_vec()).unwrap();
+            if chunk.contains("Count blank lines too.") {
+                return chunk;
+            }
+        }
+    })
+    .await
+    .expect("the change came down the stream");
+    assert!(next.starts_with("data: "), "{next}");
+
+    let card = std::fs::read_to_string(folder(&world).join("BOARD.md")).unwrap();
+    assert!(card.contains(&format!("Live page, for Crew's browser panel: {page}")), "{card}");
+}
+
+#[tokio::test]
+async fn the_page_answers_only_at_its_own_address_and_takes_only_its_own_acts() {
+    let world = world();
+    world.api.answer("lead-start", Ok(started()));
+    world.api.then_always("lead-read", Ok(quiet("c1", json!({ "ready": 1, "blocked": 1 }))));
+    let port = world.boards.serve_pages().await.unwrap();
+    let page = world.boards.start(round()).await.unwrap().page.unwrap();
+    let http = reqwest::Client::new();
+
+    let rebound = http.get(&page).header("Host", "attacker.example").send().await.unwrap();
+    assert_eq!(rebound.status(), 421, "another name for this port (DNS rebinding)");
+    let unknown = http.get(format!("http://127.0.0.1:{port}/b/{}/state", "0".repeat(64))).send().await.unwrap();
+    assert_eq!(unknown.status(), 404);
+    let bare = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let slashless = bare.get(page.trim_end_matches('/')).send().await.unwrap();
+    assert_eq!(slashless.status(), 301, "the page's addresses are relative to its slash");
+
+    let form = http
+        .post(format!("{page}say"))
+        .header("Content-Type", "text/plain")
+        .body(r#"{"text":"x","requestId":"note-0001"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), 403, "a form's post needs no preflight: refused");
+    let foreign = http
+        .post(format!("{page}say"))
+        .header("Origin", "http://attacker.example")
+        .json(&json!({ "text": "x", "requestId": "note-0001" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 403, "another origin's post: refused");
+    assert!(world.api.calls("lead-say").is_empty(), "nothing went to the Board");
+
+    world.api.answer("lead-say", Ok(json!({ "ok": true, "message": { "seq": 4, "id": "bms_4", "kind": "human",
+        "text": "Count blank lines.", "createdAt": "2026-12-01T17:04:00Z" } })));
+    let said = http
+        .post(format!("{page}say"))
+        .header("Origin", format!("http://127.0.0.1:{port}"))
+        .json(&json!({ "text": "Count blank lines.", "requestId": "note-0001" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(said.status(), 200);
+    assert_eq!(world.api.calls("lead-say")[0]["text"], "Count blank lines.");
+
+    world.api.answer("lead-cancel", Ok(json!({ "ok": true, "cancelled": ["bt_2second"] })));
+    let cancelled: Value = http.post(format!("{page}cancel")).json(&json!({ "taskIds": ["bt_2second"] })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cancelled["cancelled"], json!(["bt_2second"]));
+    assert_eq!(world.api.calls("lead-cancel")[0]["taskIds"], json!(["bt_2second"]));
+
+    world.api.answer("lead-start", Ok(started()));
+    let added = http
+        .post(format!("{page}add"))
+        .json(&json!({ "title": "Check CI", "body": "Look at CI.", "requestId": "add-00000001" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200);
+    let sent = world.api.calls("lead-start").last().cloned().unwrap();
+    assert_eq!(sent["tasks"], json!([{ "title": "Check CI", "body": "Look at CI.", "after": [] }]));
+
+    let empty = http.post(format!("{page}say")).json(&json!({ "text": "  ", "requestId": "note-0002" })).send().await.unwrap();
+    assert_eq!(empty.status(), 400);
+    let words: Value = empty.json().await.unwrap();
+    assert_eq!(words["ok"], false);
+}
+
+#[tokio::test]
+async fn a_board_s_page_keeps_its_address_across_a_restart() {
+    let world = world();
+    world.api.answer("lead-start", Ok(started()));
+    world.api.then_always("lead-read", Ok(quiet("c1", json!({ "ready": 1, "blocked": 1 }))));
+    world.boards.serve_pages().await.unwrap();
+    let page = world.boards.start(round()).await.unwrap().page.unwrap();
+    world.boards.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let api = Arc::new(Scripted::default());
+    api.then_always("lead-read", Ok(quiet("c2", json!({ "ready": 1, "blocked": 1 }))));
+    let chats = Arc::new(Chats { cwd: Some(world.cwd.path().to_str().unwrap().to_owned()), device: HERE.into() });
+    let again = CrewBoard::from_parts(api, chats, world.store.path().join("crew-boards"), quick(), CancellationToken::new());
+    again.resume();
+    again.serve_pages().await.unwrap();
+    assert_eq!(again.read(CHAT, false).await.unwrap().page.as_deref(), Some(page.as_str()), "the same port and token");
+    let http = reqwest::Client::new();
+    assert_eq!(http.get(format!("{page}state")).send().await.unwrap().status(), 200);
 }

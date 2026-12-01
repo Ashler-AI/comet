@@ -381,11 +381,28 @@ pub struct BoardView {
     pub error: Option<String>,
     /// Counts each change, so a reader can say "since".
     pub version: u64,
+    /// The secret part of the board's page's address (random, kept with the
+    /// board, so a link to it lasts).
+    pub page_token: String,
+    /// The board's page, for Crew's browser panel, while this engine serves
+    /// it (crew_board_page.rs).
+    pub page: Option<String>,
+}
+
+/// A fresh page token: 32 random bytes, hex.
+fn page_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
 impl BoardView {
     fn new(chat_id: &str, folder: Option<String>) -> Self {
-        Self { chat_id: chat_id.to_owned(), thread_key: thread_key(chat_id), folder, ..Self::default() }
+        Self {
+            chat_id: chat_id.to_owned(),
+            thread_key: thread_key(chat_id),
+            folder,
+            page_token: page_token(),
+            ..Self::default()
+        }
     }
 
     /// Whether anything is still going: a task open, or an agent's question
@@ -412,9 +429,21 @@ impl BoardView {
 
     fn apply_tasks(&mut self, tasks: Vec<Task>) -> bool {
         let mut changed = false;
-        for task in tasks {
+        for mut task in tasks {
             if task.id.is_empty() {
                 continue;
+            }
+            // The Board names a worker's Crew chat only while it runs: the
+            // same worker's chat, learned before, is kept once it's done.
+            if let Some(worker) = task.worker.as_mut().filter(|worker| worker.crew.is_none())
+                && let Some(known) = self
+                    .tasks
+                    .iter()
+                    .find(|known| known.id == task.id)
+                    .and_then(|known| known.worker.as_ref())
+                    .filter(|known| known.id == worker.id)
+            {
+                worker.crew = known.crew.clone();
             }
             match self.tasks.iter_mut().find(|known| known.id == task.id) {
                 Some(known) if *known == task => {}
@@ -630,6 +659,8 @@ struct Inner {
     boards: Mutex<HashMap<String, Arc<Board>>>,
     /// Folders whose git ignore was seen to (once each).
     ignored: Mutex<HashSet<PathBuf>>,
+    /// The port the boards' pages are served on, once they are.
+    page_port: std::sync::OnceLock<u16>,
     timing: Timing,
     stop: CancellationToken,
 }
@@ -690,10 +721,31 @@ impl CrewBoard {
                 store,
                 boards: Mutex::new(HashMap::new()),
                 ignored: Mutex::new(HashSet::new()),
+                page_port: std::sync::OnceLock::new(),
                 timing,
                 stop,
             }),
         }
+    }
+
+    /// Serve the boards' pages (crew_board_page.rs) on this device's loopback,
+    /// and give each board its page's address. The port is kept, so a link
+    /// lasts across restarts while it's free.
+    pub async fn serve_pages(&self) -> std::io::Result<u16> {
+        std::fs::create_dir_all(&self.inner.store)?;
+        let port = page::serve(Arc::downgrade(&self.inner), self.inner.store.join("page-port"), self.inner.stop.clone()).await?;
+        let _ = self.inner.page_port.set(port);
+        let boards: Vec<Arc<Board>> = lock(&self.inner.boards).values().cloned().collect();
+        for board in boards {
+            let _gate = board.gate.lock().await;
+            let url = self.inner.page_url(&board.view.borrow().page_token);
+            self.inner.change(&board, |view| {
+                let changed = view.page != url;
+                view.page = url;
+                changed
+            });
+        }
+        Ok(port)
     }
 
     /// The boards kept from before, each followed again if it has work going
@@ -913,7 +965,24 @@ impl Inner {
         self.board(BoardView::new(chat_id, folder))
     }
 
-    fn board(&self, view: BoardView) -> Arc<Board> {
+    /// A board's page, while the pages are served.
+    fn page_url(&self, token: &str) -> Option<String> {
+        self.page_port.get().map(|port| format!("http://127.0.0.1:{port}/b/{token}/"))
+    }
+
+    /// The board whose page token is `token`.
+    fn by_token(&self, token: &str) -> Option<Arc<Board>> {
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        lock(&self.boards).values().find(|board| board.view.borrow().page_token == token).cloned()
+    }
+
+    fn board(&self, mut view: BoardView) -> Arc<Board> {
+        if view.page_token.len() != 64 {
+            view.page_token = page_token();
+        }
+        view.page = self.page_url(&view.page_token);
         let mut boards = lock(&self.boards);
         boards
             .entry(view.chat_id.clone())
@@ -1256,6 +1325,9 @@ pub fn render_board(view: &BoardView) -> String {
         }
         let _ = writeln!(out, "**{}** · {} agents at once", parts.join(" · "), thread.agents);
     }
+    if let Some(page) = &view.page {
+        let _ = writeln!(out, "Live page, for Crew's browser panel: {page}");
+    }
     if let Some(error) = &view.error {
         let since = view.synced_at.map(|at| format!(" (last read {})", ms_clock(at))).unwrap_or_default();
         let _ = writeln!(out, "_Crew couldn't read the Board{since}: {}_", one_line(error, 200));
@@ -1350,6 +1422,9 @@ pub fn render_task(task: &Task) -> String {
     let _ = writeln!(out, "\n## Instructions\n\n{}", if task.body.trim().is_empty() { "(none)" } else { task.body.trim() });
     out
 }
+
+#[path = "crew_board_page.rs"]
+mod page;
 
 #[cfg(test)]
 #[path = "crew_board_tests.rs"]

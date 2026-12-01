@@ -808,6 +808,12 @@ impl EngineCore {
         if self.crew_board.set(board.clone()).is_ok() {
             board.resume();
             self.sessions.offer_board_tools();
+            // Their pages, for Crew's browser panel (crew_board_page.rs).
+            tokio::spawn(async move {
+                if let Err(error) = board.serve_pages().await {
+                    tracing::warn!(%error, "crew: the boards' pages aren't served");
+                }
+            });
         }
     }
 
