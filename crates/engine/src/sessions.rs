@@ -308,6 +308,9 @@ struct Inner {
     /// The engine's own agent MCP endpoint ([`SessionsEngine::serve_mcp_endpoint`]):
     /// runs get a token for it instead of a `zeron mcp` process.
     mcp_endpoint: Mutex<Option<Arc<zeron_mcp::http::McpHttpServer>>>,
+    /// Crew: this engine leads Scaffold's Board ([`SessionsEngine::offer_board_tools`]),
+    /// so its chats' agents are offered the board tools.
+    board_tools: std::sync::atomic::AtomicBool,
     /// Per chat: who has its transcript open now, and when the last left.
     viewers: Arc<Viewers>,
     journal: Arc<RunJournal>,
@@ -525,6 +528,7 @@ impl SessionsEngine {
                 ipc_none: std::sync::atomic::AtomicBool::new(false),
                 ipc_token_file: Mutex::new(None),
                 mcp_endpoint: Mutex::new(None),
+                board_tools: std::sync::atomic::AtomicBool::new(false),
                 viewers: Arc::default(),
                 journal,
                 registry,
@@ -589,6 +593,14 @@ impl SessionsEngine {
     /// at dial time, so it follows token rotation across engine restarts.
     pub fn set_ipc_token_file(&self, path: std::path::PathBuf) {
         *lock(&self.inner.ipc_token_file) = Some(path);
+    }
+
+    /// Crew: this engine leads Scaffold's Board (crew_board.rs), so runs
+    /// started after this offer their agent the board tools.
+    pub fn offer_board_tools(&self) {
+        self.inner
+            .board_tools
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Serve Zeron's MCP tools to this engine's agents from the engine itself
@@ -3325,6 +3337,11 @@ impl Inner {
                 "1".to_owned(),
             );
         }
+        // Crew: this engine leads Scaffold's Board (crew_board.rs).
+        let board = self.board_tools.load(std::sync::atomic::Ordering::Acquire);
+        if board {
+            env.insert(zeron_proto::McpServer::BOARD_ENV.to_owned(), "1".to_owned());
+        }
         let endpoint = lock(&self.mcp_endpoint).clone();
         if let Some(endpoint) = endpoint {
             let origin = zeron_mcp::Origin {
@@ -3332,6 +3349,7 @@ impl Inner {
                 device_id: Some(self.device_id.clone()),
                 side_chats_only,
                 waits_on_background: waits,
+                board,
             };
             match endpoint.grant(origin) {
                 Ok(grant) => {

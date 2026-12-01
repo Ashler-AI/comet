@@ -954,6 +954,8 @@ pub struct EngineRpc {
     mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
     /// Crew: a Scaffold desktop's sandboxes behind the Cloud RPCs.
     crew_cloud: Option<std::sync::Arc<crate::crew_cloud::CrewCloud>>,
+    /// Crew: the boards a Scaffold desktop's chats lead.
+    crew_board: Option<std::sync::Arc<crate::crew_board::CrewBoard>>,
     engine_info: EngineInfo,
 }
 
@@ -1018,6 +1020,7 @@ impl EngineRpc {
             plugins: None,
             mcp_servers: None,
             crew_cloud: None,
+            crew_board: None,
             engine_info,
         }
     }
@@ -1026,6 +1029,19 @@ impl EngineRpc {
     pub fn with_crew_cloud(mut self, crew: std::sync::Arc<crate::crew_cloud::CrewCloud>) -> Self {
         self.crew_cloud = Some(crew);
         self
+    }
+
+    /// Crew: attach a Scaffold desktop's boards (crew_board.rs).
+    pub fn with_crew_board(mut self, board: std::sync::Arc<crate::crew_board::CrewBoard>) -> Self {
+        self.crew_board = Some(board);
+        self
+    }
+
+    /// The boards this engine leads, or why it leads none.
+    fn crew_board(&self) -> Result<&std::sync::Arc<crate::crew_board::CrewBoard>, RpcError> {
+        self.crew_board.as_ref().ok_or_else(|| {
+            RpcError::Failed("Scaffold's Board is led from a Crew desktop signed in to Scaffold.".into())
+        })
     }
 
     /// Attach the plugins service (the Plugin* methods).
@@ -4815,6 +4831,45 @@ impl RpcService for EngineRpc {
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))
             }
+            // Crew: a chat leading Scaffold's Board (crew_board.rs).
+            methods::BOARD_START => {
+                let p: crate::crew_board::StartParams = parse_params(params)?;
+                let view = self.crew_board()?.start(p).await.map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&view)
+            }
+            methods::BOARD_READ => {
+                let p: crate::crew_board::ReadParams = parse_params(params)?;
+                let view = self
+                    .crew_board()?
+                    .read(&p.chat_id, p.refresh)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&view)
+            }
+            methods::BOARD_SAY => {
+                let p: crate::crew_board::SayParams = parse_params(params)?;
+                let message = self
+                    .crew_board()?
+                    .say(&p.chat_id, &p.text, &p.request_id)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&serde_json::json!({ "message": message }))
+            }
+            methods::BOARD_CANCEL => {
+                let p: crate::crew_board::CancelParams = parse_params(params)?;
+                let cancelled = self
+                    .crew_board()?
+                    .cancel(&p.chat_id, p.task_ids)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&serde_json::json!({ "cancelled": cancelled }))
+            }
+            methods::WATCH_BOARD => {
+                let p: crate::crew_board::ReadParams = parse_params(params)?;
+                let board = self.crew_board()?.watch(&p.chat_id).map_err(crate::crew_board::rpc_error)?;
+                Ok(RpcReply::Stream(watch_stream(board)))
+            }
+            methods::LIST_BOARDS => RpcReply::value(&self.crew_board()?.list()),
             methods::LOCAL_IMPORT_STATUS | methods::CREW_IMPORT_STATUS => {
                 let importer = if method == methods::CREW_IMPORT_STATUS {
                     self.crew_importer(&params)?

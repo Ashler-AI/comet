@@ -22,6 +22,7 @@ use zeron_proto::{
 use crate::transcript::{RenderOptions, RenderedMessage, render_entries};
 use crate::zeron::{HarnessInfo, TranscriptFollow, TurnOutcome, Zeron, session_for, short};
 
+mod board;
 mod commands;
 mod mcp_servers;
 mod plugins;
@@ -69,6 +70,9 @@ pub struct Tools {
     plugins: plugins::PluginState,
     /// Each device's folder after this chat's last command there.
     command_state: commands::CommandState,
+    /// Crew: the board as this chat's lead was last shown it, so
+    /// `board_wait` wakes on what's new to it.
+    board_seen: tokio::sync::Mutex<Option<board::Seen>>,
 }
 
 fn chat_key_schema(extra: Value) -> Value {
@@ -320,6 +324,7 @@ fn catalog() -> Vec<ToolDef> {
     tools.extend(themes::catalog());
     tools.extend(commands::catalog());
     tools.extend(mcp_servers::catalog());
+    tools.extend(board::catalog());
     tools
 }
 
@@ -839,7 +844,15 @@ impl Tools {
             pending_turns: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
+            board_seen: Default::default(),
         }
+    }
+
+    /// Crew: whether this server's agent leads boards: a chat's, on an
+    /// engine that leads Scaffold's Board.
+    pub fn leads_boards(&self) -> bool {
+        let origin = self.zeron.origin();
+        origin.chat_id.is_some() && origin.board
     }
 
     /// Whether the host launched this server's agent without its own
@@ -858,11 +871,13 @@ impl Tools {
     pub fn list(&self) -> Vec<ToolDef> {
         let in_chat = self.zeron.origin().chat_id.is_some();
         let waits = self.waits_on_background();
+        let boards = self.leads_boards();
         catalog()
             .into_iter()
             .filter(|tool| match tool.name {
                 SHOW_VISUAL | SHOW_IMAGE => in_chat,
                 WAIT_ON_BACKGROUND => waits,
+                name if board::NAMES.contains(&name) => boards,
                 _ => true,
             })
             .collect()
@@ -922,6 +937,14 @@ impl Tools {
             }
             tool if mcp_servers::NAMES.contains(&tool) => {
                 return self.mcp_servers(tool, args).await;
+            }
+            tool if board::NAMES.contains(&tool) => {
+                if !self.leads_boards() {
+                    return Err("Boards are led from a chat on a Crew desktop signed in to Scaffold.".into());
+                }
+                // Boxed: its wait is a large future, and every call's
+                // would carry it on the stack otherwise.
+                return Box::pin(self.board(tool, args)).await;
             }
             plugin if is_plugin_tool_name(plugin) => {
                 return self.call_plugin_tool(plugin, args).await;

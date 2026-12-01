@@ -47,6 +47,8 @@ pub mod cloud_disk;
 pub mod commands;
 pub mod commit_credit;
 pub mod credentials;
+/// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
+pub mod crew_board;
 /// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
 pub mod crew_cloud;
 /// Crew: managed inference on Agent Auth (slice 5).
@@ -240,6 +242,8 @@ pub struct EngineCore {
     cloud: std::sync::Mutex<Option<runner::CloudRunner>>,
     /// Crew: a Scaffold desktop's sandboxes behind the Cloud RPCs.
     crew_cloud: std::sync::OnceLock<Arc<crew_cloud::CrewCloud>>,
+    /// Crew: the boards a Scaffold desktop's chats lead.
+    crew_board: std::sync::OnceLock<Arc<crew_board::CrewBoard>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     /// This process's agents, recorded in the data dir so that whatever
     /// a killed engine leaves running is ended by the next one.
@@ -593,6 +597,7 @@ impl EngineCore {
             updater_wake: std::sync::Mutex::new(None),
             cloud: std::sync::Mutex::new(None),
             crew_cloud: std::sync::OnceLock::new(),
+            crew_board: std::sync::OnceLock::new(),
             viewport_focus,
             _agent_ledger: agent_ledger,
             _instance_lock: lock,
@@ -780,6 +785,9 @@ impl EngineCore {
         if let Some(crew) = self.crew_cloud.get() {
             rpc = rpc.with_crew_cloud(crew.clone());
         }
+        if let Some(board) = self.crew_board.get() {
+            rpc = rpc.with_crew_board(board.clone());
+        }
         Arc::new(rpc)
     }
 
@@ -790,6 +798,16 @@ impl EngineCore {
             // (A send to a sandbox host not connected wakes its sandbox.)
             self.doc_host.set_crew_cloud(&crew);
             crew.start();
+        }
+    }
+
+    /// Crew: attach a Scaffold desktop's boards (before the RPC service is
+    /// built), once: the kept ones are followed again, and its chats' agents
+    /// are offered the board tools from their next run.
+    pub fn set_crew_board(&self, board: Arc<crew_board::CrewBoard>) {
+        if self.crew_board.set(board.clone()).is_ok() {
+            board.resume();
+            self.sessions.offer_board_tools();
         }
     }
 
@@ -865,6 +883,10 @@ impl EngineCore {
         crew_inference::shutdown(&self.registry);
         if let Some(crew) = self.crew_cloud.get() {
             crew.shutdown();
+        }
+        // Crew: boards stop being followed (the Board's rounds go on).
+        if let Some(board) = self.crew_board.get() {
+            board.shutdown();
         }
         self.terminals.shutdown();
         self.commands.shutdown().await;
@@ -1327,6 +1349,15 @@ impl Engine {
                 crew_cloud::CrewCloud::install(config, &auth, sandbox_tokens, core.workspace.clone(), &store_root)
         {
             core.set_crew_cloud(sandboxes);
+        }
+        // Crew: its chats lead Scaffold's Board with the same sign-in
+        // (crew_board.rs).
+        let board_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();
+        if edge_enabled
+            && let Some(board) =
+                crew_board::CrewBoard::install(config, &auth, board_tokens, core.workspace.clone(), &store_root)
+        {
+            core.set_crew_board(board);
         }
         // Agents' commits credit Zeron (always on Cloud, else per the
         // device's setting).

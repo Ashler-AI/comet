@@ -1051,6 +1051,23 @@ impl ScaffoldClient {
         serde_json::from_slice(&bytes).map_err(|_| ScaffoldError::InvalidResponse("not the expected JSON".into()))
     }
 
+    /// One of Scaffold's Board lead operations, `POST {origin}/tools/board/<op>`
+    /// (crew_board.rs), sent as every call here is: the bearer only to this
+    /// origin, never across a redirect, the answer bounded, a refusal by its
+    /// code and Platform's own message.
+    pub(crate) async fn board<T, B>(&self, op: &str, body: &B, cancellation: &CancellationToken) -> Result<T, ScaffoldError>
+    where
+        T: for<'de> Deserialize<'de>,
+        B: Serialize + ?Sized,
+    {
+        if !matches!(op, "lead-start" | "lead-read" | "lead-say" | "lead-cancel") {
+            return Err(ScaffoldError::InvalidScope(format!("{op} isn't one of the Board's lead operations")));
+        }
+        let mut url = self.origin.clone();
+        url.path_segments_mut().expect("an HTTP origin").extend(["tools", "board", op]);
+        self.request(Method::POST, url, Some(body), cancellation).await
+    }
+
     fn validate_scope(&self, scope: &ScaffoldScope) -> Result<(), ScaffoldError> {
         if scope.project_id != self.project_scope {
             return Err(ScaffoldError::InvalidScope(format!("projectId must be {}", self.project_scope)));

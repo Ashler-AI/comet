@@ -852,6 +852,12 @@ impl McpServer {
                 .get(Self::WAITS_ON_BACKGROUND_ENV)
                 .is_some_and(|value| value == "1")
     }
+
+    /// Crew: set to `1` on Zeron's own server for a chat's run when its
+    /// engine leads Scaffold's Board (a desktop signed in to Scaffold): only
+    /// then is the agent offered the board tools. Never on a Scaffold
+    /// session's own host, whose agents work the Board with `vb`.
+    pub const BOARD_ENV: &'static str = "ZERON_BOARD";
 }
 
 /// Isolated-worktree directive riding [`RunRequest`]. The worktree is created

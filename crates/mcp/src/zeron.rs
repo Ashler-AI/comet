@@ -50,6 +50,9 @@ pub struct Origin {
     /// ends, so it may say it waits on that work
     /// ([`zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV`]).
     pub waits_on_background: bool,
+    /// Crew: the engine leads Scaffold's Board for this chat, so its agent
+    /// is offered the board tools ([`zeron_proto::McpServer::BOARD_ENV`]).
+    pub board: bool,
 }
 
 impl Origin {
@@ -68,6 +71,7 @@ impl Origin {
             waits_on_background: read(zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV)
                 .as_deref()
                 == Some("1"),
+            board: read(zeron_proto::McpServer::BOARD_ENV).as_deref() == Some("1"),
         }
     }
 }

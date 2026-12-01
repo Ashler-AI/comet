@@ -257,6 +257,22 @@ pub mod methods {
     pub const CREW_IMPORT_STATUS: &str = "CrewImportStatus";
     /// Crew: import a Crew 0.2 profile copy (`ImportLocalWorkspace`'s stream).
     pub const IMPORT_CREW_PROFILE: &str = "ImportCrewProfile";
+    /// Crew: start a round of tasks on Scaffold's Board, led by a chat
+    /// hosted here (`{chatId, tasks, settings?, agents?, requestId}`; the
+    /// engine's `crew_board.rs`). Unary: the board as it then stands.
+    pub const BOARD_START: &str = "BoardStart";
+    /// Crew: a chat's board as this engine last read it (`{chatId,
+    /// refresh?}`; `refresh` reads Scaffold first). Unary.
+    pub const BOARD_READ: &str = "BoardRead";
+    /// Crew: a note from the lead to every agent on the chat's board
+    /// (`{chatId, text, requestId}`), for steering and answering asks.
+    pub const BOARD_SAY: &str = "BoardSay";
+    /// Crew: cancel open work on the chat's board (`{chatId, taskIds?}`).
+    pub const BOARD_CANCEL: &str = "BoardCancel";
+    /// Crew: the chat's board now, then again on every change (stream).
+    pub const WATCH_BOARD: &str = "WatchBoard";
+    /// Crew: the boards this engine follows, one row each (unary).
+    pub const LIST_BOARDS: &str = "ListBoards";
     // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
@@ -772,6 +788,14 @@ pub fn local_only(method: &str) -> bool {
             // this device's account by its own app.
             | methods::CREW_IMPORT_STATUS
             | methods::IMPORT_CREW_PROFILE
+            // Crew: a board is led with this device's own Scaffold sign-in
+            // and kept in its lead chat's folder here.
+            | methods::BOARD_START
+            | methods::BOARD_READ
+            | methods::BOARD_SAY
+            | methods::BOARD_CANCEL
+            | methods::WATCH_BOARD
+            | methods::LIST_BOARDS
             | methods::STEP_UP
             // This device's background engine: whether it outlives its app.
             | methods::GET_BACKGROUND_SETTINGS
@@ -958,6 +982,14 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::UPDATE_THEME
             | methods::DELETE_THEME
             | methods::USE_THEME
+            // Crew: leading a board of Scaffold agents from the calling
+            // chat (Zeron MCP's board_* tools, which name only that chat).
+            // The agents run as the person, as the chats it creates do.
+            | methods::BOARD_START
+            | methods::BOARD_READ
+            | methods::BOARD_SAY
+            | methods::BOARD_CANCEL
+            | methods::WATCH_BOARD
     )
 }
 
