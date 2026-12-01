@@ -81,6 +81,35 @@ chat.
   them. The default id is a hash of the chat, the text and the minute.
 - `board_cancel {task_ids?}`: those tasks, or all open work.
 
+## When a lead reaches for the Board
+
+Christopher asked that a swarm start when someone asks for one, without naming the Board.
+Claude Code loads MCP tools only once it searches for them, so `board_start`'s description can't
+make that choice alone. The Zeron server's instructions can: Claude Code puts them in the system
+prompt ("MCP Server Instructions"), and a fresh chat quotes them word for word. Where the engine
+leads boards (a chat's server with `ZERON_BOARD`), they carry one rule (`BOARDS`,
+`crates/mcp/src/jsonrpc.rs`), and `board_start`'s description leads with it:
+
+- a swarm, or several, parallel or separate agents on work in Ashler-AI/ashler-platform start
+  with `board_start`, not the agent's own subagent tool;
+- its own subagents stay for help it decides on itself, and for work outside that repository.
+
+Tried from fresh Claude Code chats on the canary (read-only tasks on ashler-platform's master,
+no Board words in the prompt):
+
+| Asked | Release 2 | Release 3 | Release 4 |
+|---|---|---|---|
+| "Start a swarm of 3 agents: each one reads one of these files …" | Board | | |
+| "Split this into parallel agents: … count the top-level exported functions" | own subagents | own subagents | Board: 2 + 13 + 2 = 17, right |
+| "Use several agents in parallel to review these three files … for bugs" | | own subagents | Board: one agent per file, two findings each with lines (unchecked) |
+| "Fan this out, one worker per file: … count the lines that contain `throw`" | | | Board: 47 + 18 + 22 = 87, right |
+| One question, no agents asked (the control) | | | answered itself: 13, right |
+
+Release 2 had no rule; release 3's kept "for quick lookups … use your own subagents", which
+every small test fit. Codex, OMP and Antigravity leads weren't tried. If the instructions ever
+aren't enough, the next lever is the system prompt itself (`--append-system-prompt`, as
+`wait_on_background`'s note in `crates/harness/src/claude/mod.rs`).
+
 ## The page, in Crew's browser panel
 
 The owner wants the board beside the lead chat, in the side panel, with the chat left free ("if
@@ -136,6 +165,16 @@ tools:
     open.
 - **On disk:** the board followed by cursor (17 versions). Its files sat in the checkout,
   ignored by git. The agents' chats synced into the canary, whole.
+
+Canary `.3` (engine `55d480fb1`): the chat's Board button showed its count and opened the page
+in the browser panel.
+
+Canary `.4` (engine `41eeab422`), the trigger tests above:
+
+- three rounds of three ran at once, past the staging pool's six, and all finished;
+- an agent that died was retried by the Board and finished;
+- after the restart the boards came back on the same page addresses;
+- the pages showed the Board's markdown (bold, code) as text, never markup.
 
 ## Tests
 
