@@ -121,8 +121,24 @@ function M.hint(text: string | () -> string): Node
 end
 
 -- Its harness's mark, faint unless the session asks to be seen; an agent
--- from the ACP registry's, in its colours; none, a faint dot.
+-- from the ACP registry's, in its colours; none, a faint dot. Crew: its
+-- state first (`status.CrewState`), as Crew's rows lead with it, the two
+-- in the mark's slot.
 function M.mark(cur: () -> Session, strong: () -> boolean): Node
+	if status.CREW then
+		return ui.row {
+			shrink = 0,
+			gap = 3,
+			items = "center",
+			status.CrewState { cur = cur :: any },
+			M.harness_mark(cur, strong),
+		}
+	end
+	return M.harness_mark(cur, strong)
+end
+
+-- Its harness's mark alone (`mark`'s, Crew's too).
+function M.harness_mark(cur: () -> Session, strong: () -> boolean): Node
 	-- (Keyed by the agent and whether its icon is known: built again only
 	-- when either changes.)
 	local function registry(): string
@@ -194,7 +210,13 @@ function M.when(s: Session): string
 end
 
 -- Its corner at rest: its state's glyph, else how long ago it moved.
+-- (Crew: always how long ago; its state leads the row, `mark`.)
 function M.standing(cur: () -> Session): Node
+	if status.CREW then
+		return M.hint(function(): string
+			return M.when(cur())
+		end)
+	end
 	return ui.presence(function(): string
 		return cur().status or "time"
 	end, function(kind: string): Node
@@ -410,7 +432,9 @@ function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap
 				c:fill(tree_line.branch {
 					x = x,
 					mid = M.SLOT / 2 + M.OPTICAL,
-					tip = M.gutter(t) + lead_at() - M.BREAK,
+					-- (Crew's slot starts with the state, 7.5 points before
+					-- the mark the sidebar places: `mark`.)
+					tip = M.gutter(t) + lead_at() - M.BREAK - (if status.CREW then 7.5 else 0),
 					h = h,
 					bend = M.BEND,
 					on = not t.last(),

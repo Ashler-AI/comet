@@ -40,10 +40,20 @@ local by_id = ui.computed(function(): { [string]: sessions.Project }
 	return out
 end)
 
+-- A project's default hue. Crew: the one Crew's desktop gave it, from its
+-- folder's path (project_default `crew_hue_of`).
+local CREW = require("@account/crew").on
+local function default_hue(p: sessions.Project): string
+	if CREW and p.path ~= "" then
+		return default.crew_hue_of(p.path)
+	end
+	return default.hue(p)
+end
+
 -- (An id that's no project's, its own hue, as ever.)
 function M.hue(id: string): string
 	local p = by_id:get()[id]
-	return if p then default.hue(p) else default.hue_of(id)
+	return if p then default_hue(p) else default.hue_of(id)
 end
 
 -- Fetched: by URL, an uploaded image's file (false: none to be had); by
@@ -198,7 +208,7 @@ end
 
 function M.of(p: sessions.Project): Look
 	local icon = p.icon
-	local hue = (icon and icon.hue) or default.hue(p)
+	local hue = (icon and icon.hue) or default_hue(p)
 	if icon and icon.image then
 		-- (Its file not here yet: its initial meanwhile, on its hue.)
 		return { hue = hue, src = M.file(icon.image) }

@@ -46,6 +46,21 @@ function M.hue(p: Copy): string
 	return M.hue_of(M.shared(p.repository) or p.id)
 end
 
+-- Crew (docs/crew/zgx-thin-port.md, "Crew's look"): the hue Crew's desktop
+-- gives a project's initial (crates/ui shell/project_icon.rs `monogram`):
+-- FNV-1a over its folder's path picks one of Crew's eight, so a project
+-- keeps the colour it had there (project_look asks, in a Crew build).
+local CREW_HUES = { "gray", "blue", "violet", "rose", "amber", "emerald", "teal", "orange" }
+function M.crew_hue_of(path: string): string
+	local h = 2166136261
+	for i = 1, #path do
+		-- (h ^ byte) * 16777619, which is 2^24 + 403, kept to 32 bits.
+		h = bit32.bxor(h, string.byte(path, i))
+		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
+	end
+	return CREW_HUES[h % #CREW_HUES + 1]
+end
+
 function M.copies<T>(p: T & Copy, all: { T & Copy }): { T & Copy }
 	local identity = M.shared(p.repository)
 	if not identity then

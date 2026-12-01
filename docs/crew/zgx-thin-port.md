@@ -1474,6 +1474,45 @@ none.
     Claude Code's settings read "Only Crew's MCP servers";
   - the engine logged no vault call.
 
+## Crew's look (2026-11-30)
+
+The owner disliked zgx's sidebar glyphs and its text next to Crew's desktop, but not the
+layout. On a side-by-side of the same chats on their 1080p (1x) display, they chose
+three restyles, each matching Crew's desktop. All are Crew-only (`ui.shared("crew")`,
+`require("@account/crew").on`), so upstream's own app is unchanged.
+
+- **Status, as Crew's rows lead with it** (`ds/status.luau`, `ds/session_row.luau`).
+  - The state sits before the agent mark, in the mark's slot: 12 + 3 + 14 points of
+    its 30. The corner always shows the time.
+  - Done is a plain check at 90%. Any other state, and idle, is a dot at Crew's
+    strength (`spaces.rs` `status_dot_color`).
+  - Working is Crew's 2×3 dot glyph (`loaders.rs` `mini_glyph_spinner`):
+    - a WGSL fill, `DOTS`, in the accent's lighter, own and deeper shades;
+    - each dot runs Crew's gradient-spin pulse (`gspin_opacity`), offset by its place
+      on the ring, 750 ms a turn.
+  - The same glyphs replace zgx's ring and circled icons wherever a state shows, and
+    the list dots stop pulsing.
+  - A grouped row's tree branch ends 7.5 points earlier, at the state.
+- **Project tiles, Crew's monogram** (`ds/tile.luau`; `project_icon.rs` `monogram`).
+  - The initial is in its hue's tone at 85%, Geist Mono medium 9 points, on an 8% wash.
+  - It's 13 points inside a row's 16, with 3-point corners.
+  - The hue is the one Crew gave the project: FNV-1a over its folder's path, one of
+    eight (`project_default.crew_hue_of`, pinned by a test against Crew's values).
+  - Artwork and emoji tiles are unchanged.
+- **Text drawn by Core Text.**
+  - `apps/zgx/vendor/zgx-text`, through the app's
+    `[patch."https://github.com/zeronsh/zgx"]`, draws every outline glyph on macOS with
+    Core Text, as Crew's GPUI desktop did. Colour glyphs stay swash's.
+  - Upstream draws with swash and its own hinting, which zgx `05c9762e` measured
+    furthest from Core Text at 1x. See `vendor/zgx-text/CREW.md` for moving the pin.
+
+Previewed live on the owner's canary before release, as a template overlay of the changed
+files: `templates/crew-look-preview` (Settings → Templates). Tests:
+- the UI suites for project (84), sidebar (54), status (7) and tile (8) pass;
+- `row` passes 215, with 3 known failures upstream has too (two `mention_launcher`, and the
+  ICU "thousands archived");
+- `zgx-text` and `zgx-gpu` check against the patch.
+
 ## Development loop
 
 ```sh

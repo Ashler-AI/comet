@@ -193,6 +193,60 @@ fn fill(input:FillInput)->vec4<f32> {
 -- the frames that draw one draw them all.
 local RUN, REST, FPS = 3.9, 900, 30
 
+-- Crew (docs/crew/zgx-thin-port.md, "Crew's look"): a state as Crew's
+-- desktop draws it (crates/ui shell.rs `render_chat_row`, loaders.rs,
+-- spaces.rs `status_dot_color`). Done is a plain check, and any other
+-- state a small dot, idle too. Working (and waiting, connecting) is Crew's
+-- activity glyph: six dots, two by three, `c` wide and `c/2` apart, in the
+-- accent's lighter, own and deeper shades by row. Each dot's brightness
+-- runs Crew's gradient-spin pulse (proto motion.rs `gspin_opacity`: full,
+-- down to a tenth by 45%, up again from 92%), offset by its place on the
+-- ring round their edge (`MINI_RING`), 750 ms a turn.
+M.CREW = ui.shared("crew", false):peek() == true
+local DOTS = ui.shader([[
+fn fill(input:FillInput)->vec4<f32> {
+ let ink=input.params[0];
+ let c=min(input.size.x/2.5,input.size.y/4.);
+ let o=(input.size-vec2(2.5*c,4.*c))*.5;
+ var cov=0.;
+ var alpha=0.;
+ var shade=ink.rgb;
+ for (var i=0;i<6;i++) {
+  let col=f32(i%2);
+  let row=f32(i/2);
+  let centre=o+vec2(col,row)*1.5*c+vec2(.5*c);
+  let k=clamp(.5-(length(input.p-centre)-.5*c)*input.scale,0.,1.);
+  if k>cov {
+   cov=k;
+   var at=col;
+   if row==1. { at=select(5.,2.,col==1.); }
+   if row==2. { at=select(4.,3.,col==1.); }
+   let t=fract(input.time/.75+at/6.);
+   var a=.1;
+   if t<.45 { a=mix(1.,.1,t/.45); } else if t>=.92 { a=mix(.1,1.,(t-.92)/.08); }
+   alpha=a;
+   shade=select(select(mix(ink.rgb,vec3(0.),.22),ink.rgb,row==1.),mix(ink.rgb,vec3(1.),.3),row==0.);
+  }
+ }
+ return vec4(shade,ink.a*alpha*cov);
+}
+]])
+-- How strong each state's dot is: Crew's, below full but done's (its
+-- words: at full strength the sidebar shouted).
+local CREW_DOT: { [string]: { ink: string, strength: number } } = {
+	working = { ink = "$zeron.status.working", strength = 0.55 },
+	connecting = { ink = "$zeron.status.working", strength = 0.55 },
+	waiting = { ink = "$zeron.status.working", strength = 0.55 },
+	input = { ink = "$accent", strength = 0.6 },
+	approval = { ink = "$accent", strength = 0.6 },
+	plan = { ink = "$accent", strength = 0.6 },
+	woke = { ink = "$accent", strength = 0.6 },
+	failed = { ink = "$danger", strength = 0.65 },
+	limited = { ink = "$danger", strength = 0.65 },
+	done = { ink = "$zeron.status.done", strength = 0.9 },
+	idle = { ink = "$text.primary", strength = 0.14 },
+}
+
 -- Its loop put where one clock has it: a loop of `period` ms that started
 -- when that clock read 0. Every ring (and every dot) stands at the same
 -- point of its cycle whenever it shows, so one coming back into sight picks
@@ -258,9 +312,107 @@ function M.Spinner(props: { size: number?, ink: string? }): Node
 	return ring(props.ink or "$zeron.status.working", props.size or 14)
 end
 
+-- Crew's activity glyph (see `DOTS`) in a `size`-point box: its dots 2
+-- points at a sidebar's 13 or less, growing with a bigger box.
+local function crew_dots(size: number): Node
+	local c = math.max(2, math.floor(size / 6.5 * 2 + 0.5) / 2)
+	return ui.div {
+		w = size,
+		h = size,
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		looping({
+			w = 2.5 * c,
+			h = 4 * c,
+			shrink = 0,
+			bg_shader = DOTS,
+			-- (A token: the theme's accent.)
+			shader_params = { "$accent", { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+		}, function(el)
+			return anime.animate(el, {
+				shaderTime = { 0, 0.75 },
+				duration = 750,
+				loop = true,
+				ease = "linear",
+				frameRate = FPS,
+			})
+		end, 750),
+	}
+end
+
+-- Crew's dot for a state (`idle` for none), `size` points across.
+local function crew_dot(kind: string, size: number): Node
+	local d = CREW_DOT[kind] or CREW_DOT.idle
+	return ui.div { w = size, h = size, shrink = 0, rounded = "$radius.full", bg = d.ink, opacity = d.strength }
+end
+
+-- A state's glyph as Crew draws it in a `size`-point box: done its check,
+-- working its dots, any other state (or none, `idle`) its dot; a state's
+-- long name its tooltip.
+function M.crew_glyph(kind: string, size: number): Node
+	local k = KINDS[kind :: Kind]
+	local mark: Node = if kind == "working" or kind == "connecting" or kind == "waiting"
+		then crew_dots(size)
+		elseif kind == "done" then ui.div {
+			color = CREW_DOT.done.ink,
+			opacity = CREW_DOT.done.strength,
+			Icon { name = "check", size = math.floor(size * 11 / 13 + 0.5) },
+		}
+		else crew_dot(kind, math.max(5, math.floor(size * 6 / 13 + 0.5)))
+	return ui.div {
+		w = size,
+		h = size,
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		tooltip = if k then k.long else nil,
+		label = if k then k.long else nil,
+		mark,
+	}
+end
+
+-- Every state's Crew glyph for `size`, built once, one shown at a time as
+-- `kind()` moves (connecting and waiting are drawn as working).
+local function crew_switch(kind: () -> string, size: number): Node
+	return ui.switch(function(): string
+		local k = kind()
+		return if k == "connecting" or k == "waiting" then "working" else k
+	end, {
+		working = M.crew_glyph("working", size),
+		done = M.crew_glyph("done", size),
+		input = M.crew_glyph("input", size),
+		approval = M.crew_glyph("approval", size),
+		plan = M.crew_glyph("plan", size),
+		failed = M.crew_glyph("failed", size),
+		limited = M.crew_glyph("limited", size),
+		woke = M.crew_glyph("woke", size),
+		idle = M.crew_glyph("idle", size),
+	})
+end
+
+-- A session's state as a Crew sidebar row leads with it (`cur().status`;
+-- none, idle), 12 points wide: its glyph follows the state in place.
+function M.CrewState(props: { cur: () -> { status: Kind? } }): Node
+	local cur = props.cur
+	return ui.div {
+		w = 12,
+		h = 16,
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		crew_switch(function(): string
+			return cur().status or "idle"
+		end, 12),
+	}
+end
+
 -- A state's glyph, `size` points: working, waiting and connecting their
--- ring.
+-- ring (Crew: its glyph, `crew_glyph`).
 local function glyph(kind: Kind, size: number): Node?
+	if M.CREW then
+		return M.crew_glyph(kind, size)
+	end
 	local k = KINDS[kind]
 	if kind == "working" or kind == "connecting" or kind == "waiting" then
 		return ring(`$zeron.status.{hue(kind)}`, size)
@@ -274,6 +426,13 @@ end
 function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 	local size = props.size or 16
 	local given = props.kind
+	if M.CREW then
+		-- (Crew's: each state's glyph drawn in its own ink.)
+		if type(given) ~= "function" then
+			return M.crew_glyph(given :: Kind, size)
+		end
+		return crew_switch(given :: () -> Kind, size)
+	end
 	if type(given) ~= "function" then
 		local kind = given :: Kind
 		return ui.div { shrink = 0, color = `$zeron.status.{hue(kind)}`, glyph(kind, size) }
@@ -338,6 +497,10 @@ end)
 function M.StatusDot(props: { kind: Kind, size: number? }): Node
 	local k = KINDS[props.kind]
 	local size = props.size or 9
+	if M.CREW then
+		-- (Crew's dots hold still, each at its state's strength.)
+		return ui.div { tooltip = k.long, label = k.long, crew_dot(props.kind, size) }
+	end
 	local dot: ContainerProps = {
 		w = size,
 		h = size,

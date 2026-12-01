@@ -19,6 +19,18 @@ local function apart(): (string, string)
 	error("no two ids apart")
 end
 
+-- Crew: Crew's desktop picks a project's colour by FNV-1a over its folder's
+-- path, one of eight (crates/ui shell/project_icon.rs `monogram`); these are
+-- the hues its code gives these paths, so a project keeps its Crew colour.
+test("project default: Crew's hue is the one Crew's desktop gives the folder", function()
+	expect(default.crew_hue_of("/Users/czhen/ashler-platform")).to_be("rose")
+	expect(default.crew_hue_of("/Users/czhen/ashler-comet")).to_be("amber")
+	expect(default.crew_hue_of("/Users/czhen/babble")).to_be("gray")
+	expect(default.crew_hue_of("/Users/czhen/firstmate")).to_be("emerald")
+	expect(default.crew_hue_of("/Users/czhen")).to_be("blue")
+	expect(default.crew_hue_of("/home/user/ashler-platform")).to_be("orange")
+end)
+
 test("project default: two copies of a repository get the same hue, whatever their ids", function()
 	local a, b = apart()
 	local one = { id = a, repository = "commit:abc", created = 200 }
