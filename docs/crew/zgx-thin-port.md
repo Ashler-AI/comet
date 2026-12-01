@@ -1512,7 +1512,9 @@ Then, after a look at release 7, two more:
   far inside the row's highlight as Crew's (14 points).
 - **The transcript a size smaller, as Crew's.** The `zeron.prose.*` tokens take Crew's:
   - body 14 on 22, headings 19/27, 16/24 and 15/22;
-  - code 12.5 on 18 (`markdown/render.rs`), where zgx had 15 on 24.
+  - code 12.5 on 18 (`markdown/render.rs`), where zgx had 15 on 24;
+  - small prose 12 on 18. That's what an opened chain of thought shows (`ds/activity`
+    `thought_row`), as Crew's `TOOL_TEXT_SIZE` on `OUTPUT_LINE_HEIGHT`; zgx had 14 on 20.
 
   Settings → Appearance's text size still scales them.
 

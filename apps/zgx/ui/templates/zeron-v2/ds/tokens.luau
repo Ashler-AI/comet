@@ -275,14 +275,16 @@ function M.setup()
 			-- The bubble: Zeron's wash (one step softer than a selection) and
 			-- its 16 corner; an attachment's thumbnail, Zeron's size.
 			-- (Crew: its desktop's transcript, a size smaller: crates/ui
-			-- markdown/render.rs `MD_TEXT_SIZE`, `heading_metrics`, `CODE_TEXT_SIZE`.)
+			-- markdown/render.rs `MD_TEXT_SIZE`, `heading_metrics`, `CODE_TEXT_SIZE`;
+			-- small, a thought's words among others, its transcript.rs
+			-- `TOOL_TEXT_SIZE` on `OUTPUT_LINE_HEIGHT`.)
 			prose = {
 				size = if crew then 14 else 15,
 				line = if crew then 22 else 24,
 				h1 = if crew then { size = 19, line = 27 } else { size = 22, line = 30 },
 				h2 = if crew then { size = 16, line = 24 } else { size = 18, line = 26 },
 				h3 = if crew then { size = 15, line = 22 } else { size = 15, line = 24 },
-				small = if crew then { size = 13, line = 20 } else { size = 14, line = 20 },
+				small = if crew then { size = 12, line = 18 } else { size = 14, line = 20 },
 				code = {
 					size = if crew then 12.5 else 13,
 					line = if crew then 18 else 20,
