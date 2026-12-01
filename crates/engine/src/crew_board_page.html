@@ -82,6 +82,8 @@ textarea:focus, input:focus { outline: none; border-color: var(--border-strong);
 .task.muted .ln { color: var(--text3); }
 .task .meta { width: 52px; flex: none; text-align: right; font: 11px/20px var(--mono); color: var(--text3); }
 .task .open { width: 16px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; color: var(--text2); text-decoration: none; }
+.t code, .p code, .ln code { font: 12px/18px var(--mono); background: var(--base); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+.t b, .p b { font-weight: 650; }
 .pr { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 5px; background: #34d3991a; border: 1px solid #34d39940; font: 11px/16px var(--mono); color: #a7f3d0; text-decoration: none; }
 .dots { width: 8px; height: 12px; display: grid; grid-template-columns: 3px 3px; grid-auto-rows: 3px; gap: 1.5px; }
 .dots i { width: 3px; height: 3px; border-radius: 50%; display: block; animation: spin .75s linear infinite; }
@@ -192,6 +194,8 @@ textarea:focus, input:focus { outline: none; border-color: var(--border-strong);
     return crew && crew.sessionId && board.linkScheme ? `${board.linkScheme}://notification/${encodeURIComponent(crew.sessionId)}` : null;
   }
   const firstLine = (text) => (text || "").trim().split(/\n/)[0];
+  // A row's line in words alone (a row is a button: no links in it).
+  const plain = (text) => text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1").replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/`([^`\n]+)`/g, "$1");
   function line(t) {
     const s = state(t);
     if (s === "asking") return "Waiting on an answer";
@@ -211,20 +215,32 @@ textarea:focus, input:focus { outline: none; border-color: var(--border-strong);
   }
   const harnessName = { "claude-code": "Claude Code", codex: "Codex", omp: "OMP", antigravity: "Antigravity" };
 
-  // Text with its web links as links (http and https only), and a pull
-  // request link as a chip.
+  // Text as the Board writes it (Slack-flavoured markdown), built as nodes,
+  // never markup: **bold**, `code`, [words](link) and bare web links (http
+  // and https only); a pull request's link as a chip.
+  function anchor(url, words) {
+    const pr = url.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
+    return pr && !words ? el("a", { class: "pr", href: url, target: "_blank", rel: "noopener noreferrer" }, `#${pr[1]}`)
+                        : el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, words || url);
+  }
   function linked(text) {
     const out = [];
-    const re = /https?:\/\/[^\s<>()\]]+/g;
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()\]]+)/g;
     let at = 0, m;
     const s = text || "";
     while ((m = re.exec(s))) {
+      let end = m.index + m[0].length;
       if (m.index > at) out.push(s.slice(at, m.index));
-      const url = m[0].replace(/[.,;:]+$/, "");
-      const pr = url.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
-      out.push(pr ? el("a", { class: "pr", href: url, target: "_blank", rel: "noopener noreferrer" }, `#${pr[1]}`)
-                  : el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, url));
-      at = m.index + url.length;
+      if (m[1] !== undefined) out.push(anchor(m[2], m[1]));
+      else if (m[3] !== undefined) out.push(el("b", {}, m[3]));
+      else if (m[4] !== undefined) out.push(el("code", {}, m[4]));
+      else {
+        const url = m[5].replace(/[.,;:]+$/, "");
+        end = m.index + url.length;
+        out.push(anchor(url));
+      }
+      at = end;
+      re.lastIndex = end;
     }
     if (at < s.length) out.push(s.slice(at));
     return out;
@@ -334,7 +350,7 @@ textarea:focus, input:focus { outline: none; border-color: var(--border-strong);
     return el("div", { class: `task${t.status === "failed" ? " failed" : ""}${s === "waiting" || s === "queued" || s === "cancelled" ? " muted" : ""}` },
       el("span", { class: "g" }, glyph(t)),
       el("button", { class: "body", onclick: () => { location.hash = `#/task/${t.id}`; } },
-        el("span", { class: "nm" }, label(t)), el("span", { class: "ln" }, line(t))),
+        el("span", { class: "nm" }, label(t)), el("span", { class: "ln" }, plain(line(t)))),
       el("span", { class: "meta" }, t.attempts > 1 && isOpen(t) ? `try ${t.attempts}` : taskTime(t)),
       link ? el("a", { class: "open", href: link, title: "Open its chat in Crew" }, svg(OUT)) : el("span", { class: "open" }));
   }
@@ -361,7 +377,10 @@ textarea:focus, input:focus { outline: none; border-color: var(--border-strong);
         el("div", { class: "time" }, board.error)));
   }
   function foot(file) {
-    const ago = board.syncedAt ? Math.max(0, Math.round((Date.now() - board.syncedAt) / 1000)) : null;
+    // (How fresh the board is matters while it runs; a finished one is final.)
+    const c = counts();
+    const running = c.blocked + c.ready + c.claimed > 0 || (board.asks || []).length > 0;
+    const ago = running && board.syncedAt ? Math.max(0, Math.round((Date.now() - board.syncedAt) / 1000)) : null;
     return el("div", { class: "foot" }, el("span", { class: "path" }, board.folder ? `${board.folder}/${file}` : file),
       ago === null ? null : el("span", {}, ago < 60 ? `read ${ago} s ago` : `read ${Math.round(ago / 60)} min ago`));
   }

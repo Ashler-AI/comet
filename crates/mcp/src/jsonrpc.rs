@@ -65,11 +65,12 @@ subagent, delegate through Zeron chats instead, with `create_chats` (or `create_
 /// reach for Scaffold's Board, whose tools Claude Code loads only once it
 /// searches for them, so their own descriptions can't say it.
 const BOARDS: &str = "\n\n\
-Your chat can lead Scaffold's Board. When the person asks for a swarm, for several or parallel \
-agents, or for work in Ashler-AI/ashler-platform that splits into independent parts big enough \
-for a session and a pull request each, start it with `board_start`: each part runs as its own \
-agent in a Scaffold session, as the person, and you follow them with `board_wait`. For quick \
-lookups, and for work in this checkout, use your own subagents or `create_chats`.";
+Your chat leads Scaffold's Board. When the person asks for a swarm, or for several, parallel or \
+separate agents (in those words or others) on work in Ashler-AI/ashler-platform, start them with \
+`board_start`, not your own subagent tool (Agent, Task): each runs as its own agent in a \
+Scaffold session, as the person, in a fresh checkout of master, and you follow them with \
+`board_wait`. Keep your own subagents for help you decide on yourself, and for work outside \
+Ashler-AI/ashler-platform.";
 
 /// [`instructions`] for this server's agent, with the Board's rule where
 /// it leads boards.
@@ -549,7 +550,7 @@ mod tests {
         let lead = Origin { chat_id: Some("c".into()), board: true, ..Default::default() };
         let told = instructions_for(&tools(lead));
         assert!(told.starts_with(INSTRUCTIONS));
-        assert!(told.contains("start it with `board_start`"), "{told}");
+        assert!(told.contains("`board_start`, not your own subagent tool"), "{told}");
         assert!(told.contains("a swarm") && told.contains("parallel"), "{told}");
         // A sandbox host's agent, or no chat: no Board rule.
         for origin in [Origin { chat_id: Some("c".into()), ..Default::default() }, Origin { board: true, ..Default::default() }] {
