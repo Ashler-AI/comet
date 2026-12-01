@@ -60,6 +60,8 @@ mod mcp;
 mod menu_bar;
 mod mermaid;
 mod plugins;
+/// Crew: the boards this device's chats lead, for a chat's Board button.
+mod crew_board;
 mod previews;
 mod projects;
 mod quit_prompt;
@@ -1057,6 +1059,8 @@ fn serve_with(
     favicons::install(&host);
     // The project's dev servers, for the browser tab's start page.
     previews::install(&host);
+    // Crew: the boards this device's chats lead, for a chat's Board button.
+    crew_board::install(&host);
     let looks_up = host.shared("looks_up", false);
     let view = host.view();
     let handle = cx.render(component(move |cx| {

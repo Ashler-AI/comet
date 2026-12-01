@@ -4870,6 +4870,7 @@ impl RpcService for EngineRpc {
                 Ok(RpcReply::Stream(watch_stream(board)))
             }
             methods::LIST_BOARDS => RpcReply::value(&self.crew_board()?.list()),
+            methods::WATCH_BOARDS => Ok(RpcReply::Stream(watch_stream(self.crew_board()?.watch_list()))),
             methods::LOCAL_IMPORT_STATUS | methods::CREW_IMPORT_STATUS => {
                 let importer = if method == methods::CREW_IMPORT_STATUS {
                     self.crew_importer(&params)?

@@ -665,3 +665,22 @@ async fn a_board_s_page_keeps_its_address_across_a_restart() {
     let http = reqwest::Client::new();
     assert_eq!(http.get(format!("{page}state")).send().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn the_app_follows_every_board_s_row_in_one_list() {
+    let world = world();
+    world.api.answer("lead-start", Ok(started()));
+    world.api.then_always("lead-read", Ok(quiet("c1", json!({ "ready": 1, "blocked": 1 }))));
+    world.boards.serve_pages().await.unwrap();
+    let mut rows = world.boards.watch_list();
+    assert!(rows.borrow_and_update().is_empty(), "no board yet");
+
+    world.boards.start(round()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rows.changed()).await.unwrap().unwrap();
+    let list = rows.borrow_and_update().clone();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].chat_id, CHAT);
+    assert_eq!(list[0].title, "Count the lines");
+    assert!(list[0].open);
+    assert!(list[0].page.as_deref().is_some_and(|page| page.contains("/b/")), "its page, for the Board button");
+}

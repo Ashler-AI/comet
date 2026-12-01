@@ -458,7 +458,9 @@ impl BoardView {
             }
         }
         if changed {
-            self.tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            // Stable: one round's tasks share a time, and keep the order the
+            // Board first gave them in (the round's own).
+            self.tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         }
         changed
     }
@@ -503,6 +505,7 @@ impl BoardView {
             changed_at: self.changed_at,
             folder: self.folder.clone(),
             error: self.error.clone(),
+            page: self.page.clone(),
         }
     }
 }
@@ -520,6 +523,8 @@ pub struct BoardRow {
     pub changed_at: Option<i64>,
     pub folder: Option<String>,
     pub error: Option<String>,
+    /// Its page, for Crew's browser panel, while the pages are served.
+    pub page: Option<String>,
 }
 
 /// `crew:<chat id>`: the Board's key for a chat's thread.
@@ -661,6 +666,8 @@ struct Inner {
     ignored: Mutex<HashSet<PathBuf>>,
     /// The port the boards' pages are served on, once they are.
     page_port: std::sync::OnceLock<u16>,
+    /// Every board's row, as one list that changes with them (`WatchBoards`).
+    rows: watch::Sender<Vec<BoardRow>>,
     timing: Timing,
     stop: CancellationToken,
 }
@@ -722,6 +729,7 @@ impl CrewBoard {
                 boards: Mutex::new(HashMap::new()),
                 ignored: Mutex::new(HashSet::new()),
                 page_port: std::sync::OnceLock::new(),
+                rows: watch::channel(Vec::new()).0,
                 timing,
                 stop,
             }),
@@ -906,9 +914,14 @@ impl CrewBoard {
 
     /// The boards this engine knows, the latest change first.
     pub fn list(&self) -> Vec<BoardRow> {
-        let mut rows: Vec<BoardRow> = lock(&self.inner.boards).values().map(|board| board.view.borrow().row()).collect();
-        rows.sort_by(|a, b| b.changed_at.cmp(&a.changed_at).then_with(|| a.chat_id.cmp(&b.chat_id)));
-        rows
+        self.inner.rows_now()
+    }
+
+    /// [`Self::list`] now, then again on every change (`WatchBoards`: the
+    /// app's, for the Board button on a chat that leads one).
+    pub fn watch_list(&self) -> watch::Receiver<Vec<BoardRow>> {
+        self.inner.publish_rows();
+        self.inner.rows.subscribe()
     }
 }
 
@@ -952,6 +965,25 @@ impl Inner {
 
     fn forget(&self, chat_id: &str) {
         lock(&self.boards).remove(chat_id);
+        self.publish_rows();
+    }
+
+    fn rows_now(&self) -> Vec<BoardRow> {
+        let mut rows: Vec<BoardRow> = lock(&self.boards).values().map(|board| board.view.borrow().row()).collect();
+        rows.sort_by(|a, b| b.changed_at.cmp(&a.changed_at).then_with(|| a.chat_id.cmp(&b.chat_id)));
+        rows
+    }
+
+    /// Tell `WatchBoards` when a row changed.
+    fn publish_rows(&self) {
+        let rows = self.rows_now();
+        self.rows.send_if_modified(|current| {
+            if *current == rows {
+                return false;
+            }
+            *current = rows;
+            true
+        });
     }
 
     /// The chat's board, made when it has none; a folder learned now is kept.
@@ -984,7 +1016,7 @@ impl Inner {
         }
         view.page = self.page_url(&view.page_token);
         let mut boards = lock(&self.boards);
-        boards
+        let board = boards
             .entry(view.chat_id.clone())
             .or_insert_with(|| {
                 Arc::new(Board {
@@ -995,7 +1027,10 @@ impl Inner {
                     gate: tokio::sync::Mutex::new(()),
                 })
             })
-            .clone()
+            .clone();
+        drop(boards);
+        self.publish_rows();
+        board
     }
 
     /// Apply `edit` to the board (under its gate); when it changed anything,
@@ -1010,6 +1045,7 @@ impl Inner {
         self.keep(&view);
         self.write_files(&view);
         board.view.send_replace(view);
+        self.publish_rows();
     }
 
     /// Read the Board from the board's cursor, every page it has. Messages
@@ -1090,6 +1126,7 @@ impl Inner {
             self.keep(&view);
             self.write_files(&view);
             board.view.send_replace(view);
+            self.publish_rows();
         } else {
             if moved {
                 self.keep(&view);

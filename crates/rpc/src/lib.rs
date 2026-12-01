@@ -273,6 +273,8 @@ pub mod methods {
     pub const WATCH_BOARD: &str = "WatchBoard";
     /// Crew: the boards this engine follows, one row each (unary).
     pub const LIST_BOARDS: &str = "ListBoards";
+    /// Crew: those rows now, then again on every change (stream; the app's).
+    pub const WATCH_BOARDS: &str = "WatchBoards";
     // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
@@ -796,6 +798,7 @@ pub fn local_only(method: &str) -> bool {
             | methods::BOARD_CANCEL
             | methods::WATCH_BOARD
             | methods::LIST_BOARDS
+            | methods::WATCH_BOARDS
             | methods::STEP_UP
             // This device's background engine: whether it outlives its app.
             | methods::GET_BACKGROUND_SETTINGS
