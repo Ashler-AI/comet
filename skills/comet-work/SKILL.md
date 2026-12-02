@@ -43,5 +43,7 @@ Edge's health.
 
 Nothing on `main` builds for production yet. Production Scaffold sandboxes (colleagues' daily
 sessions), Crew's production and staging Edges, and the iOS client still run Crew 0.2 from
-`release/0.2`. Moving them to zgx is the upgrade plan's remaining work: the shared Edge,
-identities, distribution and rollout. Every production step needs the owner's explicit approval.
+`release/0.2`. [docs/crew/zgx-production.md](../../docs/crew/zgx-production.md) is the path
+there, step by step. Every production step needs the owner's explicit approval; the production
+zgx Edge deploys only from a `crew-zgx-edge-production-*` tag, after `comet-production`'s
+reviewers approve the run.

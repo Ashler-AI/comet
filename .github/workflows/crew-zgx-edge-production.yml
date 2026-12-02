@@ -1,0 +1,96 @@
+name: Crew zgx Edge (production)
+
+# main's Edge as production's zgx Worker, `crew-zgx-edge-production` on
+# workers.dev (docs/crew/zgx-production.md). It shares nothing with Crew 0.2's
+# production Edge (ashler-crew-edge-production, crew.internal.ashler.com):
+# its own Durable Objects and buckets, no routes. Deployed only when a
+# `crew-zgx-edge-production-*` tag on a commit of main is pushed, and only
+# after the comet-production environment's reviewers approve the run:
+#
+#   git tag crew-zgx-edge-production-YYYYMMDD-N <main commit> && git push origin crew-zgx-edge-production-YYYYMMDD-N
+#
+# The deploy uses comet-production's Cloudflare token, which can replace any
+# Worker in Crew's account: scripts/crew-zgx-edge-guard.mjs refuses a config
+# that names anything but this lane's own Worker, buckets, migrations and
+# production authority, before the token is in reach.
+on:
+  push:
+    tags: ['crew-zgx-edge-production-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crew-zgx-edge-production
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Only a commit of main deploys to production
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_REF_NAME names $GITHUB_SHA, which isn't on main"
+            exit 1
+          }
+      # (Node 24, as upstream's Edge tests run.)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Unit tests
+        run: npm run test:unit
+      - name: Crew's workerd tests
+        run: npm run test:crew-workerd
+      - name: Guard the config
+        run: node scripts/crew-zgx-edge-guard.mjs production wrangler.crew-zgx-production.jsonc
+
+  deploy:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Required reviewers: nothing below runs, and no secret is in reach, until
+    # the owner approves this run.
+    environment: comet-production
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Guard the config again, as checked out for the deploy
+        run: node scripts/crew-zgx-edge-guard.mjs production wrangler.crew-zgx-production.jsonc
+      - name: Deploy crew-zgx-edge-production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx wrangler deploy --config wrangler.crew-zgx-production.jsonc 2>&1 | tee "$RUNNER_TEMP/deploy.log"
+          origin="$(grep -oE 'https://crew-zgx-edge-production\.[a-z0-9-]+\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -1)"
+          test -n "$origin"
+          echo "EDGE_ORIGIN=$origin" >> "$GITHUB_ENV"
+      - name: Check it answers as crew-zgx production
+        run: |
+          for _ in 1 2 3 4 5 6; do
+            if curl -fsS "$EDGE_ORIGIN/health" | jq -e '.ok and .auth == "scaffold" and .environment == "crew-zgx-production"'; then
+              echo "### Deployed $EDGE_ORIGIN" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
