@@ -23,10 +23,14 @@ local locale = require("@self/locale")
 
 local M = {}
 
+-- Crew: addresses show plainly by default, while Settings → General's
+-- "Hide email addresses" switch can still turn blurring on.
+local CREW = ui.shared("crew", false):peek() == true
+
 -- Whether addresses are hidden: Settings → General's switch (kept across
--- launches), on until it's turned off. (Its own key: a switch saved off
--- before hiding was the default doesn't carry over.)
-M.hidden = ui.persist("private_text_hidden", true)
+-- launches). On by default in Zeron, off by default in Crew. (Its own key:
+-- a switch saved off before hiding was the default doesn't carry over.)
+M.hidden = ui.persist("private_text_hidden", not CREW)
 
 -- The letters a stand-in is made of: no look-alikes (no i, l, o, 0, 1).
 local ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
