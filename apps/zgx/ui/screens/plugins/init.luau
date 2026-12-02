@@ -103,7 +103,7 @@ local out = {
 	page_session = ui.shared("zeron.page_session", nil :: string?),
 	profile_id = ui.shared("zeron.profile_id", nil :: string?),
 	profile = ui.shared("plugins.profile", {} :: any),
-	hide_emails = ui.shared("plugins.hide_emails", true),
+	hide_emails = ui.shared("plugins.hide_emails", PrivateText.hidden:peek()),
 }
 
 local function put(s: any, value: any)

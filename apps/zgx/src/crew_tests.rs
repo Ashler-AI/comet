@@ -775,3 +775,87 @@ fn crew_s_cloud_has_no_settings_pages() {
     zeron.frames(30);
     assert!(shows(&mut zeron, "#settings-nav >> role:tab \"Cloud\""), "{}", zeron.tree());
 }
+
+/// `Hide email addresses` (`ds.PrivateText.hidden`) defaults to off in Crew
+/// so account names show plainly out of the box, while turning it on via
+/// Settings or persisting it still blurs them and lets a click reveal one.
+/// Upstream Zeron (`crew = false`) still defaults to on.
+#[test]
+fn hide_emails_defaults_off_in_crew_and_can_be_toggled_on() {
+    let mount_with = |dir: &Path, fixture: &str, crew: bool, crew_managed: Option<bool>, (w, h): (f32, f32)| {
+        let storage = dir.to_path_buf();
+        let path = ui_dir().join(fixture);
+        let app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, path).storage(storage);
+            host.window_size(runtime.signal((w, h)));
+            if crew {
+                host.shared("crew", true);
+            }
+            if let Some(managed) = crew_managed {
+                host.shared("crew_managed", managed);
+            }
+            host
+        });
+        app.ui.scene.borrow_mut().resize(w, h);
+        app.frames(30);
+        assert_eq!(app.error(), None, "{fixture} failed to load");
+        app
+    };
+
+    let on_device = json!({ "": { "claude-code": [{
+        "id": "a1", "email": "ada@example.test", "plan": "Max", "active": true, "can_switch": true, "windows": [],
+    }] } });
+
+    // 1. Crew defaults `private_text_hidden` to false on a fresh storage dir.
+    let crew_dir = tempfile::tempdir().unwrap();
+    let mut app = mount_with(crew_dir.path(), "chat_fixture.luau", true, Some(false), (900., 700.));
+    assert_eq!(state(&app, "private_text_hidden"), Some(Value::Bool(false)));
+    app.host.set_state("agents.on_device", crate::plugins::json_value(&on_device)).unwrap();
+    app.frames(10);
+    app.click("role:button \"Model\"");
+    app.frames(30);
+    assert!(shows(&mut app, "#model-picker-account >> \"ada@example.test\""), "{}", app.tree());
+
+    // 2. Opting in persists across launches in Crew and blurs addresses.
+    app.host.set_state("private_text_hidden", Value::Bool(true)).unwrap();
+    app.frames(10);
+    app.host.save();
+    drop(app);
+
+    let mut app = mount_with(crew_dir.path(), "chat_fixture.luau", true, Some(false), (900., 700.));
+    assert_eq!(state(&app, "private_text_hidden"), Some(Value::Bool(true)));
+    app.host.set_state("agents.on_device", crate::plugins::json_value(&on_device)).unwrap();
+    app.frames(10);
+    app.click("role:button \"Model\"");
+    app.frames(30);
+    assert!(!shows(&mut app, "#model-picker-account >> \"ada@example.test\""), "{}", app.tree());
+    assert!(!app.tree().contains("ada@example.test"), "{}", app.tree());
+    drop(app);
+
+    // 3. Crew's Settings → General switch toggles Account blurring on and click-to-reveal works.
+    let mut app = settings(true);
+    app.click("#settings-nav >> role:tab \"General\"");
+    app.frames(30);
+    assert!(shows(&mut app, "#settings-page >> role:switch \"Hide email addresses\""), "{}", app.tree());
+    app.click("#settings-page >> role:switch \"Hide email addresses\"");
+    app.frames(10);
+    app.click("#settings-nav >> role:tab \"Account\"");
+    app.frames(30);
+    assert!(!shows(&mut app, "#settings-page >> \"ada@example.net\""), "{}", app.tree());
+    assert!(shows(&mut app, "#settings-page >> role:switch \"Show email\""), "{}", app.tree());
+    app.click("#settings-page >> role:switch \"Show email\"");
+    app.frames(10);
+    assert!(shows(&mut app, "#settings-page >> \"ada@example.net\""), "{}", app.tree());
+    drop(app);
+
+    // 4. Upstream Zeron still defaults `private_text_hidden` to true.
+    let zeron_dir = tempfile::tempdir().unwrap();
+    let mut app = mount_with(zeron_dir.path(), "chat_fixture.luau", false, None, (900., 700.));
+    assert_eq!(state(&app, "private_text_hidden"), Some(Value::Bool(true)));
+    app.host.set_state("agents.on_device", crate::plugins::json_value(&on_device)).unwrap();
+    app.frames(10);
+    app.click("role:button \"Model\"");
+    app.frames(30);
+    assert!(!shows(&mut app, "#model-picker-account >> \"ada@example.test\""), "{}", app.tree());
+    assert!(!app.tree().contains("ada@example.test"), "{}", app.tree());
+}
