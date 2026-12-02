@@ -772,8 +772,12 @@ async fn a_devbox_s_own_copy_moves_its_chats_and_takes_only_those_in_use() {
         later.archived = false;
         later.created_at = "2031-01-01T00:00:00Z".parse().expect("time");
         crew.workspace.import_chat_row(&later).expect("row");
+        // The Mac's chat, whose transcript this Crew holds too.
+        let mut mac = foreign_chat("chat-mac", "crew-mac", None);
+        mac.archived = false;
+        crew.workspace.import_chat_row(&mac).expect("row");
         let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
-        for id in ["chat-in-use", "chat-archived", "chat-later"] {
+        for id in ["chat-in-use", "chat-archived", "chat-later", "chat-mac"] {
             store.save_snapshot_with_cursor(id, &transcript(id, "on the devbox"), 3, 2).expect("save");
         }
         drop(store);
@@ -798,16 +802,27 @@ async fn a_devbox_s_own_copy_moves_its_chats_and_takes_only_those_in_use() {
         }
     };
 
-    // The Mac's copy (Crew ran as another device there): history, on the devbox.
+    // The Mac's copy (Crew ran as another device there): history, on the
+    // devbox; the Mac's own chat moves to the Mac's engine, here "mac-zgx".
     let from_mac = crew_copy(&crew_root, "crew-mac", &zgx_dir, "from-mac");
-    assert_eq!(run(&from_mac), (1, 0));
+    assert_eq!(run(&from_mac), (2, 0));
+    let mut mac = synced.workspace.chat("chat-mac").expect("read").expect("moved");
+    mac.device_id = "mac-zgx".into();
+    synced.workspace.import_chat_row(&mac).expect("on the Mac's engine");
     let row = synced.workspace.chat("chat-in-use").expect("read").expect("history");
     assert_eq!(row.device_id, devbox);
     assert_eq!(synced.workspace.space("devbox-p").expect("read").expect("space").device_id, devbox);
 
-    // The devbox's own copy, transcripts unchanged: they move here.
+    // Crew went on with the Mac's chat, and the devbox's Crew has that too.
+    {
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        add_message(&store, "chat-mac", "later");
+    }
+    // The devbox's own copy, transcripts unchanged: they move here. The Mac's
+    // chat takes the news, and stays on the Mac's engine.
     let from_devbox = crew_copy(&crew_root, &devbox, &zgx_dir, "from-devbox");
-    assert_eq!(run(&from_devbox), (0, 1));
+    assert_eq!(run(&from_devbox), (0, 2));
+    assert_eq!(synced.workspace.chat("chat-mac").expect("read").expect("chat-mac").device_id, "mac-zgx");
     let row = synced.workspace.chat("chat-in-use").expect("read").expect("moved");
     assert_eq!((row.device_id.as_str(), row.space_id.as_deref()), (here.as_str(), Some("devbox-p")));
     let space = synced.workspace.space("devbox-p").expect("read").expect("space");

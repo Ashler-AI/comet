@@ -743,7 +743,10 @@ impl LocalImporter {
         let current = self.inner.workspace.chat(&chat.id)?;
         // Here as another host's history (a peer's copy brought it), and its
         // own host's copy brings it now: it moves here, with its project.
-        let moves = current.as_ref().is_some_and(|row| row.device_id != chat.device_id);
+        // Nothing else ever moves: another host's chat keeps the host this
+        // workspace knows it by (a peer's import may have moved it there).
+        let here = self.inner.device_id.as_str();
+        let moves = chat.device_id == here && current.as_ref().is_some_and(|row| row.device_id != here);
         let mut news = false;
         if let Some(bytes) = source_store.load_snapshot(&chat.id)? {
             let failed = |what: &str, err: String| EngineError::Other(format!("{what}: {err}"));
@@ -792,6 +795,7 @@ impl LocalImporter {
         if let Some(current) = current {
             // (A chat that moves takes the project the plan gave it.)
             if !moves {
+                row.device_id = current.device_id.clone();
                 row.space_id = current.space_id.clone();
                 row.checkout_id = current.checkout_id.clone();
             }
