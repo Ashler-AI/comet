@@ -7551,7 +7551,6 @@ dependencies = [
 [[package]]
 name = "zgx-desktop"
 version = "0.1.10"
-source = "git+https://github.com/zeronsh/zgx?rev=7a8d5a4298c6c4ca7b47f922a18ddab563158c9a#7a8d5a4298c6c4ca7b47f922a18ddab563158c9a"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
