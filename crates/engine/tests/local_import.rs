@@ -747,3 +747,75 @@ async fn a_later_crew_copy_refreshes_what_an_earlier_one_brought() {
     drop(_open);
     synced.shutdown().await;
 }
+
+/// Crew: a devbox's own zgx engine imports its Crew's copy (docs/crew/
+/// crew-devboxes.md). The devbox's chats came earlier as history, with the
+/// Mac's copy; now they and their project move onto this engine, even with
+/// transcripts that haven't changed. Only the chats the owner's rule takes
+/// come: made before the move, and not archived.
+#[tokio::test]
+async fn a_devbox_s_own_copy_moves_its_chats_and_takes_only_those_in_use() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crew_dir = dir.path().join("crew");
+    let crew_root = crew_dir.join("profiles").join("local");
+    let zgx_dir = dir.path().join("zgx");
+    let devbox;
+    {
+        // The devbox's Crew: a project, a chat in use, an archived one, and
+        // one made after the move.
+        let crew = assemble(EngineProfile::local(&crew_dir).expect("crew profile"));
+        devbox = crew.device_id.clone();
+        crew.workspace.create_space("devbox-p", &devbox, "/home/user/repo", None, true).expect("space");
+        crew.workspace.create_chat("chat-in-use", Some("devbox-p"), None, None, None).expect("chat");
+        crew.workspace.import_chat_row(&foreign_chat("chat-archived", &devbox, Some("devbox-p"))).expect("row");
+        let mut later = foreign_chat("chat-later", &devbox, Some("devbox-p"));
+        later.archived = false;
+        later.created_at = "2031-01-01T00:00:00Z".parse().expect("time");
+        crew.workspace.import_chat_row(&later).expect("row");
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        for id in ["chat-in-use", "chat-archived", "chat-later"] {
+            store.save_snapshot_with_cursor(id, &transcript(id, "on the devbox"), 3, 2).expect("save");
+        }
+        drop(store);
+        crew.shutdown().await;
+    }
+    let synced = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    let here = synced.device_id.clone();
+    let selection = zeron_engine::local_import::CrewSelection {
+        created_before: Some("2030-01-01T00:00:00Z".parse().expect("time")),
+        skip_archived: true,
+    };
+    let run = |copy: &std::path::Path| {
+        let importer = synced.local_import.clone().expect("importer").for_crew(copy).expect("crew importer").selecting(selection.clone());
+        let mut events = Vec::new();
+        importer.run(|event| events.push(event)).expect("import");
+        match events.pop().expect("summary") {
+            ImportEvent::Summary { imported_chats, refreshed_chats, errors, .. } => {
+                assert!(errors.is_empty(), "{errors:?}");
+                (imported_chats, refreshed_chats)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // The Mac's copy (Crew ran as another device there): history, on the devbox.
+    let from_mac = crew_copy(&crew_root, "crew-mac", &zgx_dir, "from-mac");
+    assert_eq!(run(&from_mac), (1, 0));
+    let row = synced.workspace.chat("chat-in-use").expect("read").expect("history");
+    assert_eq!(row.device_id, devbox);
+    assert_eq!(synced.workspace.space("devbox-p").expect("read").expect("space").device_id, devbox);
+
+    // The devbox's own copy, transcripts unchanged: they move here.
+    let from_devbox = crew_copy(&crew_root, &devbox, &zgx_dir, "from-devbox");
+    assert_eq!(run(&from_devbox), (0, 1));
+    let row = synced.workspace.chat("chat-in-use").expect("read").expect("moved");
+    assert_eq!((row.device_id.as_str(), row.space_id.as_deref()), (here.as_str(), Some("devbox-p")));
+    let space = synced.workspace.space("devbox-p").expect("read").expect("space");
+    assert_eq!((space.device_id.as_str(), space.git_checked_at), (here.as_str(), None));
+    for id in ["chat-archived", "chat-later"] {
+        assert!(synced.workspace.chat(id).expect("read").is_none(), "{id} isn't taken");
+    }
+    // Again: nothing more to move.
+    assert_eq!(run(&from_devbox), (0, 0));
+    synced.shutdown().await;
+}

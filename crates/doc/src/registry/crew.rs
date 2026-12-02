@@ -42,6 +42,47 @@ impl RegistryDoc {
         self.write(KIND_CHATS, &chat.id, OpKind::Update, set);
         Ok(())
     }
+
+    /// A device's devbox (docs/crew/crew-devboxes.md): the provider and
+    /// machine id its own engine writes beside upstream's typed row, as
+    /// Crew's rows carry them (`devboxProvider`, `devboxId`). None on an
+    /// ordinary host, or when the columns don't name a valid machine.
+    pub fn crew_device_devbox(&self, device_id: &str) -> Option<zeron_proto::DevboxBinding> {
+        let row = self.overlay_row(KIND_DEVICES, device_id).filter(|row| !row.deleted)?;
+        zeron_proto::DevboxBinding::from_columns(
+            row.fields.get("devboxProvider").and_then(Value::as_str),
+            row.fields.get("devboxId").and_then(Value::as_str),
+        )
+    }
+
+    /// Write this engine's own device's devbox, or clear it, beside its typed
+    /// row (writer discipline: callers pass their OWN device). Only a change
+    /// is written; `false` when there's nothing to write or no such row.
+    pub fn crew_set_device_devbox(
+        &mut self,
+        device_id: &str,
+        binding: Option<&zeron_proto::DevboxBinding>,
+    ) -> Result<bool, DocError> {
+        let Some(row) = self.overlay_row(KIND_DEVICES, device_id).filter(|row| !row.deleted) else {
+            return Ok(false);
+        };
+        let column = |name: &str| row.fields.get(name).cloned().unwrap_or(Value::Null);
+        let now = (column("devboxProvider"), column("devboxId"));
+        let wanted = match binding {
+            Some(binding) => (json!(binding.provider.as_str()), json!(binding.id)),
+            None => (Value::Null, Value::Null),
+        };
+        if now == wanted {
+            return Ok(false);
+        }
+        self.write(
+            KIND_DEVICES,
+            device_id,
+            OpKind::Update,
+            fields([("devboxProvider", wanted.0), ("devboxId", wanted.1)]),
+        );
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -91,5 +132,36 @@ mod tests {
         assert_eq!((row.device_id.as_str(), row.title.as_deref()), ("comet-scaffold-sbx-e2", Some("Renamed")));
         assert_eq!(doc.crew_chat_metadata("chat-1"), Some(moved));
         assert_eq!(doc.crew_chat_metadata("missing"), None);
+    }
+
+    /// A devbox's binding rides beside its typed device row: written once,
+    /// left alone while it holds, kept through upstream's own upserts of the
+    /// row, and cleared when the host is no longer a devbox.
+    #[test]
+    fn a_devbox_s_binding_rides_beside_its_device_row() {
+        let mut doc = RegistryDoc::new("devbox");
+        let device = Device {
+            id: "devbox".into(),
+            name: "devbox-y54ptvkr".into(),
+            platform: "linux".into(),
+            last_seen_at: None,
+            created_at: None,
+            version: None,
+            cursor_sdk_version: None,
+            capabilities: Vec::new(),
+        };
+        let boat = zeron_proto::DevboxBinding::from_columns(Some("boat"), Some("bx_y54ptvkr")).unwrap();
+        // No row yet: nothing to write beside.
+        assert!(!doc.crew_set_device_devbox("devbox", Some(&boat)).unwrap());
+        doc.upsert_device(&device).unwrap();
+        assert_eq!(doc.crew_device_devbox("devbox"), None);
+        assert!(doc.crew_set_device_devbox("devbox", Some(&boat)).unwrap());
+        assert!(!doc.crew_set_device_devbox("devbox", Some(&boat)).unwrap(), "an unchanged binding isn't rewritten");
+        doc.upsert_device(&device).unwrap();
+        assert_eq!(doc.crew_device_devbox("devbox"), Some(boat));
+        assert_eq!(doc.read_devices().unwrap()[0].name, "devbox-y54ptvkr", "the typed row reads as before");
+        assert!(doc.crew_set_device_devbox("devbox", None).unwrap());
+        assert_eq!(doc.crew_device_devbox("devbox"), None);
+        assert_eq!(doc.crew_device_devbox("missing"), None);
     }
 }

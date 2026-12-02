@@ -70,7 +70,18 @@ pub fn engine_config_from_env() -> zeron_engine::EngineConfig {
     }
     // Crew: what the command line names, a sandbox host's authority and
     // device bootstrap (crew_cli.rs); a launch it can't use stops it too.
-    if let Err(why) = crew_cli::apply(&mut config, &zeron_cli::crew_args::launch()) {
+    let launch = zeron_cli::crew_args::launch();
+    if let Err(why) = crew_cli::apply(&mut config, &launch) {
+        eprintln!("refusing to start: {why} (docs/crew/zgx-thin-port.md)");
+        std::process::exit(78);
+    }
+    // Crew: a person's host launched with its authority (a devbox) keeps it,
+    // as Crew's does (crew_runtime.rs); a sandbox host's is its bootstrap's.
+    if launch.runtime.names_authority()
+        && launch.device_bootstrap_file.is_none()
+        && !config.data_dir.join(zeron_engine::crew_sandbox::DEVICE_SESSION_FILE).exists()
+        && let Err(why) = crew_runtime::keep(&config)
+    {
         eprintln!("refusing to start: {why} (docs/crew/zgx-thin-port.md)");
         std::process::exit(78);
     }

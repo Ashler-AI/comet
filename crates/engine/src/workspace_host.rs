@@ -428,6 +428,10 @@ impl WorkspaceHost {
             cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),
             capabilities: device_capabilities(),
         })?;
+        // Crew: a devbox's binding beside its row (devbox.rs). A host whose
+        // devbox settings don't match its native identity doesn't start.
+        let devbox = crate::devbox::host_binding().map_err(EngineError::Other)?;
+        doc.crew_set_device_devbox(&config.device_id, devbox.as_ref())?;
 
         let state = doc.read_all()?;
         let (chats_tx, _) = watch::channel(state.chats);
@@ -2343,7 +2347,7 @@ impl zeron_sync::RegistryTransport for WsDerivedRegistryTransport {
 // Crew: a Scaffold sandbox session's chat and host rows (crew_cloud.rs).
 #[path = "crew_workspace.rs"]
 mod crew;
-pub(crate) use crew::chats_with_crew;
+pub(crate) use crew::{chats_with_crew, devices_with_crew};
 
 #[cfg(test)]
 mod tests {

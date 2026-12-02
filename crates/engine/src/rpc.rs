@@ -60,6 +60,7 @@
 //! whose checkout always lives on the routed target device.
 
 mod agent_gate;
+mod crew_devbox;
 mod device_stats;
 mod remote_plugins;
 mod voice_chat;
@@ -1628,11 +1629,22 @@ impl EngineRpc {
             .and_then(serde_json::Value::as_str)
             .filter(|source| !source.is_empty())
             .ok_or_else(|| RpcError::BadParams("source (a Crew profile copy's folder) is required".into()))?;
-        self.local_import
+        // Crew: of only the chats made before `createdBefore` (RFC 3339), and
+        // only unarchived ones with `skipArchived` (local_import.rs).
+        let created_before = params
+            .get("createdBefore")
+            .and_then(serde_json::Value::as_str)
+            .map(|time| chrono::DateTime::parse_from_rfc3339(time).map(|time| time.with_timezone(&chrono::Utc)))
+            .transpose()
+            .map_err(|_| RpcError::BadParams("createdBefore must be an RFC 3339 time".into()))?;
+        let skip_archived = params.get("skipArchived").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        Ok(self
+            .local_import
             .as_ref()
             .ok_or_else(|| RpcError::Failed("a Crew import needs this person's synced workspace".into()))?
             .for_crew(std::path::Path::new(source))
-            .map_err(|err| RpcError::Failed(err.to_string()))
+            .map_err(|err| RpcError::Failed(err.to_string()))?
+            .selecting(crate::local_import::CrewSelection { created_before, skip_archived }))
     }
 
     fn local_project_action_space(&self, space_id: &str) -> Result<Space, RpcError> {
@@ -3838,7 +3850,9 @@ impl RpcService for EngineRpc {
             .await;
         }
         match method {
-            methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
+            // Crew: with this host's devbox beside upstream's fields (rpc/crew_devbox.rs).
+            methods::ENGINE_INFO => self.crew_engine_info(),
+            methods::WAKE_DEVICE => self.crew_wake_device(params).await,
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
@@ -4812,8 +4826,9 @@ impl RpcService for EngineRpc {
             methods::WATCH_DEVICES if wants_changes(&params) => Ok(RpcReply::Stream(
                 keyed_changes_stream(self.workspace.watch_devices(), "id"),
             )),
-            methods::WATCH_DEVICES => Ok(RpcReply::Stream(watch_stream(
-                self.workspace.watch_devices(),
+            // Crew: each devbox with its binding (workspace_host's `devices_with_crew`).
+            methods::WATCH_DEVICES => Ok(RpcReply::Stream(crate::workspace_host::devices_with_crew(
+                self.workspace.clone(),
             ))),
             methods::WATCH_SPACES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_spaces(),

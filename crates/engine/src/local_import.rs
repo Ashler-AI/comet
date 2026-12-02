@@ -44,6 +44,12 @@
 //!  - Transcripts name uploads under Crew's folder; those paths read from the
 //!    copy's `uploads/` ([`Uploads::add_read_only_alias`]), again on every
 //!    boot from the marker ([`marker_crew_uploads`]).
+//!  - A copy may be of a devbox's Crew, imported by that devbox's own zgx
+//!    engine (docs/crew/crew-devboxes.md). Its chats came over earlier as
+//!    history, with the Mac's copy: they and their projects move here, onto
+//!    the engine that now runs them, even when their transcripts are current.
+//!  - [`CrewSelection`]: an import may concern only the chats made before a
+//!    time, and only unarchived ones (the owner's rule for the move to zgx).
 //!  - A later copy refreshes what an earlier one brought (Crew kept being
 //!    used meanwhile): a chat already here takes the messages Crew has and
 //!    it lacks, as a Loro delta in its chat outbox (`enqueue_chat_update`,
@@ -84,13 +90,28 @@ pub struct CrewSource {
     pub uploads_root: PathBuf,
 }
 
+/// Which of a Crew copy's chats an import concerns: all by default; with a
+/// cutoff, only those made before it; with `skip_archived`, only unarchived
+/// ones. Chats outside it are neither brought nor refreshed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrewSelection {
+    pub created_before: Option<chrono::DateTime<chrono::Utc>>,
+    pub skip_archived: bool,
+}
+
+impl CrewSelection {
+    fn takes(&self, chat: &Chat) -> bool {
+        !(self.skip_archived && chat.archived) && self.created_before.is_none_or(|cutoff| chat.created_at < cutoff)
+    }
+}
+
 /// What an import reads.
 #[derive(Debug, Clone)]
 enum Source {
     /// This data dir's local profile (`profiles/local`), from this device.
     Local,
-    /// A Crew profile copy at `root`.
-    Crew { root: PathBuf, crew: CrewSource },
+    /// A Crew profile copy at `root`, of the chats `selection` takes.
+    Crew { root: PathBuf, crew: CrewSource, selection: CrewSelection },
 }
 
 /// Marker recording completed imports, at `{data_dir}/local-import.json`.
@@ -279,8 +300,17 @@ impl LocalImporter {
             return Err(refuse("it is this device's own".into()));
         }
         let mut inner = (*self.inner).clone();
-        inner.source = Source::Crew { root: canonical, crew };
+        inner.source = Source::Crew { root: canonical, crew, selection: CrewSelection::default() };
         Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// The same Crew import, of only the chats `selection` takes.
+    pub fn selecting(&self, selection: CrewSelection) -> Self {
+        let mut inner = (*self.inner).clone();
+        if let Source::Crew { selection: current, .. } = &mut inner.source {
+            *current = selection;
+        }
+        Self { inner: Arc::new(inner) }
     }
 
     fn source_root(&self) -> PathBuf {
@@ -429,7 +459,7 @@ impl LocalImporter {
         let (total_chats, total_spaces) = (chats.len(), spaces.len());
         let have_chat = |id: &str| matches!(self.inner.workspace.chat(id), Ok(Some(_)));
         let have_space = |id: &str| matches!(self.inner.workspace.space(id), Ok(Some(_)));
-        let Source::Crew { crew, .. } = &self.inner.source else {
+        let Source::Crew { crew, selection, .. } = &self.inner.source else {
             let chats: Vec<Chat> = chats.into_iter().filter(|chat| !have_chat(&chat.id)).collect();
             let spaces: Vec<Space> = spaces.into_iter().filter(|space| !have_space(&space.id)).collect();
             return Ok(Plan {
@@ -440,6 +470,7 @@ impl LocalImporter {
                 refresh: Vec::new(),
             });
         };
+        let chats: Vec<Chat> = chats.into_iter().filter(|chat| selection.takes(chat)).collect();
         let here = self.inner.device_id.as_str();
         // Crew's projects on this Mac that this device already has (by
         // folder): their id here.
@@ -480,8 +511,15 @@ impl LocalImporter {
         let named: HashSet<String> = taken_chats.iter().filter_map(|chat| chat.space_id.clone()).collect();
         let mut taken_spaces = Vec::new();
         for mut space in spaces {
-            if same_project.contains_key(&space.id) || have_space(&space.id) {
+            if same_project.contains_key(&space.id) {
                 continue;
+            }
+            if have_space(&space.id) {
+                // Here already, as another host's: its own host's copy moves it.
+                let elsewhere = self.inner.workspace.space(&space.id)?.is_some_and(|current| current.device_id != here);
+                if space.device_id != crew.device_id || !elsewhere {
+                    continue;
+                }
             }
             if space.device_id == crew.device_id {
                 space.device_id = here.to_string();
@@ -702,51 +740,61 @@ impl LocalImporter {
         chat: &Chat,
         copy: &str,
     ) -> Result<Refreshed, EngineError> {
-        let Some(bytes) = source_store.load_snapshot(&chat.id)? else {
+        let current = self.inner.workspace.chat(&chat.id)?;
+        // Here as another host's history (a peer's copy brought it), and its
+        // own host's copy brings it now: it moves here, with its project.
+        let moves = current.as_ref().is_some_and(|row| row.device_id != chat.device_id);
+        let mut news = false;
+        if let Some(bytes) = source_store.load_snapshot(&chat.id)? {
+            let failed = |what: &str, err: String| EngineError::Other(format!("{what}: {err}"));
+            let theirs = loro::LoroDoc::new();
+            theirs
+                .import(&bytes)
+                .map_err(|err| failed("Crew's transcript", err.to_string()))?;
+            let ours = loro::LoroDoc::new();
+            if let Some(bytes) = self.inner.target_store.load_snapshot(&chat.id)? {
+                ours.import(&bytes)
+                    .map_err(|err| failed("this device's transcript", err.to_string()))?;
+            }
+            // (What an earlier refresh queued counts as had.)
+            for (_, update) in self.inner.target_store.pending_chat_updates(&chat.id)? {
+                let _ = ours.import(&update);
+            }
+            let had = ours.oplog_vv();
+            if !had.includes_vv(&theirs.oplog_vv()) {
+                if self
+                    .inner
+                    .doc_host
+                    .as_ref()
+                    .is_some_and(|host| host.is_open(&chat.id))
+                {
+                    return Ok(Refreshed::Open);
+                }
+                let delta = theirs
+                    .export(loro::ExportMode::updates(&had))
+                    .map_err(|err| failed("Crew's new messages", err.to_string()))?;
+                self.inner.target_store.enqueue_chat_update(
+                    &chat.id,
+                    &format!("crew-refresh:{copy}:{}", chat.id),
+                    &delta,
+                )?;
+                for doc_id in source_store.subagent_doc_ids(&chat.id)? {
+                    self.import_doc(source_store, &doc_id)?;
+                }
+                news = true;
+            }
+        }
+        if !news && !moves {
             return Ok(Refreshed::Current);
-        };
-        let failed = |what: &str, err: String| EngineError::Other(format!("{what}: {err}"));
-        let theirs = loro::LoroDoc::new();
-        theirs
-            .import(&bytes)
-            .map_err(|err| failed("Crew's transcript", err.to_string()))?;
-        let ours = loro::LoroDoc::new();
-        if let Some(bytes) = self.inner.target_store.load_snapshot(&chat.id)? {
-            ours.import(&bytes)
-                .map_err(|err| failed("this device's transcript", err.to_string()))?;
-        }
-        // (What an earlier refresh queued counts as had.)
-        for (_, update) in self.inner.target_store.pending_chat_updates(&chat.id)? {
-            let _ = ours.import(&update);
-        }
-        let had = ours.oplog_vv();
-        if had.includes_vv(&theirs.oplog_vv()) {
-            return Ok(Refreshed::Current);
-        }
-        if self
-            .inner
-            .doc_host
-            .as_ref()
-            .is_some_and(|host| host.is_open(&chat.id))
-        {
-            return Ok(Refreshed::Open);
-        }
-        let delta = theirs
-            .export(loro::ExportMode::updates(&had))
-            .map_err(|err| failed("Crew's new messages", err.to_string()))?;
-        self.inner.target_store.enqueue_chat_update(
-            &chat.id,
-            &format!("crew-refresh:{copy}:{}", chat.id),
-            &delta,
-        )?;
-        for doc_id in source_store.subagent_doc_ids(&chat.id)? {
-            self.import_doc(source_store, &doc_id)?;
         }
         let mut row = chat.clone();
         row.room_gen = Some(CHAT2_DOC_EPOCH);
-        if let Some(current) = self.inner.workspace.chat(&chat.id)? {
-            row.space_id = current.space_id.clone();
-            row.checkout_id = current.checkout_id.clone();
+        if let Some(current) = current {
+            // (A chat that moves takes the project the plan gave it.)
+            if !moves {
+                row.space_id = current.space_id.clone();
+                row.checkout_id = current.checkout_id.clone();
+            }
             row.last_message_at = row.last_message_at.max(current.last_message_at);
             row.last_seen_at = row.last_seen_at.max(current.last_seen_at);
         }

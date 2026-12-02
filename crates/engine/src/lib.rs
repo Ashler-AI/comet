@@ -47,6 +47,9 @@ pub mod cloud_disk;
 pub mod commands;
 pub mod commit_credit;
 pub mod credentials;
+// Crew: devboxes, and the Boat TTL their turns run under (docs/crew/crew-devboxes.md).
+mod boat_lease;
+pub mod devbox;
 /// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
 pub mod crew_board;
 /// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
@@ -330,6 +333,8 @@ impl EngineCore {
         let store_for_import = store.clone();
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal, registry.clone());
+        // Crew: a Boat devbox's turns run under its TTL (boat_lease.rs).
+        sessions.install_boat_lease(boat_lease::BoatLease::detect());
         let doc_host = DocHost::new(
             store.clone(),
             DocHostConfig {
@@ -1112,15 +1117,11 @@ impl Engine {
             auth_config.workos_api_base = base;
         }
         // Crew: Scaffold registers each sign-in's exact loopback redirect,
-        // on a port of the moment's choosing.
-        auth_config.callback_port = Some(if crew {
-            0
-        } else {
-            std::env::var("ZERON_CALLBACK_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(27641)
-        });
+        // on a port of the moment's choosing, or the one `ZERON_CALLBACK_PORT`
+        // names, as Crew's does: a devbox signs in through a forward of a
+        // port fixed beforehand (ashler-platform `skills/devbox`).
+        let named_port = std::env::var("ZERON_CALLBACK_PORT").ok().and_then(|p| p.parse().ok());
+        auth_config.callback_port = Some(if crew { named_port.unwrap_or(0) } else { named_port.unwrap_or(27641) });
         if let Some(token) = &config.edge_token {
             auth_config.dev_user_id = token.clone();
         }

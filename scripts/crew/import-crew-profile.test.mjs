@@ -141,6 +141,10 @@ test("a snapshot copies the store and uploads, reading Crew only; sessions keep 
   assert.deepEqual(carrySessions(copy, { toHome, from }), { "claude-code": { sessions: 2, carried: 0, refreshed: 1, kept: 1, missing: 0 } });
   assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c1.jsonl"), "utf8"), "crew's\nmore");
   assert.equal(readFileSync(path.join(toHome, ".claude/projects/-w-repo/c3.jsonl"), "utf8"), "zgx's own");
+  // A devbox's engine runs its agents in the real home: its sessions are in
+  // place, and carrying them onto themselves keeps them as they are.
+  assert.deepEqual(carrySessions(copy, { toHome: from, from }), { "claude-code": { sessions: 2, carried: 0, refreshed: 0, kept: 2, missing: 0 } });
+  assert.equal(readFileSync(path.join(from, ".claude/projects/-w-repo/c1.jsonl"), "utf8"), "crew's\nmore");
 });
 
 test("a refresh lets go of older copies' stores, keeping their uploads and the new copy", () => {

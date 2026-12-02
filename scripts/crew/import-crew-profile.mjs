@@ -19,7 +19,9 @@
 //       Ask the zgx engine serving <data> what the copy brings, or import it
 //       (CrewImportStatus / ImportCrewProfile, crates/engine/src/local_import.rs).
 //       A later copy also refreshes the chats an earlier one brought.
-//   node scripts/crew/import-crew-profile.mjs refresh [--crew …] [--into …] [--port 27959]
+//   node scripts/crew/import-crew-profile.mjs refresh [--crew …] [--into …] [--port 27959] [--home <agent home>]
+//   (status, import and refresh: `--created-before <RFC 3339>` and `--skip-archived yes` limit them
+//   to the chats made before that time and still in use.)
 //       All of it at once, for the moment Crew stops being used: a new copy,
 //       its sessions, its import; then the older copies' stores are let go
 //       (their uploads stay: transcripts read from them).
@@ -229,6 +231,11 @@ export function grewFrom(copy, source) {
  * cloned; one that only grew at its source (a later copy, Crew used
  * meanwhile) is cloned again; any other is kept (written here). */
 function carry(file, target, tally) {
+  // A host whose agents run in this same home (a devbox's) has it in place.
+  if (path.resolve(file) === path.resolve(target)) {
+    tally.kept = true;
+    return;
+  }
   if (statSync(file).isDirectory()) {
     for (const entry of readdirSync(file)) carry(path.join(file, entry), path.join(target, entry), tally);
     return;
@@ -296,8 +303,8 @@ export async function call(data, port, method, params, onItem = () => {}) {
 const dataOf = (copy) => path.dirname(path.dirname(copy));
 
 /** Import `copy` into the engine serving `data`, printing progress. */
-async function importCopy(data, port, copy) {
-  return await call(data, port, "ImportCrewProfile", { source: copy }, (item) => {
+async function importCopy(data, port, copy, selection = {}) {
+  return await call(data, port, "ImportCrewProfile", { source: copy, ...selection }, (item) => {
     if (item.kind === "start") console.error(`importing ${item.chats} chats and ${item.spaces} projects`);
     else if (item.kind === "chat" && (item.index + 1) % 50 === 0) console.error(`  ${item.index + 1}/${item.total}`);
   });
@@ -324,12 +331,23 @@ async function main(argv) {
     if (rest[i].startsWith("--")) flags[rest[i].slice(2)] = rest[++i];
     else positional.push(rest[i]);
   }
+  // Of only the chats made before a time, and only unarchived ones
+  // (the engine's CrewSelection): `--created-before <RFC 3339> --skip-archived yes`.
+  const selection = {
+    ...(flags["created-before"] ? { createdBefore: new Date(flags["created-before"]).toISOString() } : {}),
+    ...(flags["skip-archived"] === "yes" ? { skipArchived: true } : {}),
+  };
   if (command === "refresh") {
     const into = expand(flags.into ?? "~/.crew-zgx-canary");
     const port = Number(flags.port ?? 27959);
     const made = snapshot({ crew: expand(flags.crew ?? "~/.crew-staging"), into, profile: flags.profile });
-    const sessions = carrySessions(made.copy, { toHome: path.join(into, "home"), from: home });
-    const summary = await importCopy(into, port, made.copy);
+    // The home the zgx engine runs its agents in: the app's own by default; a
+    // devbox's headless engine uses the real home, where the sessions are.
+    const agentHome = expand(flags.home ?? path.join(into, "home"));
+    const sessions = path.resolve(agentHome) === path.resolve(home)
+      ? { inPlace: agentHome }
+      : carrySessions(made.copy, { toHome: agentHome, from: home });
+    const summary = await importCopy(into, port, made.copy, selection);
     const pruned = summary?.errors?.length === 0 ? pruneCopies(into, made.copy) : [];
     console.log(JSON.stringify({ copy: made.copy, sessions, import: summary, pruned }, null, 2));
     if (summary?.errors?.length) process.exitCode = 1;
@@ -355,9 +373,9 @@ async function main(argv) {
     if (!statSync(toHome).isDirectory()) throw new Error(`${toHome} isn't a folder`);
     console.log(JSON.stringify(carrySessions(copy, { toHome, from: expand(flags.from ?? "~/") }), null, 2));
   } else if (command === "status") {
-    console.log(JSON.stringify(await call(data, port, "CrewImportStatus", { source: copy })));
+    console.log(JSON.stringify(await call(data, port, "CrewImportStatus", { source: copy, ...selection })));
   } else if (command === "import") {
-    const summary = await importCopy(data, port, copy);
+    const summary = await importCopy(data, port, copy, selection);
     console.log(JSON.stringify(summary, null, 2));
     if (summary?.errors?.length) process.exitCode = 1;
   } else {

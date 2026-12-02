@@ -27,6 +27,22 @@ impl WorkspaceHost {
         })?)
     }
 
+    /// A device's devbox, as its own engine wrote it beside its row
+    /// (devbox.rs; none on an ordinary host).
+    pub fn crew_device_devbox(&self, device_id: &str) -> Option<zeron_proto::DevboxBinding> {
+        self.read(|doc| doc.crew_device_devbox(device_id))
+    }
+
+    /// Write a device's devbox beside its row: this engine's own, when its
+    /// workspace opens (`WorkspaceHost::open`). Only a change is written.
+    pub fn crew_set_device_devbox(
+        &self,
+        device_id: &str,
+        binding: Option<&zeron_proto::DevboxBinding>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.crew_set_device_devbox(device_id, binding))?)
+    }
+
     /// Each chat of `rows` (a list of chats) with its Crew metadata, when it
     /// has some, as Crew's rows carry it: one read of the registry.
     fn with_crew(&self, rows: &mut Value) {
@@ -61,6 +77,34 @@ pub(crate) fn chats_with_crew(workspace: WorkspaceHost) -> BoxStream<'static, Va
     .boxed()
 }
 
+/// `WatchDevices`: the device list as upstream's watch sends it, each
+/// devbox's row with its binding (`devboxProvider`, `devboxId`) as Crew's rows
+/// carry it, so the app can offer to wake it (devbox.rs).
+pub(crate) fn devices_with_crew(workspace: WorkspaceHost) -> BoxStream<'static, Value> {
+    let rx = workspace.watch_devices();
+    futures::stream::unfold((workspace, rx, false), |(workspace, mut rx, emitted)| async move {
+        if emitted {
+            rx.changed().await.ok()?;
+        }
+        let mut rows = serde_json::to_value(&*rx.borrow_and_update()).ok()?;
+        if let Some(rows) = rows.as_array_mut() {
+            workspace.read(|doc| {
+                for row in rows.iter_mut() {
+                    let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else { continue };
+                    if let Some(binding) = doc.crew_device_devbox(&id)
+                        && let Some(row) = row.as_object_mut()
+                    {
+                        row.insert("devboxProvider".into(), binding.provider.as_str().into());
+                        row.insert("devboxId".into(), binding.id.into());
+                    }
+                }
+            });
+        }
+        Some((rows, (workspace, rx, true)))
+    })
+    .boxed()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -70,7 +114,7 @@ mod tests {
     use zeron_sync::DocsStore;
 
     use super::super::{WorkspaceHost, WorkspaceHostConfig};
-    use super::chats_with_crew;
+    use super::{chats_with_crew, devices_with_crew};
 
     fn workspace(dir: &std::path::Path) -> WorkspaceHost {
         let store = Arc::new(DocsStore::open(dir).unwrap());
@@ -140,5 +184,28 @@ mod tests {
         workspace.set_chat_archived("upstream-chat", true).unwrap();
         let rows = until(&|rows| row(rows, "upstream-chat").is_some_and(|chat| chat["archived"] == json!(true))).await;
         assert_eq!(row(&rows, "session-1").unwrap()["crew"], crew);
+    }
+    /// A devbox's row reaches the app with its binding, as Crew's rows carry
+    /// it; an ordinary host's reads as upstream's.
+    #[tokio::test]
+    async fn a_devbox_s_device_row_carries_its_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = workspace(dir.path());
+        let devbox: zeron_proto::Device =
+            serde_json::from_value(json!({"id": "devbox", "name": "devbox-y54ptvkr", "platform": "linux"})).unwrap();
+        workspace.upsert_device_row(&devbox);
+        let binding = zeron_proto::DevboxBinding::from_columns(Some("boat"), Some("bx_y54ptvkr")).unwrap();
+        workspace.crew_set_device_devbox("devbox", Some(&binding)).unwrap();
+        let mut devices = devices_with_crew(workspace.clone());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let rows = loop {
+            let rows = tokio::time::timeout_at(deadline, devices.next()).await.expect("the list in time").unwrap();
+            if rows.as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == "devbox")) {
+                break rows;
+            }
+        };
+        let row = |id: &str| rows.as_array().unwrap().iter().find(|row| row["id"] == id).cloned().unwrap();
+        assert_eq!((row("devbox")["devboxProvider"].clone(), row("devbox")["devboxId"].clone()), (json!("boat"), json!("bx_y54ptvkr")));
+        assert!(row("comet-scaffold-rcs_box-e1").get("devboxProvider").is_none(), "its own row: no devbox");
     }
 }

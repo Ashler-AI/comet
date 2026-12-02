@@ -275,6 +275,11 @@ pub mod methods {
     pub const LIST_BOARDS: &str = "ListBoards";
     /// Crew: those rows now, then again on every change (stream; the app's).
     pub const WATCH_BOARDS: &str = "WatchBoards";
+    /// Crew: start the selected device's devbox and wait for its engine
+    /// (`{deviceId}`; the engine's `devbox.rs`). Unary: `{deviceId,
+    /// devboxProvider, devboxId, device, ready}`. This desktop's own: its
+    /// provider CLI and sign-in do the waking.
+    pub const WAKE_DEVICE: &str = "WakeDevice";
     // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
@@ -799,6 +804,8 @@ pub fn local_only(method: &str) -> bool {
             | methods::WATCH_BOARD
             | methods::LIST_BOARDS
             | methods::WATCH_BOARDS
+            // Crew: a devbox is woken with this device's own provider CLI.
+            | methods::WAKE_DEVICE
             | methods::STEP_UP
             // This device's background engine: whether it outlives its app.
             | methods::GET_BACKGROUND_SETTINGS

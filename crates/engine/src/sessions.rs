@@ -264,6 +264,10 @@ struct Revival {
 }
 
 struct Inner {
+    /// Crew: a Boat devbox's TTL, protecting the turns that run here
+    /// (boat_lease.rs), followed by [`follow_turns_for_boat`]. Unset off a
+    /// Boat devbox ([`SessionsEngine::install_boat_lease`]).
+    boat_lease: OnceLock<crate::boat_lease::BoatLease>,
     voice: crate::voice::VoiceManager,
     device_id: String,
     /// Per chat: the background processes its runtime runs (as it last
@@ -508,8 +512,9 @@ impl SessionsEngine {
         registry: Arc<HarnessRegistry>,
     ) -> Self {
         let (sessions_tx, _) = watch::channel(Vec::new());
-        Self {
+        let engine = Self {
             inner: Arc::new(Inner {
+                boat_lease: OnceLock::new(),
                 voice: crate::voice::VoiceManager::default(),
                 device_id,
                 runtime_tasks: Mutex::new(HashMap::new()),
@@ -552,6 +557,22 @@ impl SessionsEngine {
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
             }),
+        };
+        engine
+    }
+
+    /// Crew: protect this devbox's turns with its Boat TTL (boat_lease.rs),
+    /// once, at assembly ([`crate::EngineCore`]). A lease with nothing to
+    /// protect (not a Boat devbox) is let go.
+    pub(crate) fn install_boat_lease(&self, lease: crate::boat_lease::BoatLease) {
+        if !lease.required() || self.inner.boat_lease.set(lease).is_err() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(follow_turns_for_boat(Arc::downgrade(&self.inner), self.inner.sessions_tx.subscribe()));
+            }
+            Err(_) => tracing::error!("no runtime to follow this devbox's turns: its Boat TTL won't be renewed"),
         }
     }
 
@@ -1289,6 +1310,11 @@ impl SessionsEngine {
         // cross-harness delivery before recording or routing the user turn.
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
             .map_err(EngineError::Other)?;
+        // Crew: on a Boat devbox, no user work reaches a harness before the
+        // box's TTL is confirmed (boat_lease.rs); elsewhere this does nothing.
+        if !idle && let Some(lease) = self.inner.boat_lease.get() {
+            lease.protect().await.map_err(EngineError::Other)?;
+        }
         // A revival reaching a chat that has a run again (a message sent
         // since boot): that run owns the chat, and reviving the old turn into
         // it would deliver the old request a second time. Checked again as
@@ -2686,11 +2712,18 @@ impl SessionsEngine {
                 }
             }
         }
+        // Crew: no more Boat protection (after the turns to revive are marked).
+        if let Some(lease) = self.inner.boat_lease.get() {
+            lease.shutdown_now();
+        }
         let chats: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
         for chat_id in chats {
             if let Err(err) = self.terminate(&chat_id).await {
                 tracing::warn!(chat = %chat_id, error = %err, "shutdown interrupt failed");
             }
+        }
+        if let Some(lease) = self.inner.boat_lease.get() {
+            lease.shutdown().await;
         }
         // Lines still waiting to be written (`run_journal`'s batching).
         self.inner.journal.flush_all();
@@ -4395,6 +4428,84 @@ fn next_commit(last: Option<tokio::time::Instant>) -> tokio::time::Instant {
     match last {
         Some(at) => (at + std::time::Duration::from_millis(STREAM_COMMIT_MS)).max(now),
         None => now,
+    }
+}
+
+/// Crew: whether a chat's turn holds a Boat devbox awake (boat_lease.rs):
+/// it works, waits on an answer, or waits on background work that will
+/// wake it. A parked runtime between turns doesn't.
+fn under_way_for_boat(session: &Session) -> bool {
+    matches!(session.status, SessionStatus::Working | SessionStatus::AwaitingInput) || session.waiting.is_some()
+}
+
+/// Crew: follow this devbox's turns for its Boat TTL (boat_lease.rs). Each
+/// chat under way ([`under_way_for_boat`]) has its run's turn protected for
+/// as long as it is; one that's over (or whose run was replaced) is
+/// finished, and the last to finish resets the box's idle hour once. A turn
+/// the lease won't take (a revival at boot, a deadline gone close) gets its
+/// protection confirmed first, and is interrupted when that fails, as a
+/// renewal that fails interrupts the turns it protected: no work runs past
+/// the box's protection.
+async fn follow_turns_for_boat(inner: std::sync::Weak<Inner>, mut statuses: watch::Receiver<Vec<Session>>) {
+    let mut protected: HashMap<String, String> = HashMap::new();
+    loop {
+        let under_way: std::collections::HashSet<String> = statuses
+            .borrow_and_update()
+            .iter()
+            .filter(|session| under_way_for_boat(session))
+            .map(|session| session.chat_id.clone())
+            .collect();
+        let Some(inner) = inner.upgrade() else { return };
+        let Some(lease) = inner.boat_lease.get() else { return };
+        if inner.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let unprotected: Vec<String> = {
+            let runs = lock(&inner.runs);
+            protected.retain(|chat, run| {
+                let current = under_way.contains(chat) && runs.get(chat).is_some_and(|h| &h.run_id == run);
+                if !current {
+                    lease.finish_turn(run);
+                }
+                current
+            });
+            let mut unprotected = Vec::new();
+            for chat in &under_way {
+                if protected.contains_key(chat) {
+                    continue;
+                }
+                let Some(h) = runs.get(chat) else { continue };
+                match lease.start_turn(&h.run_id, &h.interrupt_token, &h.cancel, &h.engine_tx) {
+                    Ok(()) => {
+                        protected.insert(chat.clone(), h.run_id.clone());
+                    }
+                    Err(_) => unprotected.push(chat.clone()),
+                }
+            }
+            unprotected
+        };
+        if !unprotected.is_empty() {
+            let confirmed = lease.protect().await;
+            let runs = lock(&inner.runs);
+            for chat in unprotected {
+                let Some(h) = runs.get(&chat) else { continue };
+                if confirmed.is_ok()
+                    && lease.start_turn(&h.run_id, &h.interrupt_token, &h.cancel, &h.engine_tx).is_ok()
+                {
+                    protected.insert(chat, h.run_id.clone());
+                    continue;
+                }
+                tracing::error!(chat = %chat, "turn without Boat TTL protection: interrupted");
+                let _ = h.engine_tx.send(AgentEvent::Error { message: crate::boat_lease::FAILURE.into() });
+                // Engine cancellation precedes the harness waking or closing its stream.
+                let _ = h.cancel.send(true);
+                h.interrupt_token.cancel();
+            }
+        }
+        drop(inner);
+        if statuses.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -7791,6 +7902,101 @@ mod tests {
                 .expect("FeedHarness serves one run per test");
             Ok(futures::stream::poll_fn(move |cx| feed.poll_recv(cx).map(|e| e.map(Ok))).boxed())
         }
+    }
+
+    /// Crew: a lease over a scripted `boat extend` (boat_lease.rs), counting
+    /// its calls; `fail` makes every one refuse.
+    fn scripted_boat_lease(fail: bool) -> (crate::boat_lease::BoatLease, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let lease = crate::boat_lease::BoatLease::new(
+            Ok(Some("bx_23456789".into())),
+            Arc::new(move |_id: String, _cancel: CancellationToken| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { if fail { Err("denied".to_owned()) } else { Ok(()) } })
+                    as futures::future::BoxFuture<'static, Result<(), String>>
+            }),
+        );
+        (lease, calls)
+    }
+
+    async fn until(mut met: impl FnMut() -> bool, what: &str) {
+        for _ in 0..500 {
+            if met() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// Crew: a Boat devbox's turn runs under its TTL. The box is confirmed
+    /// before the turn reaches the harness, the turn is protected while it
+    /// works, and its end resets the box's idle hour once (then nothing
+    /// more: a parked runtime keeps no box awake).
+    #[tokio::test]
+    async fn a_boat_devbox_s_turn_runs_under_its_ttl() {
+        use super::*;
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness { feed: Mutex::new(Some(rx)) }));
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+        let (lease, extends) = scripted_boat_lease(false);
+        core.sessions.install_boat_lease(lease);
+        let chat = "chat-boat";
+        core.sessions.dispatch(chat, HarnessId::Mock, request(), None).await.unwrap();
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 1, "confirmed before the turn started");
+        let run = lock(&core.sessions.inner.runs).get(chat).unwrap().run_id.clone();
+        let lease = core.sessions.inner.boat_lease.get().unwrap();
+        until(|| lease.active(&run), "the working turn is protected").await;
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        until(|| extends.load(std::sync::atomic::Ordering::SeqCst) == 2, "the end resets the idle hour").await;
+        assert!(!lease.active(&run));
+        assert_eq!(core.sessions.session_status(chat).map(|s| s.status), Some(SessionStatus::Idle));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 2, "a parked runtime renews nothing");
+        core.sessions.shutdown().await;
+    }
+
+    /// Crew: work a Boat devbox can't protect never starts there: the send
+    /// fails with Crew's words, before its message is written or a run made.
+    #[tokio::test]
+    async fn a_boat_devbox_refuses_work_it_cannot_protect() {
+        use super::*;
+        let (_feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness { feed: Mutex::new(Some(rx)) }));
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+        let (lease, extends) = scripted_boat_lease(true);
+        core.sessions.install_boat_lease(lease);
+        let error = core.sessions.dispatch("chat-boat", HarnessId::Mock, request(), None).await.unwrap_err();
+        assert!(error.to_string().contains("Boat TTL"), "{error}");
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(lock(&core.sessions.inner.runs).get("chat-boat").is_none(), "no run was made");
+        core.sessions.shutdown().await;
+    }
+
+    /// Crew: which chats hold a Boat devbox awake.
+    #[test]
+    fn a_chat_holds_a_devbox_awake_while_its_turn_is_under_way() {
+        let session = |status, waiting: bool| -> Session {
+            let mut row: Session = serde_json::from_value(serde_json::json!({
+                "chatId": "c", "deviceId": "d", "status": status, "updatedAt": "2026-12-02T00:00:00Z",
+            }))
+            .unwrap();
+            if waiting {
+                row.waiting = serde_json::from_value(serde_json::json!({"since": "2026-12-02T00:00:00Z"})).ok();
+                assert!(row.waiting.is_some(), "a waiting row parses");
+            }
+            row
+        };
+        assert!(under_way_for_boat(&session("working", false)));
+        assert!(under_way_for_boat(&session("awaitingInput", false)));
+        assert!(under_way_for_boat(&session("idle", true)), "waiting on background work that will wake it");
+        assert!(!under_way_for_boat(&session("idle", false)));
+        assert!(!under_way_for_boat(&session("errored", false)));
     }
 
     // A tagged subagent event that folds to NO parts used to leave its sink

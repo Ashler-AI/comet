@@ -129,9 +129,85 @@ pub fn apply(config: &mut EngineConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Keep a launch's authority in `config`'s data dir when it has none yet, in
+/// Crew's shape with its `ipcPort`, as Crew's engine keeps it: a person's
+/// host launched with its authority on the command line (a devbox; ashler-
+/// platform `skills/devbox`) starts the same way again, and that setup checks
+/// the coordinates by it before it adopts the host's device. An existing
+/// file is never rewritten: the command line must match it instead
+/// (crew_cli.rs). `true` when written.
+pub fn keep(config: &EngineConfig) -> Result<bool, String> {
+    let Some(scaffold) = &config.scaffold else { return Ok(false) };
+    let path = config.data_dir.join(FILE);
+    if path.exists() {
+        return Ok(false);
+    }
+    let mut fields = serde_json::Map::new();
+    fields.insert("edgeUrl".into(), scaffold.edge_origin.clone().into());
+    fields.insert("scaffoldUrl".into(), scaffold.control_origin.clone().into());
+    fields.insert("projectScope".into(), scaffold.project_scope.clone().into());
+    if let Some(deployment) = &scaffold.deployment_id {
+        fields.insert("deploymentId".into(), deployment.clone().into());
+    }
+    fields.insert("ipcPort".into(), config.ipc_port.into());
+    let why = |error: &dyn std::fmt::Display| format!("can't keep {}: {error}", path.display());
+    std::fs::create_dir_all(&config.data_dir).map_err(|e| why(&e))?;
+    let bytes = serde_json::to_vec_pretty(&fields).map_err(|e| why(&e))?;
+    let mut file = tempfile::NamedTempFile::new_in(&config.data_dir).map_err(|e| why(&e))?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|e| why(&e))?;
+    file.as_file().sync_all().map_err(|e| why(&e))?;
+    match file.persist_noclobber(&path) {
+        Ok(_) => Ok(true),
+        // Another start kept it first: theirs stands.
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(why(&error.error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A devbox's launch is kept once, in Crew's shape with its port, and
+    /// reads back as the same authority; a kept file is never rewritten.
+    #[test]
+    fn a_launch_s_authority_is_kept_once_in_crew_s_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scaffold = ScaffoldConfig::new(
+            "https://scaffold-staging.internal.ashler.com",
+            "https://crew-zgx-edge-staging.cgoggins.workers.dev",
+            "ashler-staging",
+        );
+        scaffold.deployment_id = Some("ashler-staging".into());
+        let config = EngineConfig {
+            data_dir: dir.path().to_path_buf(),
+            edge_url: scaffold.edge_origin.clone(),
+            edge_token: None,
+            ipc_port: 27959,
+            default_harness: zeron_engine::HarnessId::ClaudeCode,
+            org_id: None,
+            workos_client_id: None,
+            scaffold: Some(scaffold.clone()),
+            device: None,
+        };
+        assert!(keep(&config).unwrap());
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join(FILE)).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({
+                "edgeUrl": "https://crew-zgx-edge-staging.cgoggins.workers.dev",
+                "scaffoldUrl": "https://scaffold-staging.internal.ashler.com",
+                "projectScope": "ashler-staging", "deploymentId": "ashler-staging", "ipcPort": 27959,
+            })
+        );
+        let loaded = load(dir.path()).unwrap().unwrap();
+        assert_eq!((loaded.edge_url.as_str(), loaded.scaffold.control_origin.as_str()), (scaffold.edge_origin.as_str(), scaffold.control_origin.as_str()));
+        assert_eq!(loaded.scaffold.deployment_id.as_deref(), Some("ashler-staging"));
+        let mut other = config.clone();
+        other.ipc_port = 1;
+        assert!(!keep(&other).unwrap(), "a kept file is never rewritten");
+        assert!(!keep(&EngineConfig { scaffold: None, ..config }).unwrap());
+    }
 
     fn write(dir: &Path, json: &str) {
         std::fs::create_dir_all(dir).unwrap();
