@@ -43,7 +43,21 @@ ashler-platform `skills/devbox`, branch `czhen/devbox-zgx-canary` (local; a Plat
 owner's approval): a `zgx-canary` channel (`~/.crew-zgx-canary`, IPC 27959, callback 27661, the
 zgx staging Edge, Scaffold staging), chosen by name only, which may run beside `staging` and no
 other channel. Its engine is the Linux archive's `comet` (`crew-zgx-linux-*` tags), not a source
-build.
+build. Its agent installs and worktrees stay in its own data dir (`ZERON_ADAPTERS_DIR`,
+`ZERON_WORKTREES_DIR` under `~/.crew-zgx-canary`); Crew Staging's engine keeps `~/.zeron`'s. Agents
+run in the real home, as Crew Staging's do, so both engines see the same saved sessions.
+
+- **Boat's own sign-in on the box.** The engine renews the TTL with the box's own `boat` CLI. A
+  resume can leave that CLI signed out (seen 2026-12-02: `~/.config/ascii/boat` empty after the
+  resume relinked `~/.ascii/boat`). Then `boat extend` fails for every channel, and setup's
+  keepalive refuses ("Could not protect work; check this sandbox's Boat sign-in"). The fix: rotate
+  the box's own key (`crew-ttl-bx_<id>`), then `boat login --key-stdin` on the box, never printing
+  the key. After a resume, check that `boat extend` works from inside.
+- **Updating the engine** keeps the device. Stop the unit, set its env and unit aside, then rerun
+  `configure-host.sh` with the new `CREW_BINARY`/`CREW_BINARY_SHA256` and
+  `CREW_EXISTING_DEVICE_ID`. That adopts the profile by its kept `crew-runtime.json`. Then
+  `crew-devbox-autostart zgx-canary`, and roll back to the set-aside files on any failure. Do it
+  only while the engine is idle, which means no process in its cgroup besides the engine.
 
 ## Moving the chats
 
@@ -53,20 +67,47 @@ build.
 
 - **The Mac**: done by the refresh at 04:21:13Z (its 27 chats in use moved to the canary). A later
   refresh with the rule brings what they added in Crew Staging since, and nothing newer.
-- **A devbox**: its own canary engine imports a copy of its own Crew Staging profile
-  (`refresh --home /home/user`: the headless engine runs agents in the real home, so their saved
-  sessions are in place and nothing is cloned). Its chats came earlier as history with the Mac's
-  copy; its own copy moves them and their projects onto it, even with unchanged transcripts
+- **A devbox**: its own canary engine imports a copy of its own Crew Staging profile (`snapshot`,
+  then `import` with the rule). The headless engine runs agents in the real home, so their saved
+  sessions are in place and nothing is cloned. Its chats came earlier as history with the Mac's
+  copy. Its own copy moves them and their projects onto it, even with unchanged transcripts
   (`local_import.rs`). Crew Staging's engine on the box keeps running for new work.
+- **A refresh moves a chat only onto the importing device.** A devbox's copy also holds the
+  Mac's chats as history. In `0.3.20-zgx.7`, refreshing them set their host to what the copy
+  said, which was Crew Staging's own Mac device. That moved three of the Mac's chats in the canary
+  onto a device no engine runs. Fixed in `23737671c` (`zgx.8`): a refreshed chat keeps the
+  canary's host unless it's this device's own. The test is
+  `a_devbox_s_own_copy_moves_its_chats_and_takes_only_those_in_use`.
 
 At 04:21 the rule takes 27 chats on the Mac, 17 on `devbox-dj4qsp5m`, 11 on `devbox-y54ptvkr`,
 and 2 on Crew Staging's Scaffold sandboxes (history only: they run on Crew Staging's sandbox
 runtime).
+
+## Run record (2026-12-02)
+
+- `devbox-y54ptvkr` (canary device `8019edad…`): signed in at 16:46Z on `zgx.7`. Its import took
+  2 chats new and refreshed 16, moving 1 project, with 0 errors. That refresh is the one that hit
+  the bug above. Updated in place to `zgx.8` at 17:31:44Z with the update steps above, same
+  device, about 10 s down.
+- `devbox-dj4qsp5m` (canary device `4df37a16…`): set up on `zgx.8` and signed in at 17:14Z. Its
+  import refreshed 28 chats and moved 2 projects, with 0 errors.
+- The canary hosts 10 + 1 of y54ptvkr's chats and 18 of dj4qsp5m's, every one created before the
+  cutoff. Each one that has run has its agent's saved session where a resume looks for it. The
+  check reads `harnessSessionId`/`harnessSessionCwd` from the engine's `WatchChats` and looks for
+  `~/.claude/projects/<cwd>/<id>.jsonl` on the box. One y54ptvkr chat never ran.
+- A new Claude Code chat on each box answered through the canary (17:32Z). At the end of each
+  turn, the engine's renewal moved both boxes' Boat stop time to an hour later (`archiveAfter`
+  18:32:41Z).
+- Still to do: the Mac's refresh with the fixed engine, which needs the canary restarted onto
+  `crew-zgx-canary-20261202-2` or later. It puts the three chats back on the Mac
+  (`14d29ffb`, `fc7c95ef`, `f2b985be`).
 
 ## Open
 
 - Wake-on-send (Crew wakes a sleeping devbox when a message is sent to it); here, Wake is in
   Settings → Devices.
 - Namespace devboxes: the binding and wake are ported, Namespace's task markers aren't.
-- On the devbox the engine's own worktrees and agent installs go to `~/.zeron`, beside
-  `~/.crew-zgx-canary`.
+- Each box still runs Crew Staging's engine beside the canary's. Chats started there after the
+  cutoff stay there, by the owner's rule.
+- The `zgx-canary` channel lives on a local Platform branch. Merging it to master needs the
+  owner's approval.
