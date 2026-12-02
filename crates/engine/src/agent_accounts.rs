@@ -3256,14 +3256,25 @@ impl AgentAccounts {
                 .complete(trimmed)
                 .await
                 .map_err(|e| EngineError::Other(e.to_string()))?;
-            let mut upload = antigravity_capture(&shred.0)
-                .map_err(EngineError::Other)?
-                .ok_or_else(|| {
-                    EngineError::Other(
-                        "Antigravity reported a successful sign-in, but saved no Google login."
-                            .into(),
-                    )
-                })?;
+            let found = antigravity_capture(&shred.0).map_err(EngineError::Other)?;
+            // Since 1.5.16 the unified CLI keeps a macOS sign-in in the login
+            // Keychain whenever it's unlocked, whatever `SSH_CONNECTION` says:
+            // nothing lands in the sign-in's home, and the new login is the
+            // live one (Keychain account `antigravity`). Its row is the live
+            // login's, unswitchable, as for a sign-in made in a terminal.
+            if found.is_none()
+                && capture.is_none()
+                && self.inner.config.antigravity_keychain
+                && antigravity_keychain_login().await
+            {
+                drop(shred);
+                return self.list(false).await;
+            }
+            let mut upload = found.ok_or_else(|| {
+                EngineError::Other(
+                    "Antigravity reported a successful sign-in, but saved no Google login.".into(),
+                )
+            })?;
             if let Some(capture) = capture {
                 let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
                 if let Some(email) = self
@@ -5095,7 +5106,7 @@ async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<Antigra
         "oauth-personal" => {
             zeron_harness::acp::antigravity_oauth_token_file(home).is_file()
                 || zeron_harness::acp::antigravity_token_file(home).is_file()
-                || (keychain && antigravity_keychain_item("antigravity-acp").await)
+                || (keychain && antigravity_keychain_login().await)
         }
         "oauth-business" => {
             home.join("antigravity-acp")
@@ -5109,6 +5120,12 @@ async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<Antigra
         return None;
     }
     Some(AntigravityLogin { method })
+}
+
+/// A Google login of the unified CLI's in the login Keychain: account
+/// `antigravity` since 1.5.16, `antigravity-acp` before.
+async fn antigravity_keychain_login() -> bool {
+    antigravity_keychain_item("antigravity").await || antigravity_keychain_item("antigravity-acp").await
 }
 
 #[cfg(target_os = "macos")]
