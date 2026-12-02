@@ -60,9 +60,9 @@ export function validateReleaseCandidateReuse({
   requireEqual(sourceRun.event, "workflow_dispatch", "source run event");
   requireEqual(sourceRun.status, "completed", "source run status");
   requireEqual(sourceRun.conclusion, "success", "source run conclusion");
-  if (sourceRun.head_branch !== "main" && sourceCommitReachable !== true) {
+  if (sourceRun.head_branch !== "release/0.2" && sourceCommitReachable !== true) {
     throw new Error(
-      `source run branch is ${JSON.stringify(sourceRun.head_branch)} and its commit is not reachable from main`,
+      `source run branch is ${JSON.stringify(sourceRun.head_branch)} and its commit is not reachable from release/0.2`,
     );
   }
   if (!/^[0-9a-f]{40}$/.test(sourceRun.head_sha ?? "")) {

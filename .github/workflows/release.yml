@@ -104,12 +104,13 @@ jobs:
               exit 1
               ;;
           esac
-          # Publication requires merged main. A reviewed branch may only build
+          # Publication requires merged release/0.2 (Crew 0.2's branch; main is Crew on
+          # zgx since 2026-12-02). A reviewed branch may only build
           # private Actions artifacts: target=none never enters a publisher job.
-          git fetch origin main
+          git fetch origin release/0.2
           if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
             if [[ "$promotion_target" != none || ! "${REQUESTED_REVIEWED_SHA:-}" =~ ^[0-9a-f]{40}$ || "$REQUESTED_REVIEWED_SHA" != "$GITHUB_SHA" ]]; then
-              echo "::error::publication requires merged main; unmerged build-only source requires its exact reviewed_sha"
+              echo "::error::publication requires merged release/0.2; unmerged build-only source requires its exact reviewed_sha"
               exit 1
             fi
           fi
@@ -555,7 +556,7 @@ jobs:
             exit 1
           fi
           source_commit_reachable=false
-          if [[ "$source_branch" == "main" ]]; then
+          if [[ "$source_branch" == "release/0.2" ]]; then
             source_commit_reachable=true
           else
             compare_status="$(
@@ -564,7 +565,7 @@ jobs:
             if [[ "$compare_status" == "ahead" || "$compare_status" == "identical" ]]; then
               source_commit_reachable=true
             else
-              echo "::error::candidate commit $source_sha from $source_branch is not an ancestor of main $GITHUB_SHA"
+              echo "::error::candidate commit $source_sha from $source_branch is not an ancestor of release/0.2 $GITHUB_SHA"
               exit 1
             fi
           fi

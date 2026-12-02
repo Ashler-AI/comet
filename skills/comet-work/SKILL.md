@@ -5,6 +5,10 @@ description: Standard reviewed Crew release lifecycle, staging verification, and
 
 # Crew release lifecycle
 
+**Branch.** Since 2026-12-02 Crew 0.2 is released from `release/0.2`; `main` is Crew on zgx (the former
+`crew/zgx-thin-port`). Land 0.2 fixes on `release/0.2` by PR and dispatch its workflows with
+`--ref release/0.2`. `main` keeps placeholder copies of them only so GitHub can still dispatch them.
+
 Use this path for this repository's single upstream-based implementation. Internal Cargo packages remain `zeron`; the published executable remains `comet`. Read [packaging](../../dist/README.md) before building. Never copy a user's personal agent or workstation rules into release policy.
 
 ## 1. Verify the reviewed source
@@ -23,14 +27,14 @@ It lists the lines `main` added since it diverged from upstream that the port no
 
 ## 2. Land reviewed source
 
-Use the repository's reviewed merge controls. Record the exact merged commit and the successful verification run. Do not invent a direct-push policy. Production promotion requires the release source to be reachable from `origin/main`; a push, merge or version tag never publishes a release automatically.
+Use the repository's reviewed merge controls. Record the exact merged commit and the successful verification run. Do not invent a direct-push policy. Production promotion requires the release source to be reachable from `origin/release/0.2`; a push, merge or version tag never publishes a release automatically.
 
 ## 3. Publish and verify staging
 
 The 0.2.116 cutover requires release compatibility marker `scaffold.comet-runtime.v2` in both repositories. First build, sign, verify and publish the immutable staging candidate without claiming Platform deployment:
 
 ```sh
-gh workflow run release.yml --repo Ashler-AI/comet --ref main \
+gh workflow run release.yml --repo Ashler-AI/comet --ref release/0.2 \
   -f version=0.2.116 \
   -f release_surface=desktop-and-scaffold \
   -f promotion_target=staging-candidate \
@@ -44,7 +48,7 @@ Use the verified immutable versioned manifest and Linux archive tuple to deploy 
 Only after those Platform deployment and scope-specific activation checks succeed, promote the exact successful candidate without rebuilding or re-signing:
 
 ```sh
-gh workflow run release.yml --repo Ashler-AI/comet --ref main \
+gh workflow run release.yml --repo Ashler-AI/comet --ref release/0.2 \
   -f version=0.2.116 \
   -f release_surface=desktop-and-scaffold \
   -f promotion_target=staging \
@@ -59,7 +63,7 @@ The release compatibility marker is not the stored profile or wire schema versio
 When `scaffold-runtime-version.txt` is unchanged since the last staging release there is no Platform step to wait for, so build and publish to the staging channels in one run (no `candidate_run_id`; the run is still an immutable candidate that production can later reuse):
 
 ```sh
-gh workflow run release.yml --repo Ashler-AI/comet --ref main \
+gh workflow run release.yml --repo Ashler-AI/comet --ref release/0.2 \
   -f version="$version" \
   -f release_surface=desktop-and-scaffold \
   -f promotion_target=staging \
