@@ -2394,6 +2394,55 @@ impl AcpHarness {
                 .is_some_and(|path| is_unified_antigravity_cli(&path))
     }
 
+    /// The unified CLI's own quota report (`antigravity usage --json`): its
+    /// `command.data` (`groups`, each with `buckets` carrying `window`,
+    /// `remaining_fraction` and `reset_time`), for the login the CLI finds
+    /// on its own: on macOS since 1.5.16, the login Keychain's, which no
+    /// token file holds. Nothing secret passes through here.
+    pub async fn antigravity_usage_report(&self, gemini_home: &Path) -> Result<Value, HarnessError> {
+        use tokio::io::AsyncReadExt;
+        let (exe, _) = self.resolve_program(false).await?;
+        let mut cmd = Command::new(&exe);
+        cmd.args(["usage", "--json"]);
+        crate::compose_child_path(&mut cmd, &exe);
+        self.configure_adapter_environment(&mut cmd, &exe);
+        if let Some(home) = crate::executable::home_dir() {
+            cmd.current_dir(home);
+        }
+        cmd.env("GEMINI_HOME", gemini_home)
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        let mut out = Vec::new();
+        let read = match child.stdout.take() {
+            Some(mut stdout) => {
+                tokio::time::timeout(Duration::from_secs(30), stdout.read_to_end(&mut out)).await
+            }
+            None => Ok(Ok(0)),
+        };
+        shutdown_child(&mut child, self.kill_grace).await;
+        match read {
+            Err(_) => return Err(HarnessError::Protocol("Antigravity's usage report timed out".into())),
+            Ok(Err(error)) => return Err(HarnessError::Io(error)),
+            Ok(Ok(_)) => {}
+        }
+        let report: Value = serde_json::from_slice(&out)
+            .map_err(|_| HarnessError::Protocol("Antigravity's usage report wasn't JSON".into()))?;
+        if report.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+            return Err(HarnessError::Protocol("Antigravity couldn't report its usage".into()));
+        }
+        report
+            .pointer("/command/data")
+            .filter(|data| data.get("groups").is_some_and(Value::is_array))
+            .cloned()
+            .ok_or_else(|| HarnessError::Protocol("Antigravity's usage report has no limits".into()))
+    }
+
     /// Start Google's unified Antigravity CLI OAuth sign-in in file-storage
     /// paste-code mode (`antigravity acp --login`), writing credentials to
     /// `<gemini_home>/antigravity-acp/antigravity-oauth-token` without touching

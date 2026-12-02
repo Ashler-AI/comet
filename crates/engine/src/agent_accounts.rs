@@ -1359,9 +1359,24 @@ impl AgentAccounts {
             }
         }
         // An Antigravity login whose token zeron can't read: one active,
-        // unswitchable row, and no usage (nothing to ask Google with).
+        // unswitchable row. Its usage is the CLI's own report (it reads the
+        // Keychain itself), probed and backed off like a slot's.
         if let Some(login) = antigravity {
-            accounts.push(login.account());
+            let mut row = login.account();
+            if login.reports_usage() {
+                if force_usage {
+                    self.refresh_antigravity_keychain_usage().await;
+                }
+                let usage = lock(&self.inner.usage);
+                if let Some(entry) = usage.get(&usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE)) {
+                    if let Some(snapshot) = &entry.usage {
+                        row.usage_windows = snapshot.windows.clone();
+                        row.plan_label = snapshot.plan_label.clone().or(row.plan_label);
+                    }
+                    row.usage_fetched_at = entry.fetched_at;
+                }
+            }
+            accounts.push(row);
         }
         Ok(AgentAccountsSnapshot { accounts, warnings })
     }
@@ -4321,10 +4336,58 @@ impl AgentAccounts {
             .iter()
             .map(|(harness, slot, _)| usage_key(*harness, &slot.account_key))
             .collect();
-        usage.retain(|key, _| live.contains(key));
+        let keychain = usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE);
+        usage.retain(|key, _| live.contains(key) || *key == keychain);
         // Persist under the lock: overlapping lists must not interleave
         // writes of the same file.
         self.persist_usage(&usage);
+    }
+
+    /// The Keychain Antigravity login's usage, as `antigravity usage` reports
+    /// it, into the usage cache under [`ANTIGRAVITY_KEYCHAIN_USAGE`] (one
+    /// probe at a time; the cache's interval and backoff hold).
+    async fn refresh_antigravity_keychain_usage(&self) {
+        let key = usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE);
+        let now = now_ms();
+        {
+            let usage = lock(&self.inner.usage);
+            if usage.get(&key).is_some_and(|entry| !entry.probe_due(ANTIGRAVITY_KEYCHAIN_USAGE, now)) {
+                return;
+            }
+            if !lock(&self.inner.inflight_probes).insert(key.clone()) {
+                return;
+            }
+        }
+        let _release = InflightGuard {
+            set: &self.inner.inflight_probes,
+            keys: vec![key.clone()],
+        };
+        let result = self.antigravity_keychain_usage().await;
+        if let Err(error) = &result {
+            tracing::warn!(provider = "antigravity", class = error.class(), "agent usage unavailable (Keychain login)");
+        }
+        let mut usage = lock(&self.inner.usage);
+        usage
+            .entry(key)
+            .or_default()
+            .record(result, ANTIGRAVITY_KEYCHAIN_USAGE.to_owned(), now_ms());
+        self.persist_usage(&usage);
+    }
+
+    async fn antigravity_keychain_usage(&self) -> Result<UsageSnapshot, ProbeError> {
+        let missing = ProbeError::NoCredentials {
+            why: NoCredentials::Missing,
+        };
+        let home = self.inner.config.antigravity_home.clone().ok_or(missing.clone())?;
+        let acp = self
+            .acp_harness(HarnessId::Antigravity)
+            .filter(|acp| acp.uses_unified_antigravity_cli())
+            .ok_or(missing)?;
+        let report = acp.antigravity_usage_report(&home).await.map_err(|error| {
+            tracing::warn!(%error, "antigravity usage report failed");
+            ProbeError::Network { timeout: false }
+        })?;
+        antigravity_cli_usage_snapshot(&report).ok_or_else(|| schema_error("antigravity", &report))
     }
 
     /// Write the usage cache; the caller holds [`Inner::usage`].
@@ -4953,7 +5016,16 @@ struct AntigravityLogin {
     method: String,
 }
 
+/// The usage cache's key for the Antigravity login only the Keychain holds.
+const ANTIGRAVITY_KEYCHAIN_USAGE: &str = "keychain";
+
 impl AntigravityLogin {
+    /// A Google sign-in, whose plan the CLI reports limits for (a key or
+    /// Agent Platform login has none).
+    fn reports_usage(&self) -> bool {
+        matches!(self.method.as_str(), "oauth-personal" | "oauth-business")
+    }
+
     /// The account row. The token blob holds no identity (the server looks
     /// the email up per session and keeps it in memory), so the row names
     /// the kind of login instead of an address.
@@ -5721,6 +5793,39 @@ pub(crate) fn usage_windows_from_reply(
 
 /// Antigravity's limits per group of models, and its paid plan
 /// ([`zeron_proto::plan_usage::antigravity`]).
+/// `antigravity usage --json`'s `command.data` as Google's quota summary
+/// reads (`plan_usage::antigravity`): its groups are named by `name`, and a
+/// limit not yet used resets at the epoch, which isn't a time to show.
+fn antigravity_cli_usage_snapshot(report: &serde_json::Value) -> Option<UsageSnapshot> {
+    let groups: Vec<serde_json::Value> = report
+        .get("groups")?
+        .as_array()?
+        .iter()
+        .map(|group| {
+            let buckets: Vec<serde_json::Value> = group
+                .get("buckets")
+                .and_then(|b| b.as_array())
+                .into_iter()
+                .flatten()
+                .map(|bucket| {
+                    let mut bucket = bucket.clone();
+                    let epoch = bucket
+                        .get("reset_time")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with("1970-"));
+                    if epoch && let Some(map) = bucket.as_object_mut() {
+                        map.remove("reset_time");
+                    }
+                    bucket
+                })
+                .collect();
+            serde_json::json!({ "displayName": group.get("name").cloned().unwrap_or_default(), "buckets": buckets })
+        })
+        .collect();
+    let snapshot = antigravity_usage_snapshot(&serde_json::json!({ "groups": groups }))?;
+    (!snapshot.windows.is_empty()).then_some(snapshot)
+}
+
 fn antigravity_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     zeron_proto::plan_usage::antigravity(body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
