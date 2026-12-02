@@ -63,7 +63,7 @@ For zgx:
 | # | Step | Who | What it touches | Gate |
 | --- | --- | --- | --- | --- |
 | Z0 | Production Edge config (`edge/wrangler.crew-zgx-production.jsonc`), its guard lane (`edge/scripts/crew-zgx-edge-guard.mjs production`) and its deploy (`.github/workflows/crew-zgx-edge-production.yml`) | Crew | Nothing | Done (#256) |
-| Z1 | Deploy `crew-zgx-edge-production`: a `crew-zgx-edge-production-YYYYMMDD-N` tag on a `main` commit, then `comet-production`'s reviewers approve the run | Crew | A new Worker with no traffic | Owner approval |
+| Z1 | Deploy `crew-zgx-edge-production`: a `crew-zgx-edge-production-YYYYMMDD-N` tag on a `main` commit, then `comet-production`'s reviewers approve the run | Crew | A new Worker with no traffic | Done (run record) |
 | Z2 | Publish a zgx Linux archive to Crew's production release bucket, as an immutable `releases/<v>/` (staging's zgx.8 was published by hand to the staging bucket) | Crew | New objects nothing reads yet | Owner approval for the bucket write |
 | Z3 | The harness session image gets a Crew version input of its own. Today `scaffold-sandbox-images.yml` reads one version for both the harness image and the E2B template, so pinning zgx there would also move production's next E2B template. Production images come from `master` commits only (#18410). | Platform (sharp-onyx) | Image build inputs | Platform PR to master |
 | Z4 | A region→Edge map on `master`. Generalize scaffold-staging's map: drop its staging-only gate and its native-only, preference and default-region limits, so `harness` can be the default and a saved preference. #19115's fetcher binds every origin `CREW_ZGX_EDGE` serves. | Platform (sharp-onyx, test-first) | Worker code; production keeps `default` on `crew.internal.ashler.com` | Platform PR to master; owner approval to deploy |
@@ -72,7 +72,37 @@ For zgx:
 | Z7 | New sessions default to `harness`. Board, Slack and web first, through a production-enabled `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, then `SCAFFOLD_REMOTE_CODE_DEFAULT_REGION=harness`. Held on Lizard raising the running-sandbox limit, with or without zgx. | Platform | Colleagues' new sessions | Owner approval; roll back by setting the default to `default` |
 | Z8 | Retire Crew 0.2's production Edge. E2B's 0.2 sessions stop 7 days after their last pause, so it idles about a week after Z7. Decide iOS (below). | Crew | 0.2's Worker | Owner approval |
 
-Z0 is the only step built. Z2's publish workflow can be built next, without being run.
+## Run record (2026-12-02)
+
+The owner chose "Start production now" and confirmed each step as it ran.
+
+- **Z1.** `crew-zgx-edge-production` is live at `https://crew-zgx-edge-production.cgoggins.workers.dev`
+  (`/health`: `crew-zgx-production`).
+  - Deployed by run 46976637458 from `main` `9d02af430` (tag `crew-zgx-edge-production-20261202-1`), with
+    the `comet-production` gate approved on the owner's instruction.
+  - Its Edge code is staging's since 11-30. Crew 0.2's `crew.internal.ashler.com` wasn't touched.
+- **Z2.** sharp-onyx published staging's verified `0.3.20-zgx.8` unchanged to
+  `gs://ashler-comet-releases-production/releases/0.3.20-zgx.8/` (archive `fc09599c…`, version
+  folder only, nothing overwritten).
+- **Z3–Z5** (Platform, sharp-onyx):
+  - **Image.** A production harness image from `master` carries its own Crew version (zgx.8). The
+    E2B template stays Crew 0.2.
+  - **Worker.** The production Worker binds `CREW_ZGX_EDGE` to the Z1 Edge, with
+    `SCAFFOLD_CREW_REGION_EDGE_URLS={"harness": <Z1 Edge>}` (run 46985469555, master `43da180b`).
+    The default region and `crew.internal` are unchanged.
+  - **Pods.** Both production `harness` pods run `scaffold-session@9deed13a` (#19277), with
+    Crew zgx.8 and the zgx production Edge.
+- **Checked as the owner.** Test session `rcs_118c462bfd7aae5c8857c66a` (region `harness`):
+  - `crewEdgeOrigin` is the Z1 Edge, and it was ready 13.9 s after create;
+  - pause took 12.4 s, and resume was ready in 4.6 s, re-enrolled at epoch 3.
+
+  Not yet seen: an agent's reply in crew-web. Resume the session from the web UI to see one.
+- **Still to come.**
+  - Z6 is the owner's soak, with the checks below.
+  - Z7, the default region, waits on Lizard's running-sandbox limit.
+  - Colleagues' sessions stay on E2B with Crew 0.2 until then.
+  - The staging canary's Edge check (#263) refuses production sandboxes, as it should: their
+    `crewEdgeOrigin` is the production Edge.
 
 ## The checks at Z6, on production
 
