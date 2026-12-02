@@ -322,9 +322,10 @@ Crew's release workflow builds it:
 A bridge release (a 0.2.16x that accepts new names or versions) is only needed if any of
 these must change; the plan keeps them, so none is.
 
-**Repository.** The port lands on Crew main once parity holds: a merge of
-`crew/zgx-thin-port` into main that retires `crates/ui`. Until then the port stays a branch
-with weekly upstream merges.
+**Repository.** The port became Crew main on 2026-12-02, at the owner's request and ahead of
+parity, so every future build comes from this architecture. Crew 0.2, with `crates/ui`,
+continues on `release/0.2` for production until G moves it; its release gates require
+`release/0.2` (#254).
 
 ## G. Rollout
 

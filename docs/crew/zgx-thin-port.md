@@ -4,6 +4,11 @@ A thin port of Crew's essential behaviour onto upstream Zeron's current engine a
 its new desktop interface (`apps/zgx`). It is a testing lane: it must never touch
 the daily-driver Crew Staging install, its profile, or the shared staging backend.
 
+**Since 2026-12-02 this is `main`** (the owner's call: future builds come from this
+architecture). Crew 0.2 ships from `release/0.2` (from `497e77981`, with its release gates
+moved there in #254) until production moves; `skills/comet-work` says how each is built.
+The `crew/zgx-thin-port` branch stays where it was merged.
+
 ## Pins
 
 - Upstream: `zeronsh/zeron` `fbb4083a4` (main, 2026-11-24, after 0.3.20), merged in as
