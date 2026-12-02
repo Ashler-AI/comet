@@ -133,10 +133,47 @@ impl CrewInference {
         method: &str,
         params: &serde_json::Value,
     ) -> Option<Result<RpcReply, RpcError>> {
-        if !handles(method) {
+        if !handles(method) || self.own_login_call(accounts, method, params) {
             return None;
         }
         Some(self.account_call(accounts, method, params.clone()).await)
+    }
+
+    /// Whether `method` is about an agent this engine runs on its own login
+    /// ([`CrewInference::own_login`]), so upstream's own-login accounts
+    /// answer it: its sign-in, switch or removal (a list is both, merged).
+    fn own_login_call(&self, accounts: &AgentAccounts, method: &str, params: &serde_json::Value) -> bool {
+        if let Some(login) = params.get("loginId").and_then(serde_json::Value::as_str) {
+            return accounts.login_harness(login).is_some_and(|harness| self.own_login(harness));
+        }
+        params
+            .get("harness")
+            .and_then(|harness| HarnessId::deserialize(harness).ok())
+            .is_some_and(|harness| method != methods::LIST_AGENT_ACCOUNTS && self.own_login(harness))
+    }
+
+    /// The shared accounts with this device's own logins of the agents it
+    /// runs on them, as upstream lists those: only from accounts scoped to
+    /// those agents (the engine's, `lib.rs`), so no other agent's own login
+    /// is ever read for it.
+    async fn with_own_logins(&self, accounts: &AgentAccounts, force: bool, mut snapshot: AgentAccountsSnapshot) -> AgentAccountsSnapshot {
+        let Some(own) = accounts.scope().map(<[HarnessId]>::to_vec).filter(|own| !own.is_empty()) else {
+            return snapshot;
+        };
+        match accounts.list(force).await {
+            Ok(listed) => {
+                snapshot.accounts.extend(listed.accounts.into_iter().filter(|account| own.contains(&account.harness)));
+                snapshot.warnings.extend(listed.warnings.into_iter().filter(|warning| own.contains(&warning.harness)));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "crew: own logins not listed");
+                snapshot.warnings.extend(own.into_iter().map(|harness| AgentAccountWarning {
+                    harness,
+                    message: format!("This device's {} logins couldn't be read.", agent_name(harness)),
+                }));
+            }
+        }
+        snapshot
     }
 
     async fn account_call(
@@ -153,7 +190,9 @@ impl CrewInference {
         match method {
             methods::LIST_AGENT_ACCOUNTS => {
                 let p: ListParams = serde_json::from_value(params).unwrap_or_default();
-                RpcReply::value(&self.shared_accounts(p.force_usage.unwrap_or(false)).await)
+                let force = p.force_usage.unwrap_or(false);
+                let shared = self.shared_accounts(force).await;
+                RpcReply::value(&self.with_own_logins(accounts, force, shared).await)
             }
             methods::FORGET_AGENT_ACCOUNT => {
                 let p: AccountParams = parse_params(params)?;
@@ -620,6 +659,33 @@ mod tests {
             .unwrap()
             .1
             .into_owned()
+    }
+
+    /// Antigravity's account calls are upstream's (its own login), and a
+    /// list adds its own logins to the shared accounts; every other agent's
+    /// stay Crew's.
+    #[tokio::test]
+    async fn antigravity_account_calls_are_this_devices_own() {
+        let (origin, _fixture) = agent_auth().await;
+        let crew = CrewInference::start(&origin, static_token()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(crate::AgentAccountsConfig::isolated(dir.path()));
+        let own = |method: &str, params: serde_json::Value| crew.own_login_call(&accounts, method, &params);
+        for method in [methods::START_AGENT_LOGIN, methods::ACTIVATE_AGENT_ACCOUNT, methods::FORGET_AGENT_ACCOUNT, methods::RENAME_AGENT_ACCOUNT] {
+            assert!(own(method, serde_json::json!({"harness": "antigravity", "accountId": "a"})), "{method}");
+            assert!(!own(method, serde_json::json!({"harness": "claude-code", "accountId": "a"})), "{method}");
+        }
+        assert!(!own(methods::LIST_AGENT_ACCOUNTS, serde_json::json!({"harness": "antigravity"})), "a list is Crew's");
+        // A sign-in nobody started here is Crew's to refuse.
+        assert!(!own(methods::POLL_AGENT_LOGIN, serde_json::json!({"loginId": "nope"})));
+
+        // Scoped to Antigravity (as the engine's are), a list still answers
+        // the shared accounts, with no other agent's own login among them.
+        accounts.scope_to(crew.own_logins());
+        let listed = account_call(&crew, &accounts, methods::LIST_AGENT_ACCOUNTS, serde_json::json!({})).await.unwrap();
+        let listed: AgentAccountsSnapshot = serde_json::from_value(listed).unwrap();
+        assert!(listed.accounts.iter().all(|row| !row.active), "shared rows and no own login: {listed:?}");
+        crew.shutdown();
     }
 
     /// A family's windows lead, its session before its week, whatever

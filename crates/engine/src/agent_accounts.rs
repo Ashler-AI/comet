@@ -909,6 +909,10 @@ struct Inner {
     /// Asked for a chat's account at its first run (a plugin's
     /// `run.preparing`).
     pin_hook: Mutex<Option<PinHook>>,
+    /// Crew: the only agents whose own logins are detected, listed and
+    /// switched here (unset: every one, as upstream). See
+    /// [`AgentAccounts::scope_to`].
+    scope: std::sync::OnceLock<Vec<HarnessId>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1005,8 +1009,25 @@ impl AgentAccounts {
                 snapshots: tokio::sync::watch::channel(None).0,
                 pins: Mutex::new(pins),
                 pin_hook: Mutex::new(None),
+                scope: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Crew: a managed engine runs every other agent on its shared accounts,
+    /// so it never reads or saves their own logins here, only `harnesses'`.
+    /// Set once, before any list.
+    pub(crate) fn scope_to(&self, harnesses: Vec<HarnessId>) {
+        let _ = self.inner.scope.set(harnesses);
+    }
+
+    /// The agents [`Self::scope_to`] kept (`None`: unscoped, as upstream).
+    pub(crate) fn scope(&self) -> Option<&[HarnessId]> {
+        self.inner.scope.get().map(Vec::as_slice)
+    }
+
+    fn in_scope(&self, harness: HarnessId) -> bool {
+        self.inner.scope.get().is_none_or(|scope| scope.contains(&harness))
     }
 
     /// Each snapshot as lists, switches and removals make them (from
@@ -1126,7 +1147,10 @@ impl AgentAccounts {
                 .insert(detected.account_key.clone());
         };
 
-        let (claude, claude_warning) = self.detect_claude().await;
+        let (claude, claude_warning) = match self.in_scope(HarnessId::ClaudeCode) {
+            true => self.detect_claude().await,
+            false => (None, None),
+        };
         if let Some(message) = claude_warning {
             warnings.push(AgentAccountWarning {
                 harness: HarnessId::ClaudeCode,
@@ -1141,12 +1165,15 @@ impl AgentAccounts {
                 unreadable.push((HarnessId::ClaudeCode, detected));
             }
         }
-        self.migrate_codex_slot_keys()?;
-        if let Some(detected) = self.detect_codex() {
+        let codex = self.in_scope(HarnessId::Codex);
+        if codex {
+            self.migrate_codex_slot_keys()?;
+        }
+        if let Some(detected) = codex.then(|| self.detect_codex()).flatten() {
             live(HarnessId::Codex, &detected);
             self.snapshot_detected(HarnessId::Codex, &detected)?;
         }
-        if let Some(detected) = self.detect_cursor() {
+        if let Some(detected) = self.in_scope(HarnessId::Cursor).then(|| self.detect_cursor()).flatten() {
             live(HarnessId::Cursor, &detected);
             self.snapshot_detected(HarnessId::Cursor, &detected)?;
             // The SDK's minted keys expire (90-day default) — an expired live
@@ -1160,12 +1187,19 @@ impl AgentAccounts {
             }
         }
         let mut detected_more: Vec<(HarnessId, Detected)> = Vec::new();
-        detected_more.extend(self.detect_grok().map(|d| (HarnessId::Grok, d)));
-        detected_more.extend(self.detect_devin().map(|d| (HarnessId::Devin, d)));
-        let antigravity_file = self.detect_antigravity_file().await;
+        if self.in_scope(HarnessId::Grok) {
+            detected_more.extend(self.detect_grok().map(|d| (HarnessId::Grok, d)));
+        }
+        if self.in_scope(HarnessId::Devin) {
+            detected_more.extend(self.detect_devin().map(|d| (HarnessId::Devin, d)));
+        }
+        let antigravity_file = match self.in_scope(HarnessId::Antigravity) {
+            true => self.detect_antigravity_file().await,
+            false => None,
+        };
         let antigravity_in_file = antigravity_file.is_some();
         detected_more.extend(antigravity_file.map(|d| (HarnessId::Antigravity, d)));
-        for harness in [HarnessId::Opencode, HarnessId::Pi] {
+        for harness in [HarnessId::Opencode, HarnessId::Pi].into_iter().filter(|harness| self.in_scope(*harness)) {
             let (resolved, unresolved) = self.detect_keyed(harness).await;
             detected_more.extend(resolved.into_iter().map(|d| (harness, d)));
             for detected in unresolved {
@@ -1177,7 +1211,8 @@ impl AgentAccounts {
             live(*harness, detected);
             self.snapshot_detected(*harness, detected)?;
         }
-        if self.opencode_keeps_its_own_store() {
+        let opencode = self.in_scope(HarnessId::Opencode);
+        if opencode && self.opencode_keeps_its_own_store() {
             warnings.push(AgentAccountWarning {
                 harness: HarnessId::Opencode,
                 message: "This OpenCode keeps its logins in its own database: switching or adding \
@@ -1186,7 +1221,7 @@ impl AgentAccounts {
                     .into(),
             });
         }
-        if let Some(message) = stores::opencode_env_warning() {
+        if let Some(message) = opencode.then(stores::opencode_env_warning).flatten() {
             warnings.push(AgentAccountWarning {
                 harness: HarnessId::Opencode,
                 message,
@@ -1194,7 +1229,7 @@ impl AgentAccounts {
         }
         // A login Zeron can't read or switch (the Keychain's, a key, Gemini
         // Enterprise): one row of its own, when no token file is live.
-        let antigravity = match antigravity_in_file {
+        let antigravity = match antigravity_in_file || !self.in_scope(HarnessId::Antigravity) {
             true => None,
             false => self.detect_antigravity().await,
         };
@@ -1214,18 +1249,21 @@ impl AgentAccounts {
             HarnessId::Muse,
         ]
         .into_iter()
+        .filter(|harness| self.in_scope(*harness))
         .map(|harness| (harness, self.read_slots(harness)))
         .collect();
         // Muse: the zeron-kept account runs use (none: Muse's own login).
-        if let Some(slot) = self.muse_active() {
+        if let Some(slot) = self.in_scope(HarnessId::Muse).then(|| self.muse_active()).flatten() {
             active_keys
                 .entry(HarnessId::Muse)
                 .or_default()
                 .insert(slot.account_key);
         }
-        let (hermes, hermes_active) = self.hermes_slots();
-        active_keys.insert(HarnessId::Hermes, hermes_active);
-        providers.push((HarnessId::Hermes, hermes));
+        if self.in_scope(HarnessId::Hermes) {
+            let (hermes, hermes_active) = self.hermes_slots();
+            active_keys.insert(HarnessId::Hermes, hermes_active);
+            providers.push((HarnessId::Hermes, hermes));
+        }
         if force_usage {
             let targets: Vec<(HarnessId, &Slot, bool)> = providers
                 .iter()
@@ -3711,6 +3749,18 @@ impl AgentAccounts {
     }
 
     /// Drop a flow's bookkeeping, and with it any callback route it published.
+    /// The agent a pending sign-in of upstream's signs in (`None`: no such
+    /// sign-in here).
+    pub(crate) fn login_harness(&self, login_id: &str) -> Option<HarnessId> {
+        Some(match lock(&self.inner.flows).get(login_id)? {
+            LoginFlow::Claude { .. } => HarnessId::ClaudeCode,
+            LoginFlow::AntigravityPaste { .. } => HarnessId::Antigravity,
+            LoginFlow::Spawned { harness, .. }
+            | LoginFlow::Task { harness, .. }
+            | LoginFlow::Installing { harness, .. } => *harness,
+        })
+    }
+
     fn remove_flow(&self, login_id: &str) -> Option<LoginFlow> {
         self.inner.callback_routes.remove(login_id);
         lock(&self.inner.flows).remove(login_id)

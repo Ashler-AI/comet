@@ -613,6 +613,10 @@ mod tests {
             .unwrap()
         };
         crew.prepare(HarnessId::ClaudeCode, Some("session"), &mut run()).await.unwrap();
+        // A sandbox has no login of its own: Antigravity's own-login runs stay on desktops.
+        assert!(crew.own_logins().is_empty());
+        assert!(crew.serves(HarnessId::Antigravity).is_err());
+        assert!(crew.prepare(HarnessId::Antigravity, Some("session"), &mut run()).await.is_err());
         assert_eq!(*bearers.lock().unwrap(), [format!("Bearer {token}")], "Agent Auth sees the device's own token");
         for (harness, chat) in [(HarnessId::ClaudeCode, Some("other")), (HarnessId::ClaudeCode, None), (HarnessId::Omp, Some("other"))] {
             let refused = crew.prepare(harness, chat, &mut run()).await.unwrap_err();

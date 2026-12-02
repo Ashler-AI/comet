@@ -1376,6 +1376,30 @@ session `rcs_c1b4108f8761dd1b99215dc4` (Claude Code, Opus 5.5).
 
   The chat was archived afterwards.
 
+### Antigravity on the device's own login (2026-12-02)
+
+The owner wanted Antigravity in the canary, on Google's latest CLI with its Orchestrator
+mode. They chose "own login first", with the managed gateway route to follow.
+- **Pin 1.5.22** (`antigravity_archive()`; the SHA-512s are from Google's eight
+  `manifests/<target>.json`). The arm64 build is signed "Google LLC (EQHXZ8M8AV)".
+- **Orchestrator.** On the owner's Google AI Ultra login, 1.5.22's ACP `session/new` lists
+  `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator` (Carbon) and
+  `gemini-pro-orchestrator-argon`, and `session/set_model` accepts each. 1.4.5 rejected
+  them (2026-11-12).
+- **Gateway sign-in.** 1.5.22 still offers the `gateway` auth method (`protocol: google`),
+  so Crew main's managed route can be ported onto it later.
+- **How it runs.** Antigravity is the one agent a Crew engine runs on this device's own
+  login, as upstream does (`Provider::own_login_harness`, and `OWN_LOGIN` in
+  `ui/account/crew.luau`, kept in step by the same test):
+  - `CrewInference` serves it with no route and offers its CLI's own models;
+  - its account calls (sign-in, switch, removal) are upstream's, and a list adds its own
+    logins to the shared accounts;
+  - the engine's `AgentAccounts` is scoped to it (`scope_to`), so Claude Code's and
+    Codex's own logins are never read or saved;
+  - a sandbox host has no own-login agents.
+- **Not yet:** the per-chat account pin and switch-on-next-turn (the account
+  environment), which Crew skips for every agent; and managed (shared-account) Antigravity.
+
 ### Upstream merges
 
 **Merged upstream 0.3.20 (2026-11-25).** `e393c4a84..fbb4083a4`: 81 commits, Zeron 0.3.10

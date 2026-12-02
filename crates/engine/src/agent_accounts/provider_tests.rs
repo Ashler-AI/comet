@@ -3721,3 +3721,22 @@ async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() 
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["anthropic"], claude);
 }
+
+/// Crew: accounts scoped to Antigravity never read, save or list another
+/// agent's own login (the engine runs those on its shared accounts).
+#[tokio::test]
+async fn scoped_accounts_leave_other_agents_logins_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(dir.path(), mocked("http://127.0.0.1:9"));
+    write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
+    accounts.scope_to(vec![HarnessId::Antigravity]);
+    assert_eq!(accounts.scope(), Some(&[HarnessId::Antigravity][..]));
+    let listed = accounts.list(false).await.unwrap();
+    assert!(listed.accounts.iter().all(|a| a.harness == HarnessId::Antigravity), "{listed:?}");
+    assert!(listed.warnings.iter().all(|w| w.harness == HarnessId::Antigravity), "{listed:?}");
+    assert!(accounts.read_slots(HarnessId::Codex).is_empty(), "the Codex login isn't saved");
+
+    // Unscoped (upstream): the same login is listed.
+    let (upstream, _) = accounts_with(dir.path(), mocked("http://127.0.0.1:9"));
+    assert_eq!(rows(&upstream.list(false).await.unwrap(), HarnessId::Codex).len(), 1);
+}

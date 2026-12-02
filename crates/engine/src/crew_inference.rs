@@ -219,7 +219,18 @@ impl CrewInference {
 
     /// Whether `harness` runs here at all (its catalog is then worth asking).
     pub(crate) fn serves(&self, harness: HarnessId) -> Result<(), String> {
-        if Provider::managed_harness(harness) { Ok(()) } else { Err(unsupported(harness)) }
+        if Provider::managed_harness(harness) || self.own_login(harness) { Ok(()) } else { Err(unsupported(harness)) }
+    }
+
+    /// Whether `harness` runs here on this device's own login, as upstream's
+    /// does ([`Provider::own_login_harness`]): never on a sandbox host.
+    pub(crate) fn own_login(&self, harness: HarnessId) -> bool {
+        Provider::own_login_harness(harness) && self.host.is_none()
+    }
+
+    /// The agents [`Self::own_login`] runs.
+    pub(crate) fn own_logins(&self) -> Vec<HarnessId> {
+        HarnessId::ALL.into_iter().filter(|harness| self.own_login(*harness)).collect()
     }
 
     /// `harness`'s own catalog (its CLI's) as a managed engine offers it:
@@ -228,6 +239,10 @@ impl CrewInference {
     /// names no model.
     pub(crate) async fn offer(&self, harness: HarnessId, mut models: Vec<Model>) -> Result<Vec<Model>, String> {
         self.serves(harness)?;
+        // Its own login's models, as its CLI lists them.
+        if self.own_login(harness) {
+            return Ok(models);
+        }
         models.retain(|model| relay::routable(harness, &model.id));
         self.mark_default(harness, &mut models).await;
         self.keep_default(harness, &models);
@@ -320,6 +335,10 @@ impl RunEnvironment for CrewInference {
         chat_id: Option<&str>,
         request: &mut RunRequest,
     ) -> Result<(), String> {
+        // Upstream's launch, on this device's own login: no route.
+        if self.own_login(harness) {
+            return Ok(());
+        }
         if !Provider::managed_harness(harness) {
             return Err(unsupported(harness));
         }
@@ -869,6 +888,37 @@ mod tests {
         let mut closed = request(None, None);
         assert!(registry.prepare_run(HarnessId::Codex, None, &mut closed).await.is_err());
         assert!(!zeron_harness::crew_inference::managed(&closed.env));
+    }
+
+    /// Antigravity runs on this device's own Google login, as upstream's
+    /// does: no route, its CLI's own models (Orchestrator's among them) with
+    /// no shared-account choice, and no account environment of the device's.
+    #[tokio::test]
+    async fn antigravity_runs_on_this_devices_own_login() {
+        let (origin, fixture, _captured) = agent_auth().await;
+        let crew = Arc::new(CrewInference::start(&origin, static_token()).unwrap());
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.set_account_environment(Arc::new(PinnedLogin));
+        let antigravity = CatalogHarness::new(
+            HarnessId::Antigravity,
+            vec![model("gemini-4-neon-high", true), model("gemini-pro-orchestrator", false)],
+        );
+        registry.register(antigravity.clone());
+        attach(&crew, &registry);
+        assert_eq!(crew.own_logins(), [HarnessId::Antigravity]);
+
+        let models = registry.discover_models(HarnessId::Antigravity).await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-neon-high", "gemini-pro-orchestrator"]);
+        assert!(models.iter().all(|model| model.options.iter().all(|option| option.id != ACCOUNT_OPTION)));
+
+        let mut run = request(Some("gemini-pro-orchestrator"), None);
+        registry.prepare_run(HarnessId::Antigravity, Some(CHAT), &mut run).await.unwrap();
+        assert!(!zeron_harness::crew_inference::managed(&run.env));
+        assert!(!run.env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"), "{:?}", run.env.keys());
+        assert_eq!(run.model.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!(fixture.forwarded.load(Ordering::SeqCst), 0, "nothing of it reaches Agent Auth");
+        crew.shutdown();
     }
 
     /// The parked session's credential: the chat's account choice and the

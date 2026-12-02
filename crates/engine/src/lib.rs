@@ -1347,6 +1347,8 @@ impl Engine {
         core.set_auth(auth.clone());
         if let Some(crew) = &crew {
             crew.follow_workspace(core.workspace.clone());
+            // Its own logins are its own-login agents' alone (crew_accounts.rs).
+            core.agent_accounts.scope_to(crew.own_logins());
         }
         // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs).
         let sandbox_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();

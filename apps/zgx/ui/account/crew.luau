@@ -31,12 +31,17 @@ M.managed_inference = M.on and ui.shared("crew_managed", true):peek() ~= false
 -- alone, with nothing of their own to sign in to.
 local MANAGED = { ["claude-code"] = true, ["codex"] = true, ["omp"] = true }
 
+-- The agents a Crew engine runs on this device's own login, as Zeron does
+-- (`Provider::own_login_harness`, whose test reads this line too): signed in
+-- and switched from its card like any other.
+local OWN_LOGIN = { ["antigravity"] = true }
+
 function M.managed(id: string): boolean
 	return M.managed_inference and MANAGED[id] == true
 end
 
 function M.hides(id: string): boolean
-	return M.managed_inference and MANAGED[id] ~= true
+	return M.managed_inference and MANAGED[id] ~= true and OWN_LOGIN[id] ~= true
 end
 
 -- The Cloud row's sandboxes each run as a host of their own,

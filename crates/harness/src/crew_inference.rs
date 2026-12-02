@@ -141,6 +141,15 @@ impl Provider {
         Self::for_harness(harness).is_some() || harness == HarnessId::Omp
     }
 
+    /// Whether a managed engine runs `harness` on this device's own login,
+    /// as upstream does, instead of Agent Auth: Antigravity alone. Google
+    /// offers its Orchestrator models to a person's own Google login (the
+    /// unified CLI's ACP since 1.5.22), and Crew main's gateway route for it
+    /// isn't ported. Never in a Scaffold sandbox, which has no login of its own.
+    pub fn own_login_harness(harness: HarnessId) -> bool {
+        harness == HarnessId::Antigravity
+    }
+
     /// The provider a managed run of `harness` on `model` reaches: Claude
     /// Code's and Codex's own, OMP's by its model's provider
     /// (`anthropic/…`, `openai/…` or `openai-codex/…`, as OMP lists them).
@@ -625,9 +634,14 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("local MANAGED = "))
             .expect("crew.luau's MANAGED");
+        let own = script
+            .lines()
+            .find(|line| line.starts_with("local OWN_LOGIN = "))
+            .expect("crew.luau's OWN_LOGIN");
         for harness in HarnessId::ALL {
-            let offered = line.contains(&format!("[\"{}\"] = true", harness.as_str()));
-            assert_eq!(offered, Provider::managed_harness(harness), "{}", harness.as_str());
+            let entry = format!("[\"{}\"] = true", harness.as_str());
+            assert_eq!(line.contains(&entry), Provider::managed_harness(harness), "{}", harness.as_str());
+            assert_eq!(own.contains(&entry), Provider::own_login_harness(harness), "{}", harness.as_str());
         }
     }
 }

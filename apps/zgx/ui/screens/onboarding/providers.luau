@@ -271,7 +271,14 @@ return function(props: Props): Node
 				elseif k == "install" then
 					return ui.t("onboarding.providers.none"):get()
 				elseif crew.managed_inference then
-					return ui.t("crew.providers.found", { n = #installed() }):get()
+					-- (Those on its shared accounts: Antigravity's is this computer's own login.)
+					local n = 0
+					for _, a in installed() do
+						if crew.managed(a.id) then
+							n += 1
+						end
+					end
+					return ui.t("crew.providers.found", { n = n }):get()
 				end
 				return ui.t("onboarding.providers.found", { n = #installed() }):get()
 			end,
