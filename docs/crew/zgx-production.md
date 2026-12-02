@@ -1,9 +1,10 @@
 # Crew on zgx in production
 
-*Plan, 2026-12-02. `main` is Crew on zgx since that day (#255). The owner's direction was to
-plan production, build the parts that touch nothing in production, and wait for their approval
-before each production deploy. The Platform facts below were read from ashler-platform `master`
-`e6f6ee9` and `scaffold-staging` `15d7fb8`.*
+*Plan, 2026-12-02, revised the same day with Scaffold's read (sharp-onyx, chat f6a67f32).
+`main` is Crew on zgx since that day (#255). The owner's direction was to plan production,
+build the parts that touch nothing in production, and wait for their approval before each
+production deploy. The Platform facts below were read from ashler-platform `master` `e6f6ee9`
+and `scaffold-staging` `15d7fb8`.*
 
 ## Where production is
 
@@ -18,56 +19,70 @@ before each production deploy. The Platform facts below were read from ashler-pl
     accepts a `-zgx.n` version.
   - The sandboxes sync through Crew 0.2's production Edge (`ashler-crew-edge-production`,
     `crew.internal.ashler.com`) and are viewed in the archive's own crew-web.
-  - A production harness tier exists (2–6 pods, `scaffold-runner-pool.yaml`), but only sessions
-    that ask for the `harness` region use it.
+  - Production's `harness` pool (`scaffold-runner-pool.yaml`) is opt-in: only the owner's test
+    sessions have used it (5 since 11-24).
+  - It already has what staging's lane lacks: autoscaling 2–6, Lizard runners with demand
+    spares and the reaper, eviction protection, capabilities, snapshots, and the GitHub App
+    environment.
 - **iOS** (Crew Staging mobile) and Crew's Edges are Crew 0.2, built from `release/0.2`.
+- **Staging, for comparison.** On 2026-12-02 sharp-onyx moved staging's main `harness` pool onto
+  zgx, rather than promoting the one-pod `harness-zgx` lane.
+  - The pool runs `0.3.20-zgx.8`, published unchanged to
+    `gs://ashler-comet-releases-staging/releases/0.3.20-zgx.8/`.
+  - The pool syncs through `crew-zgx-edge-staging` (#19115).
+  - `harness-zgx` retires once its paused sessions stop, 7 days on.
 
-## The approach: a second generation beside 0.2
+## The approach: production's `harness` pool, on an Edge of its own
 
-This repeats how Crew 0.2 went native in production on 2026-11-16 (`release/0.2`
-`docs/production-native-cutover.md`):
-- **Two origins.** The new runtime gets an Edge of its own, on a separate origin.
-- **Only new sessions move.** New sessions go to the new generation. Existing ones keep
-  resuming on their own Edge and binary until they end. No session is migrated.
+The shape is staging's, and it keeps what Crew 0.2's own production cutover did on 2026-11-16
+(`release/0.2` `docs/production-native-cutover.md`):
+- **Two origins.** The zgx runtime gets an Edge of its own.
+- **Only new sessions move.** Existing sessions keep resuming on their own Edge and binary until
+  they end. No session is migrated.
 
 For zgx:
 - **The Edge.** `crew-zgx-edge-production` is its own Worker, with its own Durable Objects and
   buckets, no routes, and production Scaffold's authority (`ashler-production`). Platform's
-  Worker reaches it through a service binding, as staging's does (`CREW_ZGX_EDGE`).
-- **Where its sessions run.** A production `harness-zgx` region, as staging's lane has run
-  since 2026-11-28 (Board, Slack and web sessions, 10 of 10 alert rounds done on its first day).
-- **The alternative: E2B.** Running zgx on production E2B would need:
-  - the archive published to the production bucket;
-  - a second provider deployment, because the provider runs one template
-    (`SCAFFOLD_PROVIDER_REGION`).
-
-  zgx has never run on E2B, so this plan takes the harness region.
-- **Rollback.** New sessions go back to the default region. zgx sessions made meanwhile keep
-  their Edge until they end.
+  Worker reaches it through a service binding (`CREW_ZGX_EDGE`).
+- **Where its sessions run.** Production's existing `harness` pool, moved onto zgx. A second,
+  hand-applied release would have to duplicate everything the pool already has.
+- **An Edge per region, unlike staging.**
+  - Staging swapped its one Edge, because only the owner used it.
+  - Production keeps its default region (E2B, Crew 0.2) on `crew.internal.ashler.com` while
+    `harness` uses the zgx Edge.
+  - A session's region never changes, so a region→Edge map is enough, as long as a region's
+    runtime never changes under live sessions.
+- **When new sessions move.** That happens when production's default region becomes `harness`.
+  The step is pending for its own reason: Lizard's running-sandbox limit for the shared project
+  is about 5, and boots got 429s on 12-02.
+- **Rollback.** The default region goes back to `default`. zgx sessions keep their Edge through
+  their region until they end.
 
 ## Steps and gates
 
-| # | Step | What it touches | Gate |
-| --- | --- | --- | --- |
-| Z0 | Production Edge config (`edge/wrangler.crew-zgx-production.jsonc`), its guard lane (`edge/scripts/crew-zgx-edge-guard.mjs production`) and its deploy (`.github/workflows/crew-zgx-edge-production.yml`) | Nothing | Done in this change |
-| Z1 | Deploy `crew-zgx-edge-production`: push a `crew-zgx-edge-production-YYYYMMDD-N` tag on a `main` commit; `comet-production`'s reviewers approve the run | A new Worker with no traffic | Owner approval |
-| Z2 | Publish the zgx Linux archive as an immutable production candidate, `releases/<v>/` in Crew's production release bucket, as 0.2's `release.yml` does. Today `crew-zgx-linux.yml` only keeps it as a run artifact. | New objects; nothing reads them yet | Owner approval for the bucket write |
-| Z3 | A production zgx session image, built from the Z2 archive. Staging's overlay image says it's never a production base. | A new image | Platform PR to master |
-| Z4 | Platform Worker. A region→Edge map for production; master's single `SCAFFOLD_CREW_ZGX_EDGE_URL` (#19115) and scaffold-staging's region map are different designs to reconcile, and scaffold-staging's map only works when `SCAFFOLD_ENV` is staging. The production `CREW_ZGX_EDGE` binding. `harness-zgx` in `SCAFFOLD_SANDBOX_PROVIDER_REGIONS` and `SCAFFOLD_REMOTE_CODE_REGIONS`. The default region is unchanged. | Worker code and configuration; no routing moves | Platform PRs to master; owner approval to deploy |
-| Z5 | A production `harness-zgx` Helm release: production scope, path prefix, `crewRunner.edgeUrl` = the Z1 Edge, its allowlist, and its own pods | New pods with no sessions | Owner approval |
-| Z6 | Owner-only soak: sessions that ask for `harness-zgx` | The owner's sessions only | Checks below |
-| Z7 | New sessions default to `harness-zgx`: Scaffold's own (Board, Slack, web) first, as staging did with `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, at a quiet time | Colleagues' new sessions | Owner approval; roll back by unsetting it |
-| Z8 | Retire Crew 0.2's production Edge after the last 0.2 session ends; decide iOS (below) | 0.2's Worker | Owner approval |
+| # | Step | Who | What it touches | Gate |
+| --- | --- | --- | --- | --- |
+| Z0 | Production Edge config (`edge/wrangler.crew-zgx-production.jsonc`), its guard lane (`edge/scripts/crew-zgx-edge-guard.mjs production`) and its deploy (`.github/workflows/crew-zgx-edge-production.yml`) | Crew | Nothing | Done (#256) |
+| Z1 | Deploy `crew-zgx-edge-production`: a `crew-zgx-edge-production-YYYYMMDD-N` tag on a `main` commit, then `comet-production`'s reviewers approve the run | Crew | A new Worker with no traffic | Owner approval |
+| Z2 | Publish a zgx Linux archive to Crew's production release bucket, as an immutable `releases/<v>/` (staging's zgx.8 was published by hand to the staging bucket) | Crew | New objects nothing reads yet | Owner approval for the bucket write |
+| Z3 | The harness session image gets a Crew version input of its own. Today `scaffold-sandbox-images.yml` reads one version for both the harness image and the E2B template, so pinning zgx there would also move production's next E2B template. Production images come from `master` commits only (#18410). | Platform (sharp-onyx) | Image build inputs | Platform PR to master |
+| Z4 | A region→Edge map on `master`. Generalize scaffold-staging's map: drop its staging-only gate and its native-only, preference and default-region limits, so `harness` can be the default and a saved preference. #19115's fetcher binds every origin `CREW_ZGX_EDGE` serves. | Platform (sharp-onyx, test-first) | Worker code; production keeps `default` on `crew.internal.ashler.com` | Platform PR to master; owner approval to deploy |
+| Z5 | Production's `harness` pool onto zgx: a values PR to `scaffold-runner-pool.yaml` (`crewRunner.edgeUrl` is the Z1 Edge, plus its allowlist; the session image from Z2 and Z3), after draining the pool's few test sessions | Platform | The opt-in pool | Platform PR to master; owner approval |
+| Z6 | Owner-only soak on `harness`, which is still opt-in | Owner, Crew | The owner's sessions only | The checks below |
+| Z7 | New sessions default to `harness`. Board, Slack and web first, through a production-enabled `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, then `SCAFFOLD_REMOTE_CODE_DEFAULT_REGION=harness`. Held on Lizard raising the running-sandbox limit, with or without zgx. | Platform | Colleagues' new sessions | Owner approval; roll back by setting the default to `default` |
+| Z8 | Retire Crew 0.2's production Edge. E2B's 0.2 sessions stop 7 days after their last pause, so it idles about a week after Z7. Decide iOS (below). | Crew | 0.2's Worker | Owner approval |
 
-Z0 is the only step built so far. Z2's publish workflow can be built next without running it.
+Z0 is the only step built. Z2's publish workflow can be built next, without being run.
 
 ## The checks at Z6, on production
 
 - Create a session from the web UI, from Slack and from Board. Each becomes ready and answers,
   and its crew-web view streams.
-- Pause and resume one; its paused view reads the Edge's tail.
+- A routed lint or typecheck reaches a Lizard box.
+- Pause and resume one, including across a harness pod roll. Its paused view reads the Edge's
+  tail.
 - One Board task finishes on its first attempt.
-- A Crew 0.2 session created before the switch still resumes on `crew.internal.ashler.com`.
+- A Crew 0.2 session on E2B still resumes on `crew.internal.ashler.com`.
 - If a session stays `starting`, read its runner's logs on the harness pod, as on staging
   (zgx-thin-port.md, "Scaffold sandboxes").
 
@@ -76,5 +91,4 @@ Z0 is the only step built so far. Z2's publish workflow can be built next withou
 - **iOS** talks to Crew 0.2's Edges and needs Crew's controller RPCs on zgx (upgrade plan, D)
   before it can follow. Until then it stays on `release/0.2`.
 - **A production desktop build.** The only desktop user runs the canary.
-- **Crew's production Edge in place** (upgrade plan, C). The second-generation approach doesn't
-  need it.
+- **Crew's production Edge in place** (upgrade plan, C). An Edge per region doesn't need it.
