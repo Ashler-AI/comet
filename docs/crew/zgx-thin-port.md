@@ -9,6 +9,14 @@ architecture). Crew 0.2 ships from `release/0.2` (from `497e77981`, with its rel
 moved there in #254) until production moves; `skills/comet-work` says how each is built.
 The `crew/zgx-thin-port` branch stays where it was merged.
 
+The first builds from `main` (`728aec7e2`):
+- **Linux archive `0.3.20-zgx.9`** (run 46945521781). crew-web came from that same commit, and
+  the archive checker passed.
+- **Canary `crew-zgx-canary-20261202-5`** (run 46945771233). It published to the feed, and the
+  owner's installed canary (on `-4`) staged it at its hourly check (19:47:40Z), signed by Crew's
+  team.
+- **Production** follows [zgx-production.md](zgx-production.md).
+
 ## Pins
 
 - Upstream: `zeronsh/zeron` `fbb4083a4` (main, 2026-11-24, after 0.3.20), merged in as

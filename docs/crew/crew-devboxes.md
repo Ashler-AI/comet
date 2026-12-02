@@ -39,8 +39,7 @@ Ported from Crew main (`crates/engine/src/{devbox,boat_lease}.rs`, the device ro
 
 ## The devbox setup
 
-ashler-platform `skills/devbox`, branch `czhen/devbox-zgx-canary` (local; a Platform PR needs the
-owner's approval): a `zgx-canary` channel (`~/.crew-zgx-canary`, IPC 27959, callback 27661, the
+ashler-platform `skills/devbox` (`master` since #19116): a `zgx-canary` channel (`~/.crew-zgx-canary`, IPC 27959, callback 27661, the
 zgx staging Edge, Scaffold staging), chosen by name only, which may run beside `staging` and no
 other channel. Its engine is the Linux archive's `comet` (`crew-zgx-linux-*` tags), not a source
 build. Its agent installs and worktrees stay in its own data dir (`ZERON_ADAPTERS_DIR`,
@@ -113,5 +112,4 @@ runtime).
 - Namespace devboxes: the binding and wake are ported, Namespace's task markers aren't.
 - Each box still runs Crew Staging's engine beside the canary's. Chats started there after the
   cutoff stay there, by the owner's rule.
-- The `zgx-canary` channel lives on a local Platform branch. Merging it to master needs the
-  owner's approval.
+- The `zgx-canary` channel is on ashler-platform `master` (#19116, with #19119's test).
