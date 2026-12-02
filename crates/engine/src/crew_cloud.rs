@@ -172,8 +172,10 @@ struct Inner {
     identity: Identity,
     workspace: WorkspaceHost,
     hosts: SandboxHosts,
-    /// `crew-runtime.json`'s `sandboxRegion`: the region whose Edge is this
-    /// engine's. None: nothing is created.
+    /// `crew-runtime.json`'s `sandboxRegion`: the region this engine creates
+    /// in, whose Edge is its own. A sandbox Platform says syncs through this
+    /// Edge is this engine's whatever its region (`on_this_edge`). None:
+    /// nothing is created or listed.
     region: Option<String>,
     /// `crew-runtime.json`'s `deploymentId`, when it names one.
     deployment: Option<String>,
@@ -378,10 +380,13 @@ impl CrewCloud {
         Some(Err(refused(refusal)))
     }
 
-    /// This region's sandboxes, as Platform lists them now, their chat rows
-    /// refreshed (rows only).
+    /// The sandboxes whose hosts sync through this Crew's Edge (`on_this_edge`),
+    /// as Platform lists them now, their chat rows refreshed (rows only).
+    /// A Crew that creates in no region lists none.
     async fn refresh(&self, controller: &Controller) -> Result<Vec<SessionEnvironment>, RpcError> {
-        let Some(region) = self.inner.region.as_deref() else { return Ok(Vec::new()) };
+        if self.inner.region.is_none() {
+            return Ok(Vec::new());
+        }
         let scope = ScaffoldScope {
             project_id: controller.project.clone(),
             deployment_id: Some(controller.deployment.clone()),
@@ -396,7 +401,7 @@ impl CrewCloud {
             .map_err(|error| refused(words(&error, "Crew couldn't list its sandboxes")))?;
         let ours: Vec<_> = listed
             .into_iter()
-            .filter(|environment| environment.region() == Some(region) && self.verify(controller, environment).is_ok())
+            .filter(|environment| self.verify(controller, environment).is_ok())
             .collect();
         for environment in &ours {
             if let Err(error) = self.publish(controller, environment, None, None) {
@@ -607,9 +612,11 @@ impl CrewCloud {
     }
 
     /// A Create whose outcome never came: its session's sandbox, if Platform
-    /// lists one in this region (settled then), else still unknown.
+    /// lists one on this Crew's Edge (settled then), else still unknown.
     async fn reconcile_create(&self, id: &str, controller: &Controller, scope: &ScaffoldScope) -> Result<Option<SessionEnvironment>, RpcError> {
-        let region = self.inner.region.as_deref().ok_or_else(|| refused("No sandbox region is set."))?;
+        if self.inner.region.is_none() {
+            return Err(refused("No sandbox region is set."));
+        }
         let mut found = self
             .inner
             .hosts
@@ -623,9 +630,9 @@ impl CrewCloud {
         if found.next().is_some() {
             return Err(refused("More than one sandbox claims this chat; nothing was changed."));
         }
-        if environment.region() != Some(region) {
-            self.finish(id, Outcome::rejected("The sandbox is in another region, whose Edge isn't this Crew's."))?;
-            return Err(refused("The sandbox is in another region, whose Edge isn't this Crew's."));
+        if !self.on_this_edge(&environment) {
+            self.finish(id, Outcome::rejected("The sandbox syncs through another Edge than this Crew's."))?;
+            return Err(refused("The sandbox syncs through another Edge than this Crew's."));
         }
         if let Err(error) = self.verify(controller, &environment) {
             let sentence = words(&error, "The sandbox didn't check out");
@@ -636,19 +643,30 @@ impl CrewCloud {
         Ok(Some(environment))
     }
 
-    /// Platform's answer is this controller's sandbox, in this region.
+    /// Platform's answer is this controller's sandbox, on this Crew's Edge.
     fn verify(&self, controller: &Controller, environment: &SessionEnvironment) -> Result<(), ScaffoldError> {
         let session = environment.scope.session_id.as_deref().unwrap_or_default();
         if environment.scope != controller.scope(session) || !environment.owner_principal.eq_ignore_ascii_case(&controller.email) {
             return Err(ScaffoldError::InvalidScope("the sandbox belongs to another owner or deployment".into()));
         }
-        if environment.region() != self.inner.region.as_deref() {
-            return Err(ScaffoldError::InvalidScope("the sandbox is in another region, whose Edge isn't this Crew's".into()));
+        if !self.on_this_edge(environment) {
+            return Err(ScaffoldError::InvalidScope("the sandbox syncs through another Edge than this Crew's".into()));
         }
         if environment.sandbox()?.2.is_none() {
             return Err(ScaffoldError::InvalidResponse("the sandbox has no lifecycle epoch".into()));
         }
         Ok(())
+    }
+
+    /// Whether `environment`'s host syncs through this Crew's Edge, the only one
+    /// it can reach: the Edge Platform resolved for the session when it says
+    /// (`crewEdgeOrigin`, whatever the region's name), else the region this
+    /// Crew creates in, whose Edge is its own.
+    fn on_this_edge(&self, environment: &SessionEnvironment) -> bool {
+        match environment.crew_edge_origin.as_deref() {
+            Some(origin) => self.inner.hosts.is_own_edge(origin),
+            None => self.inner.region.is_some() && environment.region() == self.inner.region.as_deref(),
+        }
     }
 
     fn settled(&self, id: &str) -> Result<Option<Outcome>, RpcError> {

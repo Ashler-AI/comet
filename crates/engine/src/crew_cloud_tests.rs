@@ -373,6 +373,46 @@ async fn reconcile_observes_and_never_sends_again() {
     assert_eq!(workspace.chat(SESSION).unwrap().unwrap().device_id, DEVICE, "the refresh published its row");
 }
 
+/// Failure mode: a sandbox whose host syncs through this Crew's Edge is
+/// refused because its region has another name (staging's harness-zgx
+/// sessions after the canary moved to harness: a send to one was never woken),
+/// or one in this Crew's region whose Edge is another is taken. Platform's
+/// `crewEdgeOrigin` decides when it says; the region only when it doesn't.
+#[tokio::test]
+async fn a_sandbox_is_this_crew_s_by_its_edge_whatever_its_region_is_named() {
+    let with = |id: &str, session: &str, region: &str, edge: Option<&str>| {
+        let mut sandbox = sandbox_value("paused");
+        sandbox["id"] = json!(id);
+        sandbox["region"] = json!(region);
+        sandbox["cometRuntimeProfile"]["sandboxId"] = json!(id);
+        sandbox["cometRuntimeProfile"]["sessionId"] = json!(session);
+        if let Some(edge) = edge {
+            sandbox["crewEdgeOrigin"] = json!(edge);
+        }
+        sandbox
+    };
+    let listed = json!({"ok": true, "sandboxes": [
+        // Another region's name, this Crew's Edge (as Platform may write it).
+        with(SANDBOX, SESSION, "harness", Some(&format!("{EDGE}/"))),
+        // This Crew's region, another Edge.
+        with("sandbox-b", "9dd173da-fb53-48df-9581-026009c783e2", "harness-zgx", Some("https://crew.internal.example")),
+        // Another region, no Edge said: the region decides.
+        with("sandbox-c", "0f6e7c2a-5d1b-4c3e-9a8b-7c6d5e4f3a2b", "default", None),
+    ]})
+    .to_string();
+    let (origin, _) = serve(move |request, _| {
+        if request.starts_with("GET /api/code-sandboxes ") { (200, listed.clone()) } else { (404, "{}".into()) }
+    })
+    .await;
+    let Fixture { cloud, .. } = fixture(&origin, Some("harness-zgx"));
+    let sessions = match cloud.cloud_rpc(methods::CLOUD_SESSIONS, &json!({})).await.expect("answered").expect("not refused") {
+        RpcReply::Value(value) => value,
+        RpcReply::Stream(_) => panic!("a value"),
+    };
+    let found: Vec<_> = sessions["sessions"].as_array().unwrap().iter().map(|session| session["chatId"].clone()).collect();
+    assert_eq!(found, vec![json!(SESSION)], "only the sandbox on this Crew's Edge");
+}
+
 /// The Cloud RPCs: ready on the logical device, Ashler-AI/ashler-platform on
 /// its default branch, this region's sandboxes as sessions; everything else
 /// refused in a sentence.

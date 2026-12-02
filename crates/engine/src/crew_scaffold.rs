@@ -185,6 +185,11 @@ pub(crate) struct SessionEnvironment {
     /// with the chat nor kept in the ledger, so no part of the binding.
     #[serde(skip)]
     pub failure: Option<String>,
+    /// The Crew Edge Platform resolved for its region and generation
+    /// (`crewEdgeOrigin`): the Edge its host syncs through, when Platform says.
+    /// Checked only, like `failure`: never published nor kept in the ledger.
+    #[serde(skip)]
+    pub crew_edge_origin: Option<String>,
 }
 
 impl SessionEnvironment {
@@ -686,6 +691,8 @@ pub(crate) struct Sandbox {
     runtime_profile: Option<String>,
     region: Option<String>,
     selected_region: Option<String>,
+    /// The Crew Edge Platform resolved for the session (an origin).
+    crew_edge_origin: Option<String>,
     source_ref: Option<String>,
     #[serde(default)]
     database_environment: DatabaseEnvironment,
@@ -804,6 +811,7 @@ impl Sandbox {
             database_environment: Some(self.database_environment),
             agent_route: self.agent_route,
             failure,
+            crew_edge_origin: self.crew_edge_origin,
         })
     }
 
@@ -1281,6 +1289,12 @@ impl SandboxHosts {
 
     pub(crate) fn client(&self) -> &ScaffoldClient {
         &self.client
+    }
+
+    /// Whether `origin` (an environment's `crewEdgeOrigin`) is this engine's own
+    /// Edge. Anything that isn't an exact origin is another Edge.
+    pub(crate) fn is_own_edge(&self, origin: &str) -> bool {
+        exact_origin(origin).is_ok_and(|url| url.as_str().trim_end_matches('/') == self.edge_origin)
     }
 
     /// The host's own command line: `comet --data-dir .scaffold/crew-data
