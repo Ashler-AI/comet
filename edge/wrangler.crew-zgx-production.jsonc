@@ -1,0 +1,64 @@
+// Crew zgx's production Edge (docs/crew/zgx-production.md): main's Edge as a
+// Worker of its own for production Scaffold's zgx sessions, sharing nothing
+// with Crew 0.2's production Edge (ashler-crew-edge-production,
+// crew.internal.ashler.com), whose rooms colleagues' sandboxes use daily.
+// It has its own name, Durable Objects (one migration of its own) and buckets,
+// no routes, no crons, services or workflows. Deployed only by
+// .github/workflows/crew-zgx-edge-production.yml, behind the comet-production
+// environment's reviewers, after scripts/crew-zgx-edge-guard.mjs production
+// has checked this file.
+//
+// Standalone, as the staging lane's (wrangler.crew-zgx-staging.jsonc): an
+// environment of wrangler.jsonc would inherit upstream's account, routes,
+// crons, assets and migrations. The account is the deploy's
+// CLOUDFLARE_ACCOUNT_ID (Crew's, from comet-production).
+//
+// Migrations are append-only: never edit or remove a tag below, never rename
+// the Worker or a class without a rename step, or its rooms are lost.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "crew-zgx-edge-production",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "routes": [],
+  "triggers": { "crons": [] },
+  "alias": { "loro-crdt": "loro-crdt/base64" },
+  "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "AUTH_GRANTS", "class_name": "AuthGrant" },
+      { "name": "NATIVE_GRANT_EPOCHS", "class_name": "AuthGrant" },
+      { "name": "DEVICE_ROOMS", "class_name": "DeviceRoom" },
+      { "name": "PREVIEW_ROOMS", "class_name": "PreviewRoom" },
+      { "name": "REGISTRY_ROOMS", "class_name": "RegistryRoom" },
+      { "name": "CHAT_ROOMS", "class_name": "ChatRoom" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "crew-zgx-production-v1",
+      "new_sqlite_classes": ["AuthGrant", "DeviceRoom", "PreviewRoom", "RegistryRoom", "ChatRoom"]
+    }
+  ],
+  // RELEASES: a production zgx desktop's private release feed, if one is
+  // ever published (src/crew/release-feed.ts); empty until then.
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "crew-zgx-production-blobs" },
+    { "binding": "RELEASES", "bucket_name": "crew-zgx-production-releases" }
+  ],
+  "vars": {
+    "AUTH_MODE": "scaffold",
+    "ENVIRONMENT": "crew-zgx-production",
+    // Crew production's authority: production Platform, project and
+    // deployment ashler-production (release/0.2's edge/wrangler.jsonc).
+    "SCAFFOLD_CONTROL_PLANE_URL": "https://scaffold.internal.ashler.com",
+    "SCAFFOLD_PROJECT_SCOPE": "ashler-production",
+    "SCAFFOLD_DEPLOYMENT_ID": "ashler-production",
+    "SCAFFOLD_REQUIRED_CAPABILITIES": "session.read session.sync.write session.chat session.control session.annotate session.files session.environment"
+  },
+  // (Off: a log line can carry a `?token=` URL.)
+  "observability": { "enabled": false }
+}
