@@ -45,7 +45,7 @@ function reusableCandidate(overrides = {}) {
       event: "workflow_dispatch",
       status: "completed",
       conclusion: "success",
-      head_branch: "main",
+      head_branch: "release/0.2",
       head_sha: RUN_SHA,
       html_url: RUN_URL,
     },
@@ -133,21 +133,21 @@ function releaseCheckout(t, merged) {
   const dir = scratch(t);
   const upstream = path.join(dir, "upstream");
   const checkout = path.join(dir, "checkout");
-  fixtureCommand(dir, "git", "init", "-b", "main", upstream);
+  fixtureCommand(dir, "git", "init", "-b", "release/0.2", upstream);
   writeFileSync(path.join(upstream, "Cargo.toml"), `[workspace]\nmembers = ["."]\n[workspace.package]\nversion = "${VERSION}"\n[package]\nname = "zeron"\nversion.workspace = true\nedition = "2024"\n[lib]\npath = "lib.rs"\n`);
   writeFileSync(path.join(upstream, "lib.rs"), "");
   writeFileSync(path.join(upstream, "Cargo.lock"), `version = 4\n\n[[package]]\nname = "zeron"\nversion = "${VERSION}"\n`);
   fixtureCommand(upstream, "git", "add", ".");
-  fixtureCommand(upstream, "git", "commit", "-m", "main baseline");
+  fixtureCommand(upstream, "git", "commit", "-m", "release/0.2 baseline");
   fixtureCommand(upstream, "git", "checkout", "-b", "release-fixture");
   writeFileSync(path.join(upstream, "release-input"), "candidate\n");
   fixtureCommand(upstream, "git", "add", ".");
   fixtureCommand(upstream, "git", "commit", "-m", "candidate");
   const sha = fixtureCommand(upstream, "git", "rev-parse", "HEAD");
-  fixtureCommand(upstream, "git", "checkout", "main");
+  fixtureCommand(upstream, "git", "checkout", "release/0.2");
   if (merged) fixtureCommand(upstream, "git", "merge", "--ff-only", "release-fixture");
   fixtureCommand(dir, "git", "clone", "--single-branch", "--branch", "release-fixture", "--no-local", upstream, checkout);
-  assert.notEqual(command(checkout, "git", ["rev-parse", "--verify", "refs/remotes/origin/main"]).status, 0);
+  assert.notEqual(command(checkout, "git", ["rev-parse", "--verify", "refs/remotes/origin/release/0.2"]).status, 0);
   return { checkout, sha };
 }
 
@@ -222,13 +222,13 @@ function runReuse(script, { dir }, overrides = {}) {
 }
 
 describe("executable release gates", () => {
-  it("accepts a merged release checkout without an origin/main tracking ref", async (t) => {
+  it("accepts a merged release checkout without an origin/release/0.2 tracking ref", async (t) => {
     const checkout = releaseCheckout(t, true);
     const script = shellStep(await read(".github/workflows/release.yml"), "version", "version");
     const result = runVersion(script, checkout);
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.output.includes(`candidate_run_id=${RUN_ID}\n`));
-    assert.notEqual(command(checkout.checkout, "git", ["rev-parse", "--verify", "refs/remotes/origin/main"]).status, 0);
+    assert.notEqual(command(checkout.checkout, "git", ["rev-parse", "--verify", "refs/remotes/origin/release/0.2"]).status, 0);
   });
 
   it("rejects unmerged publication even when its exact source was reviewed", async (t) => {
@@ -735,7 +735,7 @@ describe("release candidate reuse validation", () => {
     }
   });
 
-  it("accepts a candidate branch commit only after main contains it", () => {
+  it("accepts a candidate branch commit only after release/0.2 contains it", () => {
     const merged = reusableCandidate({ sourceCommitReachable: true });
     merged.run.head_branch = "fix/crew-installed-stability";
     assert.deepEqual(validateReleaseCandidateReuse(merged), {

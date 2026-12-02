@@ -165,7 +165,7 @@ cutover uses two phases. First build both signed macOS identities and Linux, the
 publish the verified immutable candidate without advancing channels:
 
 ```sh
-gh workflow run release.yml --repo Ashler-AI/comet --ref main \
+gh workflow run release.yml --repo Ashler-AI/comet --ref release/0.2 \
   -f version=0.2.116 -f release_surface=desktop-and-scaffold \
   -f promotion_target=staging-candidate -f scaffold_runtime_deployment=unchanged
 ```
@@ -188,7 +188,7 @@ Do not rewrite retained authority profiles or send the release marker as their v
 Then promote the exact candidate bytes, without rebuilding or re-signing:
 
 ```sh
-gh workflow run release.yml --repo Ashler-AI/comet --ref main \
+gh workflow run release.yml --repo Ashler-AI/comet --ref release/0.2 \
   -f version=0.2.116 -f release_surface=desktop-and-scaffold \
   -f promotion_target=staging -f scaffold_runtime_deployment=staging-deployed \
   -f candidate_run_id="${candidate_run_id:?Set the successful immutable candidate run ID}"

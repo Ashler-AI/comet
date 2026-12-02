@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   staging:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crew/staging-native-cutover'
+    # Crew 0.2's mobile client ships from release/0.2; main is Crew on zgx since 2026-12-02.
+    if: github.ref == 'refs/heads/release/0.2' || github.ref == 'refs/heads/crew/staging-native-cutover'
     # Xcode 27.1 keeps the app out of compatibility mode on iPhone Duo.
     runs-on: xcode-27
     timeout-minutes: 90
