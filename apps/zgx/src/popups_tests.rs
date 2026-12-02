@@ -66,3 +66,78 @@ fn a_modal_opening_closes_the_popups_and_draws_over_them() {
     assert_eq!(overlay_of(&app, hit), Some(palette), "the palette is on top at ({x}, {y})");
     assert_eq!(app.error(), None);
 }
+
+#[test]
+fn popup_clip_leaves_single_screen_bounds_untouched() {
+    let bounds = zgx::scene::Rect::new(58., 200., 400., 433.);
+    let clip = zgx::scene::Rect::new(0., 0., 1920., 1080.);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, clip, 1.0), bounds);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, clip, 2.0), bounds);
+}
+
+#[test]
+fn popup_clip_trims_bottom_shadow_overflow_at_mixed_dpi_display_edge() {
+    // 1x primary display (y in [-520, 560] in scene coords) above a 2x built-in
+    // display: a bottom-edge context menu's 104pt drop-shadow extends to y=662
+    // past the display edge at y=560. Clipping must trim only the overflowing
+    // shadow while preserving the menu's x, y, and width.
+    let bounds = zgx::scene::Rect::new(58., 229., 400., 433.);
+    let clip = zgx::scene::Rect::new(0., -520., 1920., 1080.);
+    let clipped = zgx_desktop::clip_popup_bounds(bounds, clip, 1.0);
+    assert_eq!(clipped, zgx::scene::Rect::new(58., 229., 400., 331.));
+    assert!(clipped.y + clipped.height <= clip.y + clip.height);
+}
+
+#[test]
+fn popup_clip_trims_popover_top_shadow_below_menu_bar() {
+    // Normal-level popover near the top of a display with a 30pt menu bar.
+    let bounds = zgx::scene::Rect::new(100., -40., 360., 300.);
+    let clip = zgx::scene::Rect::new(0., 0., 1920., 1050.);
+    let clipped = zgx_desktop::clip_popup_bounds(bounds, clip, 1.0);
+    assert_eq!(clipped, zgx::scene::Rect::new(100., 0., 360., 260.));
+    assert!(clipped.y >= clip.y);
+}
+
+#[test]
+fn popup_clip_survives_outward_device_pixel_rounding_at_fractional_zoom() {
+    // Mirrors `GpuRenderer::set_plane_rect`'s outward pixel rounding:
+    // left = floor(x * scale), top = floor(y * scale),
+    // right = ceil((x + w) * scale), bottom = ceil((y + h) * scale).
+    for scale in [0.9_f32, 1.1, 1.25, 1.3333, 1.5, 1.75, 2.2, 2.5] {
+        let clip = zgx::scene::Rect::new(-17.3, -41.7, 1920. / scale, 1080. / scale);
+        let bounds = zgx::scene::Rect::new(
+            clip.x - 45.2,
+            clip.y + clip.height - 150.4,
+            400.3,
+            260.8,
+        );
+        let clipped = zgx_desktop::clip_popup_bounds(bounds, clip, scale);
+        let plane_left = (clipped.x * scale).floor() / scale;
+        let plane_top = (clipped.y * scale).floor() / scale;
+        let plane_right = ((clipped.x + clipped.width) * scale).ceil() / scale;
+        let plane_bottom = ((clipped.y + clipped.height) * scale).ceil() / scale;
+        assert!(plane_left >= clip.x - 1e-4, "scale={scale}: left {plane_left} < {}", clip.x);
+        assert!(plane_top >= clip.y - 1e-4, "scale={scale}: top {plane_top} < {}", clip.y);
+        assert!(
+            plane_right <= clip.x + clip.width + 1e-4,
+            "scale={scale}: right {plane_right} > {}",
+            clip.x + clip.width
+        );
+        assert!(
+            plane_bottom <= clip.y + clip.height + 1e-4,
+            "scale={scale}: bottom {plane_bottom} > {}",
+            clip.y + clip.height
+        );
+    }
+}
+
+#[test]
+fn popup_clip_falls_back_when_disjoint_or_invalid() {
+    let bounds = zgx::scene::Rect::new(50., 50., 200., 100.);
+    let disjoint = zgx::scene::Rect::new(500., 500., 300., 300.);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, disjoint, 1.0), bounds);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, zgx::scene::Rect::new(0., 0., 0., 100.), 1.0), bounds);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, zgx::scene::Rect::new(0., 0., 100., 100.), 0.0), bounds);
+    assert_eq!(zgx_desktop::clip_popup_bounds(bounds, zgx::scene::Rect::new(0., 0., 100., 100.), f32::NAN), bounds);
+}
+

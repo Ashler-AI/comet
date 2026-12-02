@@ -193,11 +193,14 @@ accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a
 accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a" }
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a" }
 
-# Crew (docs/crew/zgx-thin-port.md, "Crew's look"): zgx's text crate with
-# every macOS glyph drawn by Core Text, as Crew's desktop drew them
-# (vendor/zgx-text/CREW.md).
+# Crew (docs/crew/zgx-thin-port.md):
+# - zgx-text: every macOS glyph drawn by Core Text (vendor/zgx-text/CREW.md).
+# - zgx-desktop: clip macOS popup shadow bounds to the target screen so
+#   WindowServer doesn't relocate/revert panels across mixed-DPI displays
+#   (vendor/zgx-desktop/CREW.md).
 [patch."https://github.com/zeronsh/zgx"]
 zgx-text = { path = "vendor/zgx-text" }
+zgx-desktop = { path = "vendor/zgx-desktop" }
 
 # zgx is slow unoptimized (its own setting): optimize dependencies, keep
 # this crate quick to build.
