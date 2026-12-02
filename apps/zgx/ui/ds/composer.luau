@@ -374,6 +374,9 @@ end
 local NARROW = 480
 -- Dictation's limit, and when its clock warns.
 local VOICE_LIMIT, VOICE_WARN = 60, 10
+-- Single-select questions auto-advance/auto-submit after this beat so the
+-- chosen ring reads before the card moves on (matches Zeron's composer.rs).
+local AUTO_ADVANCE_MS = 220
 
 local function read<T>(v: T | () -> T): T
 	return if type(v) == "function" then (v :: () -> T)() else v :: T
@@ -1218,7 +1221,31 @@ return ui.component(function(props: Props): Node
 	local function can_answer(): boolean
 		return picked() > 0 or has_text()
 	end
+	local advance_stop: (() -> ())? = nil
+	local function cancel_auto_advance()
+		if advance_stop then
+			advance_stop()
+			advance_stop = nil
+		end
+	end
+	ui.on_cleanup(cancel_auto_advance)
+	local function question_key(q: ask.Question?): string?
+		if not q then
+			return nil
+		end
+		local k = if props.draft_key then props.draft_key() else ""
+		return `{tostring(k or "")}:{q.text}:{q.page or 1}:{q.pages or 1}:{if q.multi then 1 else 0}`
+	end
+	ui.effect(function()
+		local _ = question_key(question())
+		cancel_auto_advance()
+	end)
+	ui.effect(function()
+		local _ = value:get()
+		cancel_auto_advance()
+	end)
 	local function answer()
+		cancel_auto_advance()
 		local q = question()
 		if not q or not can_answer() then
 			return
@@ -1235,6 +1262,38 @@ return ui.component(function(props: Props): Node
 			props.on_answer({ values = values, text = value:peek() })
 		end
 		value:set("")
+	end
+	local function back_question()
+		cancel_auto_advance()
+		if props.on_back then
+			props.on_back()
+		end
+	end
+	local function close_question()
+		cancel_auto_advance()
+		if props.on_close_question then
+			props.on_close_question()
+		end
+	end
+	local function pick_option(option_value: string)
+		local q = if props.question then props.question:peek() else nil
+		if not q then
+			return
+		end
+		cancel_auto_advance()
+		if props.on_pick then
+			props.on_pick(option_value)
+		end
+		if not q.multi and props.on_answer then
+			local expected = question_key(q)
+			advance_stop = ui.after(AUTO_ADVANCE_MS, function()
+				advance_stop = nil
+				local current = if props.question then props.question:peek() else nil
+				if current and not current.multi and question_key(current) == expected then
+					answer()
+				end
+			end)
+		end
 	end
 	local function send()
 		if spoken and spoken.before_send() then
@@ -1689,7 +1748,7 @@ return ui.component(function(props: Props): Node
 			ui.show(function()
 				local q = question()
 				return q ~= nil and (q.page or 1) > 1
-			end, Button { locale.t("ds.composer.back"), size = "sm", tone = "ghost", on_click = props.on_back }),
+			end, Button { locale.t("ds.composer.back"), size = "sm", tone = "ghost", on_click = if props.on_back then back_question else nil }),
 			ui.show(function()
 				return question() ~= nil
 			end, Button {
@@ -1950,8 +2009,8 @@ return ui.component(function(props: Props): Node
 				return ask.Question {
 					question = q,
 					chosen = props.chosen or ui.use_state({} :: { [string]: boolean }),
-					on_pick = props.on_pick,
-					on_close = props.on_close_question,
+					on_pick = if props.on_pick then pick_option else nil,
+					on_close = if props.on_close_question then close_question else nil,
 					closes_on_escape = function()
 						return (q.page or 1) <= 1 and not can_answer()
 					end,
@@ -2219,8 +2278,14 @@ return ui.component(function(props: Props): Node
 						spoken.on_caret()
 					end
 					else m.on_caret,
-				on_change = if spoken then spoken.on_change else nil,
+				on_change = function()
+					cancel_auto_advance()
+					if spoken and spoken.on_change then
+						spoken.on_change()
+					end
+				end,
 				on_focus = function()
+					cancel_auto_advance()
 					m.on_focus(true)
 					if spoken and spoken.on_focus then
 						spoken.on_focus()
@@ -2267,15 +2332,16 @@ return ui.component(function(props: Props): Node
 						if d and not has_text() and not e.cmd and not e.ctrl and not e.alt then
 							local o = q.options[tonumber(d) :: number]
 							if o and props.on_pick then
-								props.on_pick(o.value)
+								pick_option(o.value)
 							end
 							return true
 						end
 						if e.key == "Escape" then
+							cancel_auto_advance()
 							if (q.page or 1) > 1 and props.on_back then
-								props.on_back()
+								back_question()
 							elseif not can_answer() and props.on_close_question then
-								props.on_close_question()
+								close_question()
 							end
 							return true
 						end

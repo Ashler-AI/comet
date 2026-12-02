@@ -540,8 +540,35 @@ stub.approve = function(id: string, request: string, scope: string)
 end
 stub.deny = function(id: string, request: string)
 	note(`deny:{id}:{request}`)
+	publish(id, { ask = ui.null })
 end
-stub.answer = function() end
+stub.answer = function(id: string, request: string, answer: any)
+	local values = if answer and answer.values then table.concat(answer.values, ",") else ""
+	local text = if answer and answer.text then answer.text else ""
+	note(`answer:{id}:{request}:{values}:{text}`)
+	local current = META[id] and META[id].ask
+	local q = if type(current) == "table" and current.kind == "question" then current.question else nil
+	if q and (q.page or 1) == 1 and (q.pages or 1) == 2 then
+		publish(id, {
+			ask = {
+				request = request,
+				kind = "question",
+				question = {
+					header = "Question",
+					text = "And which reviewer?",
+					page = 2,
+					pages = 2,
+					options = {
+						{ value = "ada", label = "Ada", detail = "Knows the render loop." },
+						{ value = "alan", label = "Alan", detail = "Knows the host." },
+					},
+				},
+			},
+		})
+	else
+		publish(id, { ask = ui.null })
+	end
+end
 -- A queued message sent on (steered in): noted; `steer_fails` makes the
 -- next one not go.
 local STEER_FAILS = ui.state("fixture_steer_fails", false)
@@ -1039,6 +1066,53 @@ stub.question_back = function(id: string, request: string): any
 	end
 	return settled({ "fix" })
 end
+ui.command {
+	id = "ask_question_multi_page",
+	title = "The agent asks a two-page question",
+	run = function()
+		if opened then
+			publish(opened, {
+				ask = {
+					request = "q_pages",
+					kind = "question",
+					question = {
+						header = "Question",
+						text = "Which branch should the fix go on?",
+						page = 1,
+						pages = 2,
+						options = {
+							{ value = "main", label = "main", detail = "Straight onto the default branch." },
+							{ value = "fix", label = "A new branch", detail = "fix/render-loop, opened as a PR." },
+						},
+					},
+				},
+			})
+		end
+	end,
+}
+ui.command {
+	id = "ask_question_multi_select",
+	title = "The agent asks a multi-select question",
+	run = function()
+		if opened then
+			publish(opened, {
+				ask = {
+					request = "q_multi",
+					kind = "question",
+					question = {
+						header = "Question",
+						text = "Which checks should run?",
+						multi = true,
+						options = {
+							{ value = "lint", label = "Lint", detail = "Run static checks." },
+							{ value = "tests", label = "Tests", detail = "Run the test suite." },
+						},
+					},
+				},
+			})
+		end
+	end,
+}
 
 -- The registry icons the app has heard of (src/agents.rs `agent_icons`):
 -- Factory Droid's, as the registry draws it.

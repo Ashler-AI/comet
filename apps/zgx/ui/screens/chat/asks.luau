@@ -195,6 +195,7 @@ function M.bind(b: Bind): { [string]: any }
 		on_answer = function(answer: any)
 			local id, a = b.id(), ask:peek()
 			if id and a then
+				b.chosen:set({})
 				store.answer(id, a.request, answer)
 			end
 		end,
