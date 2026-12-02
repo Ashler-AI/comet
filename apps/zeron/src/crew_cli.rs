@@ -111,12 +111,17 @@ fn apply_with_env(
         {
             return Err("COMET_DATA_DIR names another data dir than the command line".into());
         }
+        // The data dir's own crew-runtime.json may name the sandbox region whose Edge
+        // is this one (a devbox's does): the command line restates the authority,
+        // checked equal above, and says nothing of the region.
+        let region = config.scaffold.as_ref().and_then(|saved| saved.sandbox_region.clone());
         config.edge_url = edge.clone();
         config.edge_token = None;
         config.workos_client_id = None;
         config.org_id = None;
         let mut scaffold = ScaffoldConfig::new(control, &edge, project);
         scaffold.deployment_id = deployment;
+        scaffold.sandbox_region = region;
         config.scaffold = Some(scaffold);
     }
     match &launch.device_bootstrap_file {
@@ -421,6 +426,29 @@ mod tests {
         let mut with_file = config(&data);
         with_file.scaffold = Some(ScaffoldConfig::new("https://other.example", "https://edge.example", "p"));
         assert!(apply_with_env(&mut with_file, &runner(&data), |_| None).is_err());
+    }
+
+    /// Failure mode: a devbox, launched with its authority on the command line,
+    /// drops the sandbox region its own crew-runtime.json names, so its Cloud
+    /// chats land in whatever region Scaffold defaults to, not the one whose
+    /// Edge this is.
+    #[test]
+    fn a_devbox_keeps_the_sandbox_region_its_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("crew-data");
+        let mut resolved = config(&data);
+        let mut file = ScaffoldConfig::new(
+            "https://scaffold-staging.internal.ashler.com",
+            "https://crew-zgx-edge-staging.cgoggins.workers.dev",
+            "ashler-staging",
+        );
+        file.deployment_id = Some("ashler-staging".into());
+        file.sandbox_region = Some("harness".into());
+        resolved.scaffold = Some(file);
+        apply_with_env(&mut resolved, &runner(&data), |_| None).unwrap();
+        assert_eq!(resolved.scaffold.unwrap().sandbox_region.as_deref(), Some("harness"));
+        // With no file, the command line names no region.
+        assert_eq!(resolve(&runner(&data), &[]).unwrap().scaffold.unwrap().sandbox_region, None);
     }
 
     /// The bootstrap Platform's runner hands over: the host it names, with

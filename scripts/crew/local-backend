@@ -41,9 +41,10 @@ case "$authority" in
     project="ashler-staging"
     deployment="ashler-staging"
     edge="https://crew-zgx-edge-staging.cgoggins.workers.dev"
-    # The staging harness region whose Crew Edge is this one (Platform's
-    # SCAFFOLD_CREW_REGION_EDGE_URLS): the only region the engine creates in.
-    region="harness-zgx"
+    # The staging region the engine creates its sandboxes in: Scaffold's main
+    # harness pool, whose Crew Edge is this one since 2026-12-02 (#19115; the
+    # one-pod harness-zgx lane retires).
+    region="harness"
     ;;
   *) die "unknown authority '$authority' (staging or staging-edge)" ;;
 esac
