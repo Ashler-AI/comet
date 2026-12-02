@@ -111,7 +111,8 @@ export type Project = { id: string, name: string, device: string, path: string, 
 -- shows nowhere).
 -- `cloud`: one of Cloud's (the account's, or a session's machine): never a
 -- device to pick.
-export type Device = { id: string, name: string, platform: string, here: boolean, online: boolean?, seen: number?, version: string?, cloud: boolean? }
+-- (Crew: `devbox`, its provider when it's a devbox this desktop can wake.)
+export type Device = { id: string, name: string, platform: string, here: boolean, online: boolean?, seen: number?, version: string?, cloud: boolean?, devbox: string? }
 export type Section = { id: string, name: string, sessions: { string }, collapsed: boolean? }
 export type Places = { pinned: { string }, sections: { Section } }
 export type Now = {
@@ -214,6 +215,12 @@ end
 
 function M.remove_device(id: string): any
 	return ui.call("sessions.remove_device", id)
+end
+
+-- Crew: start an away devbox and wait for its engine (the engine's
+-- `WakeDevice`, up to about ten minutes): a promise; its error says why not.
+function M.wake_device(id: string): any
+	return ui.call("sessions.wake_device", id)
 end
 
 -- (Settings → Projects says when it didn't go; the sidebar's editor doesn't.)

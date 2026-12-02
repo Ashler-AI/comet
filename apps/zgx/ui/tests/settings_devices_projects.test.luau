@@ -123,6 +123,28 @@ test("another device is removed after a confirm that says what stays", function(
 	expect(shows(app, PAGE, "MacBook Pro")).to_be(true)
 end)
 
+-- Crew: an away devbox wakes from its ⋯; this device and an online one never
+-- offer it.
+test("an away devbox wakes from its menu", function()
+	local app = open("Devices")
+	-- (This device's menu first: a closing menu stays in the tree a moment.)
+	menu(app, "MacBook Pro")
+	expect(app:has('role:menu >> role:button ~"Wake"')).to_be(false)
+	app:key("Escape")
+	app:frames(30)
+	menu(app, "devbox")
+	expect(app:has('role:menu >> role:button ~"Wake"')).to_be(true)
+	app:click('role:menu >> role:button ~"Wake"')
+	app:frames(30)
+	expect(said(app)).to_contain("wake_device:box")
+end)
+
+test("an online devbox offers no Wake", function()
+	local app = open("Devices", { "fixture.box_online" })
+	menu(app, "devbox")
+	expect(app:has('role:menu >> role:button ~"Wake"')).to_be(false)
+end)
+
 test("this device can't be removed, and one online says why it can't yet", function()
 	local app = open("Devices", { "fixture.box_online" })
 	menu(app, "MacBook Pro")

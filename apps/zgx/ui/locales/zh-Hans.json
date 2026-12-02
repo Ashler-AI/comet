@@ -4175,6 +4175,14 @@
     "about": {
       "updates": "通过安装新版本来更新",
       "updates_line": "在“应用程序”中安装已签名的 Crew canary 版本：之后它会自动更新。"
+    },
+    "devices": {
+      "wake": "唤醒",
+      "wake_description": "启动此开发机及其 Crew",
+      "waking": "正在唤醒 {name}…",
+      "waking_body": "启动已停止的开发机需要几分钟。",
+      "awake": "{name} 已唤醒",
+      "couldnt_wake": "无法唤醒 {name}"
     }
   }
 }

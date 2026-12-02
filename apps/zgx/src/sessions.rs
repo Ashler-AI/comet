@@ -923,6 +923,19 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             }
         }
     });
+    // Crew: start an away devbox and wait for its engine (`WakeDevice`; the
+    // engine's devbox.rs bounds it to about ten minutes): nothing once it's
+    // up, else the engine's own words for why not.
+    host.async_action("sessions.wake_device", move |id| {
+        let id = text(&id);
+        async move {
+            crate::plugins::preview::refuse("sessions.wake_device")?;
+            if id.trim().is_empty() {
+                return Err("invalid".to_string());
+            }
+            engine::get().call("WakeDevice", json!({ "deviceId": id })).await.map(|_| Value::Nil)
+        }
+    });
     // A session's Zeron conversation link (production's links.rs): its id
     // and its workspace's locator, the same hash, so either app opens it.
     host.async_action("sessions.link", move |id| {
@@ -1315,6 +1328,11 @@ impl Sessions {
                 // The Zeron it runs, as it last said (Settings → Devices).
                 if let Some(version) = d["version"].as_str().filter(|v| !v.is_empty()) {
                     fields.push(("version", Value::from(version)));
+                }
+                // Crew: a devbox (its provider), which this desktop can wake
+                // (`WakeDevice`; the engine's `devbox.rs`).
+                if let Some(provider) = d["devboxProvider"].as_str().filter(|_| d["devboxId"].as_str().is_some()) {
+                    fields.push(("devbox", Value::from(provider)));
                 }
                 Some(Value::record(fields))
             })

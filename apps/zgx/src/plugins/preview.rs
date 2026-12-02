@@ -93,6 +93,8 @@ pub const BLOCKED: &[&str] = &[
     "home.save_action",
     "sessions.delete",
     "sessions.remove_device",
+    // Crew: starts a machine.
+    "sessions.wake_device",
     "projects.clone",
     "projects.delete",
     "github.disconnect",

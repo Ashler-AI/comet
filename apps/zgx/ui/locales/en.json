@@ -4175,6 +4175,14 @@
     "about": {
       "updates": "Updated by installing a newer build",
       "updates_line": "Install a signed Crew canary in Applications: it updates itself from then on."
+    },
+    "devices": {
+      "wake": "Wake",
+      "wake_description": "Start this devbox and its Crew",
+      "waking": "Waking {name}…",
+      "waking_body": "Starting a stopped devbox takes a few minutes.",
+      "awake": "{name} is awake",
+      "couldnt_wake": "Couldn't wake {name}"
     }
   }
 }

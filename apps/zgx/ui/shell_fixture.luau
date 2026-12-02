@@ -254,7 +254,7 @@ local model = {
 	here = "mac",
 	devices = {
 		{ id = "mac", name = "MacBook Pro", platform = "macos", here = true },
-		{ id = "box", name = "devbox", platform = "linux", here = false },
+		{ id = "box", name = "devbox", platform = "linux", here = false, devbox = "boat" },
 	} :: { any },
 	projects = {
 		{ id = "atlas", name = "Atlas", device = "mac", path = "/work/atlas", git = true },
@@ -765,6 +765,11 @@ stub.remove_device = function(id: string): any
 		end
 	end
 	publish()
+	return answer(nil)
+end
+-- Crew: Settings → Devices' Wake, as the engine answers once the box is up.
+stub.wake_device = function(id: string): any
+	note(`wake_device:{id}`)
 	return answer(nil)
 end
 stub.rename_project_or_say = function(id: string, name: string): any
