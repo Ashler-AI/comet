@@ -622,6 +622,13 @@ stub.queue_edit = function(id: string, item: string): any
 	publish(id, { queue = q })
 	if item == "q2" then
 		return settled({ text = "Queued with files", attachments = QUEUED_FILES })
+	elseif item == "q3" then
+		return settled({
+			text = "Check [Image 1](zeron-image:1)",
+			attachments = {
+				{ path = "/host/uploads/92a7aa9f-Image_1.png", name = "Image_1.png", kind = "image", src = "assets/favicons/zgx.png", on_host = true },
+			},
+		})
 	end
 	return settled({ text = "Queued words" })
 end
@@ -644,6 +651,25 @@ ui.command {
 	run = function()
 		if opened then
 			publish(opened, { queue = { { id = "q2", text = "Queued with files" } } })
+		end
+	end,
+}
+ui.command {
+	id = "queue_with_inline_image",
+	title = "A message with an inline image waits in the queue",
+	run = function()
+		if opened then
+			publish(opened, {
+				queue = {
+					{
+						id = "q3",
+						text = "Check [Image 1](zeron-image:1)",
+						cargo = {
+							{ id = "qc1", kind = "image", name = "Image_1.png", src = "assets/favicons/zgx.png", path = "/host/uploads/92a7aa9f-Image_1.png" },
+						},
+					},
+				},
+			})
 		end
 	end,
 }
@@ -1697,6 +1723,24 @@ ui.command {
 		require("@app/screens/chat/shared").attach_files({
 			{ name = "spin.gif", path = "assets/spin.gif" },
 			{ name = "photo.heic", path = "assets/photo.heic" },
+			{ name = "zgx.png", path = "assets/favicons/zgx.png" },
+		})
+	end,
+}
+ui.command {
+	id = "attach_one_file",
+	title = "Attach one unchipped file",
+	run = function()
+		require("@app/screens/chat/shared").attach_files({
+			{ name = "notes.md", path = "/tmp/zeron-drop/notes.md" },
+		})
+	end,
+}
+ui.command {
+	id = "attach_one_image",
+	title = "Attach one unchipped image",
+	run = function()
+		require("@app/screens/chat/shared").attach_files({
 			{ name = "zgx.png", path = "assets/favicons/zgx.png" },
 		})
 	end,

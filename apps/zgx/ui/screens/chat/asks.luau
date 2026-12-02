@@ -31,11 +31,14 @@ export type Edits = {
 	id: () -> string?,
 	text: State<string>,
 	atoms: State<{ any }>?,
-	editing: State<{ item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }? }?>,
+	editing: State<{ item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }?, aside_meta: any? }?>,
 	focus: () -> (),
 	say: (tone: string, key: string) -> (),
 	cargo: (() -> { any })?,
 	set_cargo: (({ any }) -> ())?,
+	displace_meta: (() -> any)?,
+	restore_meta: ((saved: any) -> ())?,
+	seed_meta: ((list: { any }) -> ())?,
 }
 
 local chips = 0
@@ -65,18 +68,22 @@ function M.queue_edits(e: Edits): { [string]: any }
 			return
 		end
 		local raw_words = e.text:peek()
-		local words = if e.atoms then ComposerAtoms.encode(raw_words, ComposerAtoms.live(e.atoms)) else raw_words
+		local current_cargo = if e.cargo then e.cargo() else {}
+		local words = Carried.settle(if e.atoms then ComposerAtoms.encode(raw_words, ComposerAtoms.live(e.atoms)) else raw_words, current_cargo)
 		-- The files it carries now: its chips, as edited.
-		local files = if e.cargo then Carried.pack(e.cargo(), "", "").attachments else nil
+		local files = if e.cargo then Carried.pack(current_cargo, "", "").attachments else nil
 		ui.batch(function()
 			e.editing:set(nil)
+			if e.restore_meta then
+				e.restore_meta(now.aside_meta)
+			end
+			if e.set_cargo and now.aside_cargo then
+				e.set_cargo(now.aside_cargo)
+			end
 			if e.atoms then
 				ComposerAtoms.apply(e.text, e.atoms, now.aside, now.aside_atoms or {})
 			else
 				e.text:set(now.aside)
-			end
-			if e.set_cargo and now.aside_cargo then
-				e.set_cargo(now.aside_cargo)
 			end
 		end)
 		store.queue_finish(id, now.item, action, if action == "commit" then words else nil, if action == "commit" then files else nil):after(function() end, function(err: any)
@@ -92,19 +99,31 @@ function M.queue_edits(e: Edits): { [string]: any }
 				return
 			end
 			store.queue_edit(id, item):after(function(got: any)
+				local raw_text = if got then got.text else ""
+				local restored_cargo = chips_of(if got then got.attachments else nil)
+				local decoded_text, decoded_atoms = raw_text, {} :: { any }
+				if e.atoms then
+					decoded_text, decoded_atoms = ComposerAtoms.decode_mentions(raw_text, restored_cargo, Carried.chip_spec)
+				end
 				ui.batch(function()
+					local aside_meta = if e.displace_meta then e.displace_meta() else nil
 					e.editing:set {
 						item = item,
 						aside = e.text:peek(),
 						aside_cargo = if e.cargo then e.cargo() else nil,
 						aside_atoms = if e.atoms then ComposerAtoms.live(e.atoms) else nil,
+						aside_meta = aside_meta,
 					}
-					e.text:set(if got then got.text else "")
-					if e.atoms then
-						e.atoms:set({})
+					if e.seed_meta then
+						e.seed_meta(restored_cargo)
 					end
 					if e.set_cargo then
-						e.set_cargo(chips_of(if got then got.attachments else nil))
+						e.set_cargo(restored_cargo)
+					end
+					if e.atoms then
+						ComposerAtoms.apply(e.text, e.atoms, decoded_text, decoded_atoms)
+					else
+						e.text:set(decoded_text)
 					end
 				end)
 				e.focus()

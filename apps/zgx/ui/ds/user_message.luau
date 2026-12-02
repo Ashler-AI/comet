@@ -22,6 +22,7 @@ local Mark = require("@self/mark")
 local Lightbox = require("@self/lightbox")
 local ReplyPicture = require("@self/reply_picture")
 local Markdown = require("@self/markdown")
+local AttachmentMentions = require("@self/attachment_mentions")
 local FadeText = require("@self/fade_text")
 local locale = require("@self/locale")
 
@@ -295,6 +296,8 @@ return ui.component(function(props: Props): Node
 		unnamed += 1
 	end
 	local group = `message:{id or `unnamed{unnamed}`}`
+	local mentions = AttachmentMentions.mentions(props.text)
+	local mention_targets: { [string]: number } = {}
 	local shown = 0
 	for _, a in props.attachments or {} do
 		if a.kind == "image" and a.src and a.src ~= "" then
@@ -303,26 +306,73 @@ return ui.component(function(props: Props): Node
 			local function from(): (string, boolean)
 				return source(n, a)
 			end
-			local shot = a.appshot
-			if shot then
-				-- An Appshot: its picture over "{App} · Appshot" and the
-				-- window's title (the shipping app's card).
-				table.insert(attachments, ui.column {
-					w = "$zeron.prose.thumb.w",
-					gap = "$zeron.space.hair",
-					shrink = 0,
-					label = locale.t("ds.user_message.appshot_label", { app = shot.app, title = shot.title or shot.app }),
-					thumb(a, from, group, images, shown, pictures),
-					ui.text { locale.t("ds.user_message.appshot", { app = shot.app }), literal = true, truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" },
-					ui.text { shot.title or shot.app, literal = true, truncate = true, text_size = "$font.size.sm", color = "$text.secondary" },
-				})
+			local matched = false
+			if a.appshot == nil and #mentions > 0 then
+				for _, m in mentions do
+					local hits = (type(a.name) == "string" and AttachmentMentions.names(m, a.name))
+						or AttachmentMentions.names(m, a.src :: string)
+					if hits then
+						matched = true
+						local target = (if m.image then AttachmentMentions.IMAGE else AttachmentMentions.FILE) .. tostring(m.index)
+						if mention_targets[target] == nil then
+							mention_targets[target] = n
+						end
+					end
+				end
+			end
+			if matched then
+				-- Chipped inline: keep remote fetch warm for lightbox click while hiding the top thumbnail.
+				if pictures then
+					ui.effect(function()
+						local src, own = from()
+						if not own then
+							pictures.fetch(src)
+						end
+					end)
+				end
 			else
-				table.insert(attachments, thumb(a, from, group, images, shown, pictures))
+				local shot = a.appshot
+				if shot then
+					-- An Appshot: its picture over "{App} · Appshot" and the
+					-- window's title (the shipping app's card).
+					table.insert(attachments, ui.column {
+						w = "$zeron.prose.thumb.w",
+						gap = "$zeron.space.hair",
+						shrink = 0,
+						label = locale.t("ds.user_message.appshot_label", { app = shot.app, title = shot.title or shot.app }),
+						thumb(a, from, group, images, shown, pictures),
+						ui.text { locale.t("ds.user_message.appshot", { app = shot.app }), literal = true, truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" },
+						ui.text { shot.title or shot.app, literal = true, truncate = true, text_size = "$font.size.sm", color = "$text.secondary" },
+					})
+				else
+					table.insert(attachments, thumb(a, from, group, images, shown, pictures))
+				end
 			end
 		else
-			table.insert(attachments, chip(a, props.open))
+			local matched = false
+			if a.kind == "file" and a.icon == nil and #mentions > 0 and type(a.name) == "string" then
+				for _, m in mentions do
+					if AttachmentMentions.names(m, a.name) then
+						matched = true
+						break
+					end
+				end
+			end
+			if not matched then
+				table.insert(attachments, chip(a, props.open))
+			end
 		end
 	end
+	local open_attachment = if next(mention_targets) ~= nil
+		then function(target: string, _label: string): boolean
+			local idx = mention_targets[target]
+			if idx then
+				Lightbox.open(images(), idx, group)
+				return true
+			end
+			return false
+		end
+		else nil
 	return ui.column {
 		w_full = true,
 		items = "end",
@@ -360,7 +410,7 @@ return ui.component(function(props: Props): Node
 					ref = body,
 					w_full = true,
 					shrink = 0,
-					Markdown { text = props.text, breaks = true, open = props.open, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
+					Markdown { text = props.text, breaks = true, open = props.open, open_attachment = open_attachment, link_menu = props.link_menu, find = props.find, attached = attached_by_name(props.attachments) },
 				},
 			},
 			-- The way to open it: a plain link under the text, at its left

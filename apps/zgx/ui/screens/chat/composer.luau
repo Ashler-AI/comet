@@ -881,7 +881,7 @@ local function Composer(): Node
 
 	-- A queued message being edited in the composer: which, and the draft
 	-- it set aside (put back when the edit ends).
-	local editing = ui.state("chat_editing", nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }? }?)
+	local editing = ui.state("chat_editing", nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }?, aside_meta: any? }?)
 	local edits = Asks.queue_edits {
 		id = function(): string?
 			return session_id:peek()
@@ -900,6 +900,15 @@ local function Composer(): Node
 		end,
 		set_cargo = function(list: { any })
 			shared.cargo:set(list)
+		end,
+		displace_meta = function(): any
+			return shared.displace_draft_meta(session_id:peek())
+		end,
+		restore_meta = function(saved: any)
+			shared.restore_draft_meta(session_id:peek(), saved)
+		end,
+		seed_meta = function(list: { any })
+			shared.seed_mention_seq(session_id:peek(), list)
 		end,
 	}
 	local end_edit = edits.finish
@@ -1032,11 +1041,13 @@ local function Composer(): Node
 					end
 				end, function(e: any)
 					own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
-					if shared.text:peek() == "" then
-						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
-					end
-					-- Its files too, before any added since.
-					shared.restore_cargo_of(id, carried)
+					ui.batch(function()
+						-- Its files too, before any added since.
+						shared.restore_cargo_of(id, carried)
+						if shared.text:peek() == "" then
+							ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+						end
+					end)
 				end)
 			end
 			-- Its machine can't take it yet: kept, in the queue, till it can.
@@ -1117,9 +1128,12 @@ local function Composer(): Node
 		-- (`why`: what to say instead, a Cloud chat's reason in words.)
 		local failed = function(why: string?)
 			own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
-			if shared.text:peek() == "" then
-				ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
-			end
+			ui.batch(function()
+				shared.restore_cargo_of("", carried)
+				if shared.text:peek() == "" then
+					ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+				end
+			end)
 		end
 		-- On Cloud, as the shipping app starts one: the chat opens at once
 		-- under the id it's made with, your message in it, sending, and its
@@ -1439,11 +1453,12 @@ local function Composer(): Node
 			reach_default = cloud.reach,
 			cargo = shared.cargo,
 			on_remove_cargo = shared.remove_cargo,
+			on_reconcile_atoms = shared.reconcile_atoms,
 			cargo_chip = Carried.chip_spec,
 			on_attach = function()
 				ui.open_files({ title = ui.t("chat.composer.attach_files"):get(), multiple = true }):after(function(files: any)
 					if files and #files > 0 then
-						shared.attach_files(files)
+						shared.attach_inline_files(files)
 					end
 				end, function() end)
 			end,
