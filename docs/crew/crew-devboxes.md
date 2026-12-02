@@ -98,9 +98,13 @@ runtime).
 - A new Claude Code chat on each box answered through the canary (17:32Z). At the end of each
   turn, the engine's renewal moved both boxes' Boat stop time to an hour later (`archiveAfter`
   18:32:41Z).
-- Still to do: the Mac's refresh with the fixed engine, which needs the canary restarted onto
-  `crew-zgx-canary-20261202-2` or later. It puts the three chats back on the Mac
-  (`14d29ffb`, `fc7c95ef`, `f2b985be`).
+- The Mac, repaired: with the owner's OK, the canary was restarted onto
+  `crew-zgx-canary-20261202-2` at 17:46Z. The app was quit and relaunched; its check 2 s after
+  launch staged the release, and quitting again installed it. Then `StopEngine` from a detached
+  watchdog; the app started the new engine 3 s later. The refresh with the rule ran at 18:17Z:
+  0 chats new, 12 refreshed, 1 deferred (open), 0 errors. The three chats are back on the Mac,
+  their saved sessions in the canary's home. A census over `WatchChats` finds no unarchived chat
+  made before the cutoff on any device but the canary's own three.
 
 ## Open
 
