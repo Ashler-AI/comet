@@ -6,7 +6,7 @@
 #   <out>/comet-<version>-linux-x86_64.tar.gz
 #     comet-<version>-linux-x86_64/
 #       comet                    this branch's `zeron`, the engine linked in
-#       crew-web/                Crew main's apps/web: exactly the files its
+#       crew-web/                this commit's apps/web: exactly the files its
 #                                contract.json lists (`assets`)
 #       crew-web-contract.json   crew-web/contract.json again (crew.native.web.v1)
 #   <out>/scaffold-manifest.json
@@ -25,7 +25,8 @@
 #
 # <version> is the workspace's with a `-zgx.<n>` suffix: 0.3.9-zgx.1.
 #
-#   CREW_WEB_REF=origin/main        where crew-web comes from (`git archive`)
+#   CREW_WEB_REF=HEAD               where crew-web comes from (`git archive`); the
+#                                   commit being packaged, so it matches the engine
 #   CREW_ZGX_PACKAGE_DIR=<path>     <out>; default <target>/package-crew-zgx-linux
 #   CREW_ZGX_TARGET_DIR=<path>      the build's target dir; default <worktree>/target
 set -euo pipefail
@@ -50,7 +51,7 @@ workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p
 
 target="${CREW_ZGX_TARGET_DIR:-$root/target}"
 out="${CREW_ZGX_PACKAGE_DIR:-$target/package-crew-zgx-linux}"
-web_ref="${CREW_WEB_REF:-origin/main}"
+web_ref="${CREW_WEB_REF:-HEAD}"
 name="comet-$version-linux-x86_64"
 archive="$out/$name.tar.gz"
 manifest="$out/scaffold-manifest.json"
@@ -74,11 +75,11 @@ if $linux_x86_64; then
   "$binary" headless --help >/dev/null || die "$binary headless --help failed"
 fi
 
-# Crew main's browser viewport, exactly its files, from this repository.
+# Crew's browser viewport (apps/web), exactly its files, from this repository.
 web="$(mktemp -d)"
 stage_root="$(mktemp -d)"
 trap 'rm -rf "$web" "$stage_root"' EXIT
-web_commit="$(git -C "$root" rev-parse --verify "$web_ref^{commit}")" || die "no $web_ref here (git fetch origin main)"
+web_commit="$(git -C "$root" rev-parse --verify "$web_ref^{commit}")" || die "no $web_ref here"
 git -C "$root" archive "$web_commit" apps/web | tar -x -C "$web"
 
 stage="$stage_root/$name"

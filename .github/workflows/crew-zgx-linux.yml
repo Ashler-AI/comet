@@ -43,9 +43,7 @@ jobs:
             exit 1
           fi
           echo "CREW_ZGX_LINUX_VERSION=$version" >> "$GITHUB_ENV"
-      # crew-web is Crew main's apps/web (git archive origin/main apps/web).
-      - name: Fetch Crew main for its browser viewport
-        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+      # crew-web is this commit's apps/web (scripts/crew/package-linux-sandbox).
       # As Crew's release.yml linux job installs them.
       - name: Install native build dependencies
         run: |
