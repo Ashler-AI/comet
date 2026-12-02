@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use zgx::input::{InputEvent, PointerButton};
-use zgx_script::{ScriptHost, testing::TestApp};
+use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 fn ui_dir() -> PathBuf {
     std::env::var_os("ZERON_ZGX_TEST_UI")
@@ -48,6 +48,17 @@ fn has(app: &mut TestApp, target: &str) -> bool {
     app.find(target).is_some()
 }
 
+fn cargo_len(app: &TestApp) -> usize {
+    app.host
+        .states()
+        .into_iter()
+        .find_map(|(key, value)| match value {
+            Value::List(items) if key == "chat.composer.cargo" => Some(items.len()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 /// The draft, as the message box holds it.
 fn draft(app: &mut TestApp) -> String {
     let tree = app.tree();
@@ -70,11 +81,12 @@ fn files_over_the_transcript_dim_the_chat_and_a_drop_attaches_them() {
     app.ui.dispatch(InputEvent::FilesDrop { x, y, paths: vec![path].into() });
     app.frames(10);
     assert!(!dimmed(&mut app), "a drop takes the overlay away");
+    assert_eq!(cargo_len(&app), 1, "dropped file attaches to cargo");
     assert!(
-        has(&mut app, r#"#chat-composer >> role:button "notes.md""#),
-        "the file is a chip on the composer, as a drop on it makes"
+        !has(&mut app, r#"#chat-composer >> role:button "notes.md""#),
+        "inline-chipped file should not duplicate as a cargo strip button"
     );
-    assert_eq!(draft(&mut app), "notes.md ", "dropped file also inserts an inline chip in the draft");
+    assert_eq!(draft(&mut app), "notes.md ", "dropped file inserts an inline chip in the draft");
 }
 
 #[test]
@@ -120,8 +132,12 @@ fn the_files_panes_files_dropped_on_the_transcript_attach_as_chips() {
         assert!(has(app, r#"#chat-drop >> ~"Drop to attach""#), "the same words as for files from outside");
     });
     assert!(!dimmed(&mut app));
-    assert!(has(&mut app, r#"#chat-composer >> role:button ~"lib.rs""#), "the file is a chip on the composer");
-    assert_eq!(draft(&mut app), "lib.rs ", "dropped file also inserts an inline chip in the draft");
+    assert_eq!(cargo_len(&app), 1, "dropped project file attaches to cargo");
+    assert!(
+        !has(&mut app, r#"#chat-composer >> role:button ~"lib.rs""#),
+        "inline-chipped project file should not duplicate as a cargo strip button"
+    );
+    assert_eq!(draft(&mut app), "lib.rs ", "dropped project file inserts an inline chip in the draft");
 }
 
 #[test]
@@ -151,6 +167,7 @@ fn files_dropped_on_a_new_chats_page_attach_to_its_composer() {
     app.ui.dispatch(InputEvent::FilesDrop { x, y, paths: vec![path].into() });
     app.frames(10);
     assert!(!dimmed(&mut app));
-    assert!(has(&mut app, r#"#chat-composer >> role:button "plan.pdf""#));
-    assert_eq!(draft(&mut app), "plan.pdf ", "dropped file on new chat also inserts an inline chip");
+    assert_eq!(cargo_len(&app), 1, "dropped file on new chat attaches to cargo");
+    assert!(!has(&mut app, r#"#chat-composer >> role:button "plan.pdf""#));
+    assert_eq!(draft(&mut app), "plan.pdf ", "dropped file on new chat inserts an inline chip");
 }

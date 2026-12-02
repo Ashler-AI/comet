@@ -227,9 +227,11 @@ export type Props = {
 	on_retry_cargo: ((id: string) -> ())?,
 	on_open_cargo: ((id: string) -> ())?,
 	-- Inline atomic chips in the draft (mentions, commands, skills, dragged
-	-- cargo attachments), and how a cargo chip becomes an inline chip on drag.
+	-- cargo attachments), how a cargo chip becomes an inline chip on drag,
+	-- and reconciliation when inline chips are added/removed via edit/undo/redo.
 	atoms: State<{ ComposerAtoms.AtomEntry }>?,
 	cargo_chip: ((item: cargo.Item) -> ComposerAtoms.ChipSpec?)?,
+	on_reconcile_atoms: ((atoms: { ComposerAtoms.AtomEntry }) -> ())?,
 	-- Text pasted in: true takes it (the caller made a chip of it).
 	on_paste_text: ((text: string) -> boolean)?,
 	-- A paste with no text (a picture on the clipboard): the caller's to
@@ -1206,6 +1208,74 @@ return ui.component(function(props: Props): Node
 	local function has_cargo(): boolean
 		return props.cargo ~= nil and #props.cargo:get() > 0
 	end
+	local visible_cargo: State<{ cargo.Item }>? = if props.cargo then ui.use_state({} :: { cargo.Item }) else nil
+	local function sync_visible_cargo(live_atoms_override: { ComposerAtoms.AtomEntry }?)
+		if not props.cargo or not visible_cargo then
+			return
+		end
+		local all = (props.cargo :: State<{ cargo.Item }>):peek()
+		local live = live_atoms_override or (if props.atoms then props.atoms:peek() else {})
+		local chipped: { [string]: boolean } = {}
+		for _, a in live do
+			if a.data and type(a.data.cargo_id) == "string" then
+				chipped[a.data.cargo_id] = true
+			end
+		end
+		local next_list: { cargo.Item } = {}
+		for _, item in all do
+			if not ((item :: any).inline_owned == true and chipped[item.id]) then
+				table.insert(next_list, item)
+			end
+		end
+		local cur = visible_cargo:peek()
+		if #cur == #next_list then
+			local same = true
+			for i, item in next_list do
+				if cur[i] ~= item then
+					same = false
+					break
+				end
+			end
+			if same then
+				return
+			end
+		end
+		visible_cargo:set(next_list)
+	end
+	if props.cargo then
+		sync_visible_cargo(nil)
+		ui.effect(function()
+			local _ = (props.cargo :: State<{ cargo.Item }>):get()
+			sync_visible_cargo(nil)
+		end)
+	end
+	local function has_visible_cargo(): boolean
+		return visible_cargo ~= nil and #visible_cargo:get() > 0
+	end
+	local cargo_lightbox = props.cargo ~= nil and not props.on_open_cargo
+	local cargo_group: string? = nil
+	local open_image: ((string) -> ())? = nil
+	if cargo_lightbox and props.cargo then
+		lightboxes += 1
+		local g = `composer{lightboxes}`
+		cargo_group = g
+		local all_items = props.cargo :: State<{ cargo.Item }>
+		open_image = function(id: string)
+			local images: { Lightbox.Item } = {}
+			local at = nil
+			for _, c in all_items:peek() do
+				if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
+					table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
+					if c.id == id then
+						at = #images
+					end
+				end
+			end
+			if at then
+				Lightbox.open(images, at, g)
+			end
+		end
+	end
 	local function picked(): number
 		local n = 0
 		if props.chosen then
@@ -1386,7 +1456,7 @@ return ui.component(function(props: Props): Node
 			header_height = head_h_seen:get(),
 			header_gap = head_gap(),
 			expanded = read(props.expanded) == true,
-			cargo = has_cargo(),
+			cargo = has_visible_cargo(),
 			asking = asking(),
 			dictating = dictating(),
 			multiline = Draft.multiline(value),
@@ -1917,38 +1987,15 @@ return ui.component(function(props: Props): Node
 	-- chips itself), growing from the chip; ← → go through the chips' pictures.
 	-- The host mounts once stably on the composer root so adding/removing the
 	-- last attachment never tears down or re-registers the lightbox host mid-shrink.
-	local cargo_lightbox = props.cargo ~= nil and not props.on_open_cargo
 	local cargo_strip: Node? = nil
-	if props.cargo then
-		local items = props.cargo :: State<{ cargo.Item }>
-		local group: string? = nil
-		local open_image: ((string) -> ())? = nil
-		if cargo_lightbox then
-			lightboxes += 1
-			local g = `composer{lightboxes}`
-			group = g
-			open_image = function(id: string)
-				local images: { Lightbox.Item } = {}
-				local at = nil
-				for _, c in items:peek() do
-					if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
-						table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
-						if c.id == id then
-							at = #images
-						end
-					end
-				end
-				if at then
-					Lightbox.open(images, at, g)
-				end
-			end
-		end
+	if visible_cargo then
+		local group = cargo_group
 		cargo_strip = ui.show(
 			function(): boolean
 				return not asking()
 			end,
 			cargo.Strip {
-				items = items,
+				items = visible_cargo,
 				on_remove = props.on_remove_cargo,
 				on_retry = props.on_retry_cargo,
 				on_open = props.on_open_cargo or open_image,
@@ -1983,7 +2030,7 @@ return ui.component(function(props: Props): Node
 	-- unmounting mid-shrink.
 	local head: Node = ui.column {
 		on_resize = function(size: Size)
-			local v = if has_cargo() or asking() then size.h else 0
+			local v = if has_visible_cargo() or asking() then size.h else 0
 			if math.abs(head_h_seen:peek() - v) >= 0.5 then
 				head_h_seen:set(v)
 			end
@@ -2185,6 +2232,23 @@ return ui.component(function(props: Props): Node
 				atom_style = if props.atoms
 					then { bg = "$zeron.chip.bg", color = "$text.primary", padding = { 2, 7, 2.4 }, radius = 5 }
 					else nil,
+				on_atoms = if props.atoms
+					then function(change: any)
+						local added = change.added or {}
+						local removed = change.removed or {}
+						local reason = change.reason
+						if #added == 0 and #removed == 0 and reason ~= "set" then
+							return
+						end
+						local live = change.atoms or {}
+						if (reason == "edit" or reason == "undo" or reason == "redo") and props.on_reconcile_atoms then
+							props.on_reconcile_atoms(live)
+						end
+						if sync_visible_cargo then
+							sync_visible_cargo(live)
+						end
+					end
+					else nil,
 				on_atom_hover = if props.atoms
 					then function(atom: any)
 						hovered_atom = atom
@@ -2194,6 +2258,13 @@ return ui.component(function(props: Props): Node
 					then function(atom: any)
 						if atom then
 							hovered_atom = atom
+							local data = atom.data
+							if type(data) == "table" and data.kind == "image" and type(data.cargo_id) == "string" then
+								local opener = props.on_open_cargo or open_image
+								if opener then
+									opener(data.cargo_id)
+								end
+							end
 						end
 						return true
 					end

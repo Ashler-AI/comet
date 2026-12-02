@@ -78,14 +78,26 @@ fn find_atom_rect(app: &mut TestApp, field: NodeId, atom_id: u64) -> Option<Rect
     None
 }
 
-fn send_key(app: &mut TestApp, key: Key) {
+fn send_key_mods(app: &mut TestApp, key: Key, modifiers: Modifiers) {
     app.ui.dispatch(InputEvent::KeyDown {
         key,
-        modifiers: Modifiers::default(),
+        modifiers,
         repeat: false,
     });
     app.settle();
-    app.frames(4);
+    app.frames(6);
+}
+
+fn send_key(app: &mut TestApp, key: Key) {
+    send_key_mods(app, key, Modifiers::default());
+}
+
+fn undo_mods() -> Modifiers {
+    Modifiers {
+        meta: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    }
 }
 
 fn pick_mention(app: &mut TestApp, query: &str) {
@@ -813,7 +825,7 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         }
     };
 
-    // 1. Drop an OS file onto the transcript: attaches 1 item and inserts 1 inline chip.
+    // 1. Drop an OS screenshot onto the transcript: attaches 1 item and inserts inline Image 1 chip.
     let transcript = app.bounds("#transcript");
     let tx = transcript.x + transcript.width * 0.5;
     let ty = transcript.y + transcript.height * 0.3;
@@ -829,8 +841,17 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         let atoms = editor.atoms();
         assert_eq!(cargo_len(&app), 1, "expected 1 cargo item after transcript drop");
         assert_eq!(atoms.len(), 1, "expected 1 inline chip after transcript drop, text={text:?}");
-        assert_eq!(&text[atoms[0].range.clone()], "Screenshot 1.10.14 PM.png");
-        assert_eq!(text, "Screenshot 1.10.14 PM.png ");
+        assert_eq!(&text[atoms[0].range.clone()], "Image 1");
+        assert_eq!(text, "Image 1 ");
+        assert!(
+            app.find(r#"#chat-composer >> role:button ~"Image""#).is_none(),
+            "inline image should not render a duplicate cargo strip tile"
+        );
+        assert!(
+            app.bounds("#chat-composer").height < 120.0,
+            "inline image composer pill should stay compact, got {}",
+            app.bounds("#chat-composer").height
+        );
     }
 
     // 2. Drop an OS file directly onto the composer pill: attaches 1 more item and inserts 1 more chip (no double-drop!).
@@ -849,51 +870,56 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         let atoms = editor.atoms();
         assert_eq!(cargo_len(&app), 2, "expected 2 cargo items after composer drop");
         assert_eq!(atoms.len(), 2, "expected 2 inline chips after composer drop (no duplicate), text={text:?}");
-        assert_eq!(&text[atoms[0].range.clone()], "Screenshot 1.10.14 PM.png");
+        assert_eq!(&text[atoms[0].range.clone()], "Image 1");
         assert_eq!(&text[atoms[1].range.clone()], "notes.md");
-        assert_eq!(text, "Screenshot 1.10.14 PM.png notes.md ");
+        assert_eq!(text, "Image 1 notes.md ");
     }
 
-    // 3. Backspace deletes the second inline chip while keeping notes.md attached in cargo.
+    // 3. Backspace deletes the inline notes.md chip and unstages it; Cmd+Z restores both.
     send_key(&mut app, Key::Backspace);
     send_key(&mut app, Key::Backspace);
     {
         let editor = app.ui.editor_within(field).expect("editor");
         let text = editor.editor.borrow().text().into_owned();
         let atoms = editor.atoms();
-        assert_eq!(cargo_len(&app), 2, "deleting inline chip must keep file attached in cargo");
-        assert_eq!(atoms.len(), 1, "only Screenshot chip should remain, text={text:?}");
-        assert_eq!(&text[atoms[0].range.clone()], "Screenshot 1.10.14 PM.png");
+        assert_eq!(cargo_len(&app), 1, "deleting inline-owned chip must unstage it from cargo");
+        assert_eq!(atoms.len(), 1, "only Image 1 chip should remain, text={text:?}");
+        assert_eq!(&text[atoms[0].range.clone()], "Image 1");
+    }
+    send_key_mods(&mut app, Key::Character("z".into()), undo_mods());
+    if app.ui.editor_within(field).expect("editor").atoms().len() < 2 {
+        send_key_mods(&mut app, Key::Character("z".into()), undo_mods());
+    }
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        let text = editor.editor.borrow().text().into_owned();
+        let atoms = editor.atoms();
+        assert_eq!(atoms.len(), 2, "undo should restore notes.md chip, text={text:?}");
+        assert_eq!(cargo_len(&app), 2, "undo should re-stage notes.md in cargo");
+        assert_eq!(&text[atoms[1].range.clone()], "notes.md");
     }
 
     // 4. Drag a project file from the Files pane onto the transcript: attaches and inserts chip.
     let from_node = app.bounds("#fixture-drag-files");
     let from = (from_node.x + from_node.width * 0.5, from_node.y + from_node.height * 0.5);
-    drag(&mut app, from, (tx, ty));
+    let tx_now = app.bounds("#transcript");
+    let drop_to = (tx_now.x + tx_now.width * 0.5, tx_now.y + tx_now.height * 0.3);
+    drag(&mut app, from, drop_to);
+    assert_eq!(app.error(), None, "drag of project file errored");
     {
         let editor = app.ui.editor_within(field).expect("editor");
         let text = editor.editor.borrow().text().into_owned();
         let atoms = editor.atoms();
-        assert_eq!(cargo_len(&app), 3, "expected 3 cargo items after project file drop");
-        assert_eq!(atoms.len(), 2, "expected 2 inline chips after project file drop, text={text:?}");
-        assert_eq!(&text[atoms[1].range.clone()], "lib.rs");
+        assert_eq!(cargo_len(&app), 3, "expected 3 cargo items after project file drop, text={text:?}");
+        assert_eq!(atoms.len(), 3, "expected 3 inline chips after project file drop, text={text:?}");
+        assert_eq!(&text[atoms[2].range.clone()], "lib.rs");
+        assert!(
+            app.find(r#"#chat-composer >> role:button ~"lib.rs""#).is_none(),
+            "inline project file should not render a duplicate cargo strip tile"
+        );
     }
 
-    // 5. Removing Screenshot from cargo deletes its auto-inserted inline chip too.
-    app.hover(r#"role:button "Screenshot 1.10.14 PM.png""#);
-    app.frames(10);
-    app.click(r#"role:button "Remove Screenshot 1.10.14 PM.png""#);
-    app.frames(15);
-    {
-        let editor = app.ui.editor_within(field).expect("editor");
-        let text = editor.editor.borrow().text().into_owned();
-        let atoms = editor.atoms();
-        assert_eq!(cargo_len(&app), 2, "Screenshot should be removed from cargo");
-        assert_eq!(atoms.len(), 1, "Screenshot chip should be removed, leaving lib.rs; text={text:?}");
-        assert_eq!(&text[atoms[0].range.clone()], "lib.rs");
-    }
-
-    // 6. Send and verify canonical attachment link serialization for the remaining dropped chip.
+    // 5. Send and verify canonical attachment link serialization + Image N upload name.
     app.click(FIELD);
     app.frames(5);
     send_key(&mut app, Key::Enter);
@@ -903,9 +929,246 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         other => panic!("expected calls string, got {other:?}"),
     };
     assert!(
-        calls.contains("send:s6:[lib.rs](zeron-attachment:3)"),
-        "send should serialize auto-inserted dropped file chip, got calls={calls:?}"
+        calls.contains("send:s6:[Image 1](zeron-image:1) [notes.md](zeron-attachment:2) [lib.rs](zeron-attachment:3)"),
+        "send should serialize inline chips in order, got calls={calls:?}"
     );
+    assert!(
+        calls.contains("attname:Image 1.png"),
+        "numbered inline image should upload as Image 1.png, got calls={calls:?}"
+    );
+}
+
+#[test]
+fn pasting_image_inserts_at_caret_and_preserves_monotonic_numbering() {
+    let mut app = mount_fixture("chat_fixture.luau");
+    run_cmd(&app, "go_s2");
+    app.frames(25);
+
+    let field = app.find(FIELD).expect("composer textarea");
+    let cargo_len = |app: &TestApp| -> usize {
+        match read_state(app, "chat.composer.cargo") {
+            Value::List(items) => items.len(),
+            _ => 0,
+        }
+    };
+
+    app.type_text(FIELD, "before after");
+    app.frames(10);
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        editor.set_selection("before ".len(), "before ".len());
+    }
+    app.frames(5);
+    {
+        let editor = app.ui.focused_editor().expect("focused editor");
+        app.ui.paste_into(&editor, None);
+    }
+    app.frames(12);
+
+    // Typing after paste verifies the caret landed directly after "Image 1 ".
+    app.ui.dispatch(InputEvent::Text("X".into()));
+    app.settle();
+    app.frames(6);
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        let text = editor.editor.borrow().text().into_owned();
+        let atoms = editor.atoms();
+        assert_eq!(atoms.len(), 1, "expected 1 inline image atom, text={text:?}");
+        assert_eq!(text, "before Image 1 Xafter", "pasted image and trailing caret must land between words");
+    }
+
+    send_key(&mut app, Key::Backspace);
+    {
+        let editor = app.ui.focused_editor().expect("focused editor");
+        app.ui.paste_into(&editor, None);
+    }
+    app.frames(12);
+    assert_eq!(cargo_len(&app), 2);
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        let text = editor.editor.borrow().text().into_owned();
+        assert_eq!(text, "before Image 1 Image 2 after");
+    }
+
+    // Delete Image 2, then paste again: number advances monotonically to Image 3.
+    send_key(&mut app, Key::Backspace);
+    send_key(&mut app, Key::Backspace);
+    assert_eq!(cargo_len(&app), 1);
+    {
+        let editor = app.ui.focused_editor().expect("focused editor");
+        app.ui.paste_into(&editor, None);
+    }
+    app.frames(12);
+    assert_eq!(cargo_len(&app), 2);
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        let text = editor.editor.borrow().text().into_owned();
+        let atoms = editor.atoms();
+        assert_eq!(atoms.len(), 2);
+        assert_eq!(text, "before Image 1 Image 3 after");
+        assert_eq!(&text[atoms[1].range.clone()], "Image 3");
+    }
+}
+
+#[test]
+fn clicking_inline_image_chip_in_composer_and_sent_bubble_opens_lightbox() {
+    let mut app = mount_fixture("chat_fixture.luau");
+    run_cmd(&app, "go_s2");
+    app.frames(25);
+    app.click(FIELD);
+    app.frames(5);
+
+    let field = app.find(FIELD).expect("composer textarea");
+    {
+        let editor = app.ui.focused_editor().expect("focused editor");
+        app.ui.paste_into(&editor, None);
+    }
+    app.frames(15);
+
+    let atom_id = app.ui.editor_within(field).expect("editor").atoms()[0].id;
+    let rect = find_atom_rect(&mut app, field, atom_id).expect("inline image chip rect");
+    app.ui.dispatch(InputEvent::PointerMove {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+    });
+    app.ui.dispatch(InputEvent::PointerDown {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+        button: PointerButton::Primary,
+    });
+    app.ui.dispatch(InputEvent::PointerUp {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+        button: PointerButton::Primary,
+    });
+    app.frames(60);
+    assert!(
+        app.shown(r#"role:dialog "Image viewer""#),
+        "clicking inline Image 1 chip in composer should open Lightbox"
+    );
+
+    app.key(Key::Escape);
+    app.frames(60);
+    assert_eq!(
+        read_state(&app, "ds/lightbox.luau::open"),
+        Value::Nil,
+        "Escape should close Lightbox"
+    );
+    assert!(
+        !app.shown(r#"role:dialog "Image viewer""#),
+        "Lightbox dialog should be hidden after Escape"
+    );
+
+    // Send message and verify sent bubble hides top thumbnail and opens Lightbox from inline chip.
+    app.click(FIELD);
+    app.frames(5);
+    send_key(&mut app, Key::Enter);
+    app.frames(25);
+    assert!(
+        app.find(r#"#transcript >> role:button ~"Open Image 1""#).is_none(),
+        "sent bubble must hide top thumbnail for inline-chipped image"
+    );
+    assert!(
+        app.find(r#"#transcript >> role:link "Image 1""#).is_some(),
+        "sent bubble must render clickable inline Image 1 chip"
+    );
+    app.click(r#"#transcript >> role:link "Image 1""#);
+    app.frames(60);
+    assert!(
+        app.shown(r#"role:dialog "Image viewer""#),
+        "clicking inline Image 1 chip in sent bubble should open Lightbox"
+    );
+    assert_eq!(app.error(), None);
+}
+
+#[test]
+fn editing_queued_message_hydrates_inline_image_chip() {
+    let mut app = mount_fixture("chat_fixture.luau");
+    run_cmd(&app, "go_s1");
+    app.frames(25);
+    run_cmd(&app, "queue_with_inline_image");
+    app.frames(20);
+
+    app.click(r#"role:button "Open Queued""#);
+    app.frames(15);
+    let tree = app.tree();
+    assert!(
+        tree.contains("Check Image 1") && !tree.contains("zeron-image:1"),
+        "queued row should show plain label 'Check Image 1', got:\n{tree}"
+    );
+    assert!(
+        app.find(r#"#chat-composer >> role:listitem ~"Check" >> "Image_1.png""#).is_none(),
+        "queued row should hide thumbnail for inline-chipped image"
+    );
+
+    app.hover(r#"role:listitem "1. Check Image 1""#);
+    app.frames(10);
+    app.click(r#"role:button "Edit""#);
+    app.frames(20);
+
+    let field = app.find(FIELD).expect("composer textarea");
+    {
+        let editor = app.ui.editor_within(field).expect("editor");
+        let text = editor.editor.borrow().text().into_owned();
+        let atoms = editor.atoms();
+        assert_eq!(text, "Check Image 1", "editing queued message should hydrate plain inline chip label");
+        assert_eq!(atoms.len(), 1, "editing queued message should hydrate 1 inline atom");
+        assert_eq!(&text[atoms[0].range.clone()], "Image 1");
+    }
+    assert!(
+        app.find(r#"#chat-composer >> role:button ~"Image_1""#).is_none(),
+        "hydrated inline image should not show duplicate cargo strip tile"
+    );
+
+    app.click(r#"role:button "Save to queue""#);
+    app.frames(20);
+    let calls = match read_state(&app, "calls") {
+        Value::Str(s) => s.to_string(),
+        other => panic!("expected calls string, got {other:?}"),
+    };
+    assert!(
+        calls.contains("queue_finish:s1:q3:commit:Check [Image 1](zeron-image:1):files=/host/uploads/92a7aa9f-Image_1.png@host"),
+        "saving edited queued message should preserve canonical mention and attachment, got calls={calls:?}"
+    );
+    assert_eq!(app.error(), None);
+}
+
+#[test]
+fn inline_attachments_luau_suites_pass() {
+    let ui = ui_dir();
+    let filters = [
+        "a side chat's + attaches files",
+        "chips alone send",
+        "removing an inline chip takes it off",
+        "a new side chat's first message makes it and carries them",
+        "a message that doesn't go keeps its words and its chips",
+        "a queued message's files show as chips",
+        "a file taken off while editing goes",
+        "a file added while editing goes",
+        "a cancelled edit leaves its files",
+        "a message that doesn't go while a turn runs keeps its files",
+        "on another device, a sent picture",
+        "a picture sent from here to another device",
+        "on this device, a sent picture",
+        "a file and a chat are chips in the prompt",
+        "a reply's file chip opens the file",
+        "a dropped GIF or HEIC is a file chip",
+        "review comments go with the message",
+        "dragged in from the panel, a file and a side chat are mentioned",
+    ];
+    for filter in filters {
+        let report = zgx_script::test_runner::run(&ui, Some(filter), |outcome| {
+            if let Some(failure) = &outcome.failure {
+                eprintln!("{}: {failure}", outcome.name);
+            }
+        })
+        .expect("Luau test runs");
+        assert!(
+            !report.outcomes.is_empty(),
+            "no Luau test matched filter {filter:?}"
+        );
+        assert_eq!(report.failed(), 0, "{filter}: {report:?}");
+    }
 }
 
 #[test]

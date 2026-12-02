@@ -12,6 +12,7 @@
 
 local FileIcon = require("@self/file_icons")
 local Icon = require("@self/icon")
+local AttachmentMentions = require("@self/attachment_mentions")
 
 local M = {}
 
@@ -345,23 +346,12 @@ local function sort_atoms(list: { AtomEntry })
 	end)
 end
 
--- Pure splice: replaces `[byte_from, byte_to)` in `text` with `spec` (with
--- clean spacing) and returns `(next_text, next_atoms, caret_byte, inserted)`.
-function M.splice_insert(
-	text: string,
-	atoms: { AtomEntry }?,
-	byte_from: number,
-	byte_to: number,
-	spec: ChipSpec,
-	add_space: boolean?
-): (string, { AtomEntry }, number, string)
+local function snap_range(text: string, cur: { AtomEntry }, byte_from: number, byte_to: number): (number, number)
 	local n = #text
 	local b0 = math.clamp(byte_from, 0, n)
 	local b1 = math.clamp(byte_to, b0, n)
-
 	-- Snap a point insertion out of any existing atom so dropping on a chip
 	-- never splits it.
-	local cur: { AtomEntry } = atoms or {}
 	if b0 == b1 and #cur > 0 then
 		for _, a in cur do
 			local ab0 = M.byte_of_char(text, a.from)
@@ -373,6 +363,25 @@ function M.splice_insert(
 			end
 		end
 	end
+	return b0, b1
+end
+
+-- Pure splice for multiple chips: replaces `[byte_from, byte_to)` in `text`
+-- with `specs` separated by spaces (with clean surrounding spacing) and
+-- returns `(next_text, next_atoms, caret_byte, inserted)`.
+function M.splice_insert_many(
+	text: string,
+	atoms: { AtomEntry }?,
+	byte_from: number,
+	byte_to: number,
+	specs: { ChipSpec },
+	add_space: boolean?
+): (string, { AtomEntry }, number, string)
+	local cur: { AtomEntry } = atoms or {}
+	if #specs == 0 then
+		return text, cur, byte_to, ""
+	end
+	local b0, b1 = snap_range(text, cur, byte_from, byte_to)
 
 	local lead = ""
 	if b0 == b1 and b0 > 0 then
@@ -389,7 +398,11 @@ function M.splice_insert(
 		end
 	end
 
-	local inserted = lead .. spec.label .. trail
+	local labels: { string } = {}
+	for _, spec in specs do
+		table.insert(labels, spec.label)
+	end
+	local inserted = lead .. table.concat(labels, " ") .. trail
 	local next_text = string.sub(text, 1, b0) .. inserted .. string.sub(text, b1 + 1)
 
 	local del_c0 = M.char_of_byte(text, b0)
@@ -405,17 +418,71 @@ function M.splice_insert(
 			table.insert(next_atoms, clone_atom(a, a.from + delta, a.to + delta))
 		end
 	end
-	local chip_c0 = M.char_of_byte(next_text, b0 + #lead)
-	local chip_c1 = M.char_of_byte(next_text, b0 + #lead + #spec.label)
-	table.insert(next_atoms, {
-		id = fresh_id(),
-		from = chip_c0,
-		to = chip_c1,
-		data = spec.data,
-		style = spec.style,
-	})
+
+	local pos = b0 + #lead
+	for i, spec in specs do
+		if i > 1 then
+			pos += 1
+		end
+		local chip_c0 = M.char_of_byte(next_text, pos)
+		local chip_c1 = M.char_of_byte(next_text, pos + #spec.label)
+		table.insert(next_atoms, {
+			id = fresh_id(),
+			from = chip_c0,
+			to = chip_c1,
+			data = spec.data,
+			style = spec.style,
+		})
+		pos += #spec.label
+	end
 	sort_atoms(next_atoms)
 	return next_text, next_atoms, b0 + #inserted, inserted
+end
+
+-- Pure splice: replaces `[byte_from, byte_to)` in `text` with `spec` (with
+-- clean spacing) and returns `(next_text, next_atoms, caret_byte, inserted)`.
+function M.splice_insert(
+	text: string,
+	atoms: { AtomEntry }?,
+	byte_from: number,
+	byte_to: number,
+	spec: ChipSpec,
+	add_space: boolean?
+): (string, { AtomEntry }, number, string)
+	return M.splice_insert_many(text, atoms, byte_from, byte_to, { spec }, add_space)
+end
+
+-- Inserts `specs` into the draft (and mounted editor `el`, if any) replacing
+-- `[byte_from, byte_to)`. Returns `(caret_byte, inserted_ok)`. When a mounted
+-- editor rejects the edit (e.g. read-only / disabled), returns `byte_to, false`.
+function M.insert_many_at(
+	el: any,
+	value_state: State<string>,
+	atoms_state: State<{ AtomEntry }>,
+	byte_from: number,
+	byte_to: number,
+	specs: { ChipSpec },
+	add_space: boolean?
+): (number, boolean)
+	if #specs == 0 then
+		return byte_to, false
+	end
+	local text = value_state:peek()
+	local cur = M.live(atoms_state, el)
+	local next_text, next_atoms, caret_byte, inserted = M.splice_insert_many(text, cur, byte_from, byte_to, specs, add_space)
+	if el then
+		local b0, b1 = snap_range(text, cur, byte_from, byte_to)
+		el:set_selection_bytes(b0, b1)
+		el:replace_selection(inserted)
+		if value_state:peek() == next_text then
+			atoms_state:set(next_atoms)
+			el:set_selection_bytes(caret_byte, caret_byte)
+			return caret_byte, true
+		end
+		return byte_to, false
+	end
+	M.apply(value_state, atoms_state, next_text, next_atoms, nil, caret_byte)
+	return caret_byte, true
 end
 
 -- Inserts `spec` into the draft (and mounted editor `el`, if any) replacing
@@ -429,30 +496,7 @@ function M.insert_at(
 	spec: ChipSpec,
 	add_space: boolean?
 ): number
-	local text = value_state:peek()
-	local cur = M.live(atoms_state, el)
-	local next_text, next_atoms, caret_byte, inserted = M.splice_insert(text, cur, byte_from, byte_to, spec, add_space)
-	if el then
-		local b0 = math.clamp(byte_from, 0, #text)
-		local b1 = math.clamp(byte_to, b0, #text)
-		-- Snap point insertion consistently with splice_insert.
-		if b0 == b1 and #cur > 0 then
-			for _, a in cur do
-				local ab0 = M.byte_of_char(text, a.from)
-				local ab1 = M.byte_of_char(text, a.to)
-				if b0 > ab0 and b0 < ab1 then
-					b0 = if (b0 - ab0) < (ab1 - b0) then ab0 else ab1
-					b1 = b0
-					break
-				end
-			end
-		end
-		el:set_selection_bytes(b0, b1)
-		el:replace_selection(inserted)
-		atoms_state:set(next_atoms)
-	else
-		M.apply(value_state, atoms_state, next_text, next_atoms)
-	end
+	local caret_byte = M.insert_many_at(el, value_state, atoms_state, byte_from, byte_to, { spec }, add_space)
 	return caret_byte
 end
 
@@ -590,12 +634,16 @@ function M.bind_editor(atoms_state: State<{ AtomEntry }>, el_ref: any)
 	bound_editors[atoms_state] = el_ref
 end
 
+function M.bound_editor(atoms_state: State<{ AtomEntry }>): any
+	local ref = bound_editors[atoms_state]
+	return if ref then ref:peek() else nil
+end
+
 local function bound_target(atoms_state: State<{ AtomEntry }>, el: any?): any
 	if el then
 		return el
 	end
-	local ref = bound_editors[atoms_state]
-	return if ref then ref:peek() else nil
+	return M.bound_editor(atoms_state)
 end
 
 -- Returns the authoritative current atoms for `atoms_state`: reads directly
@@ -783,6 +831,93 @@ function M.restyle(atoms: { AtomEntry }?): { AtomEntry }
 		})
 	end
 	return out
+end
+
+-- Decodes canonical attachment mentions (`[Image N](zeron-image:N)` and
+-- `[name](zeron-attachment:N)`) in `text` back into inline chips paired with
+-- `cargo` items (used when editing a queued message). Mutates matching `cargo`
+-- items to set `mention` and `inline_owned = true`.
+function M.decode_mentions(
+	text: string,
+	cargo: { any },
+	make_spec: (item: any) -> ChipSpec?
+): (string, { AtomEntry })
+	local found = AttachmentMentions.mentions(text)
+	if #found == 0 or #cargo == 0 then
+		return text, {}
+	end
+	local function item_matches(m: AttachmentMentions.Mention, item: any): boolean
+		if type(item.name) == "string" and AttachmentMentions.names(m, item.name) then
+			return true
+		end
+		if type(item.path) == "string" and AttachmentMentions.names(m, item.path) then
+			return true
+		end
+		return false
+	end
+	local function find_cargo_item(m: AttachmentMentions.Mention): any?
+		for _, item in cargo do
+			if item.mention == m.index and item_matches(m, item) then
+				return item
+			end
+		end
+		for _, item in cargo do
+			if item.mention == nil and item_matches(m, item) then
+				return item
+			end
+		end
+		return nil
+	end
+	local out: { string } = {}
+	local out_atoms: { AtomEntry } = {}
+	local at = 1
+	local out_chars = 0
+	for _, m in found do
+		if m.from > at then
+			local prefix = string.sub(text, at, m.from - 1)
+			table.insert(out, prefix)
+			out_chars += M.char_len(prefix)
+		end
+		local item = find_cargo_item(m)
+		local spec: ChipSpec? = nil
+		if item then
+			local prev_mention = item.mention
+			local prev_inline = item.inline_owned
+			local prev_named = item.named_mention
+			item.mention = m.index
+			item.inline_owned = true
+			if not m.image and item.kind == "image" then
+				item.named_mention = true
+			end
+			spec = make_spec(item)
+			if not spec then
+				item.mention = prev_mention
+				item.inline_owned = prev_inline
+				item.named_mention = prev_named
+			end
+		end
+		if spec then
+			local label_chars = M.char_len(spec.label)
+			table.insert(out, spec.label)
+			table.insert(out_atoms, {
+				id = fresh_id(),
+				from = out_chars,
+				to = out_chars + label_chars,
+				data = spec.data,
+				style = spec.style,
+			})
+			out_chars += label_chars
+		else
+			local raw = string.sub(text, m.from, m.to)
+			table.insert(out, raw)
+			out_chars += M.char_len(raw)
+		end
+		at = m.to + 1
+	end
+	if at <= #text then
+		table.insert(out, string.sub(text, at))
+	end
+	return table.concat(out), out_atoms
 end
 
 -- Shifts all atom ranges forward by `char_offset` (used when appending a

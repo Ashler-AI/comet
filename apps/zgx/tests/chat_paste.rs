@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use zgx::input::{InputEvent, Key, Modifiers};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 fn ui_dir() -> PathBuf {
@@ -35,6 +36,43 @@ fn paste(app: &mut TestApp, text: Option<&str>) {
     app.frames(10);
 }
 
+fn send_key(app: &mut TestApp, key: Key, modifiers: Modifiers) {
+    app.ui.dispatch(InputEvent::KeyDown {
+        key,
+        modifiers,
+        repeat: false,
+    });
+    app.settle();
+    app.frames(6);
+}
+
+fn undo_mods() -> Modifiers {
+    Modifiers {
+        meta: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    }
+}
+
+fn cargo_len(app: &TestApp) -> usize {
+    app.host
+        .states()
+        .into_iter()
+        .find_map(|(key, value)| match value {
+            Value::List(items) if key == "chat.composer.cargo" => Some(items.len()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+fn draft(app: &mut TestApp) -> String {
+    let tree = app.tree();
+    tree.lines()
+        .find_map(|l| l.split_once(r#"textbox "Message" =""#).map(|(_, rest)| rest.to_owned()))
+        .and_then(|rest| rest.rsplit_once('"').map(|(text, _)| text.to_owned()))
+        .unwrap_or_default()
+}
+
 fn calls(app: &TestApp) -> String {
     app.host
         .states()
@@ -51,14 +89,34 @@ fn a_pasted_picture_is_carried_as_an_image() {
     let mut app = session();
     paste(&mut app, None);
     assert!(calls(&app).contains("paste_image"), "the host was asked for the picture: {}", calls(&app));
-    let tree = app.tree();
-    let images = |tree: &str| tree.matches("Clipboard ").count();
-    assert!(images(&tree) >= 1, "the picture rides on the composer:\n{tree}");
-    assert!(!tree.contains("image.png"), "pasted picture should get a readable name, not image.png:\n{tree}");
-    // A second is a second image, not the first again.
-    let one = images(&tree);
+    assert_eq!(draft(&mut app), "Image 1 ", "pasted image inserts inline Image 1 chip");
+    assert_eq!(cargo_len(&app), 1, "pasted image is staged in cargo");
+    assert!(
+        app.find(r#"#chat-composer >> role:button ~"Image""#).is_none(),
+        "inline image should not show a duplicate cargo strip tile"
+    );
+    let compact_h = app.bounds("#chat-composer").height;
+    assert!(compact_h < 120.0, "inline image pill should stay compact, got {compact_h}");
+
+    // A second paste inserts Image 2 beside Image 1.
     paste(&mut app, None);
-    assert!(images(&app.tree()) > one, "a second picture, beside the first");
+    assert_eq!(draft(&mut app), "Image 1 Image 2 ", "second pasted image adds Image 2 inline");
+    assert_eq!(cargo_len(&app), 2, "both pasted images are staged in cargo");
+
+    // Backspace deletes Image 2 and unstages it; Cmd+Z restores both chip and cargo.
+    send_key(&mut app, Key::Backspace, Modifiers::default());
+    send_key(&mut app, Key::Backspace, Modifiers::default());
+    assert_eq!(draft(&mut app), "Image 1 ", "backspace removes Image 2 atomically");
+    assert_eq!(cargo_len(&app), 1, "deleting inline Image 2 unstages it from cargo");
+
+    send_key(&mut app, Key::Character("z".into()), undo_mods());
+    // TextEditor undo step restores atom first (before trailing space step) or whole edit.
+    if draft(&mut app) == "Image 1 Image 2" {
+        send_key(&mut app, Key::Character("z".into()), undo_mods());
+    }
+    let restored = draft(&mut app);
+    assert!(restored.contains("Image 2"), "undo should restore Image 2 chip: {restored:?}");
+    assert_eq!(cargo_len(&app), 2, "undo should re-stage Image 2 in cargo");
     assert_eq!(app.error(), None);
 }
 
@@ -71,6 +129,7 @@ fn pasted_text_goes_in_and_an_empty_clipboard_adds_nothing() {
     assert!(app.host.run_command("clipboard_empty"));
     paste(&mut app, None);
     assert!(calls(&app).contains("paste_image"));
-    assert!(!app.tree().contains("Clipboard "), "no picture, no chip");
+    assert!(!app.tree().contains("Image 1"), "no picture, no chip");
+    assert_eq!(cargo_len(&app), 0);
     assert_eq!(app.error(), None);
 }

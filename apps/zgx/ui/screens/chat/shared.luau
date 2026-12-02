@@ -154,6 +154,33 @@ end)
 -- the key of the one shown.
 local kept = ui.shared("chat.composer.drafts", {} :: { [string]: any })
 local here = ui.shared("chat.composer.here", "")
+-- Unstaged inline attachments kept per draft for Undo/Redo, and strictly
+-- monotonic per-draft attachment mention counters (never reusing a deleted number).
+local unstaged_map = ui.shared("chat.composer.unstaged", {} :: { [string]: { any } })
+local mention_seq = ui.shared("chat.composer.mention_seq", {} :: { [string]: number })
+
+local function clear_draft_meta(k: string)
+	if unstaged_map:peek()[k] ~= nil then
+		unstaged_map:set_key(k, nil)
+	end
+	if mention_seq:peek()[k] ~= nil then
+		mention_seq:set_key(k, nil)
+	end
+end
+
+function M.seed_mention_seq(key: string?, list: { any })
+	local k = key or here:peek()
+	local m = mention_seq:peek()
+	local top = m[k] or 0
+	for _, item in list do
+		if type(item.mention) == "number" and item.mention > top then
+			top = item.mention
+		end
+	end
+	if top > (m[k] or 0) then
+		mention_seq:set_key(k, top)
+	end
+end
 -- Bumped, the composer takes the keys.
 M.focus = ui.state("chat_focus", 0)
 -- The docked composer's height, as laid out, and its destination height
@@ -197,6 +224,7 @@ do
 			if top ~= made:peek() then
 				made:set(top)
 			end
+			M.seed_mention_seq("", M.cargo:peek())
 		end)
 	end
 end
@@ -295,6 +323,7 @@ function M.show(key: string)
 			all[was] = { text = text, atoms = atoms, cargo = cargo, quotes = quotes, chosen = chosen }
 		else
 			all[was] = nil
+			clear_draft_meta(was)
 		end
 		local now = all[key]
 		all[key] = nil
@@ -327,6 +356,7 @@ function M.take(): (string, { any }, string, { ComposerAtoms.AtomEntry })
 		M.atoms:set({})
 		M.cargo:set({})
 		M.quotes:set({})
+		clear_draft_meta(here:peek())
 	end)
 	-- A new chat's draft, sent: saved empty at once, not on the throttle's
 	-- next turn, which a quit in between would never reach (the message
@@ -350,6 +380,7 @@ function M.lift(): { text: string, atoms: { ComposerAtoms.AtomEntry }, cargo: { 
 		M.atoms:set({})
 		M.cargo:set({})
 		M.quotes:set({})
+		clear_draft_meta(here:peek())
 	end)
 	return { text = text, atoms = atoms, cargo = cargo, quotes = quotes }
 end
@@ -365,6 +396,7 @@ function M.lay(d: { text: string, atoms: { ComposerAtoms.AtomEntry }?, cargo: { 
 			ComposerAtoms.apply(M.text, M.atoms, d.text, if type(d.atoms) == "table" then d.atoms else {})
 			M.cargo:set(d.cargo)
 			M.quotes:set(d.quotes)
+			M.seed_mention_seq(here:peek(), d.cargo)
 			return
 		end
 		local quotes = table.clone(M.quotes:peek())
@@ -494,18 +526,37 @@ function M.set_cargo_of(key: string, list: { any })
 	set_cargo(key, list)
 end
 
-function M.push_cargo(key: string?, item: any)
-	-- A file or a picture: its number in the draft, the next after any
-	-- there (an `@` mention of it names it by that: ds/attachment_mentions).
-	if item.path and item.mention == nil then
-		local top = 0
-		for _, other in M.peek_cargo(key) do
-			if type(other.mention) == "number" and other.mention > top then
-				top = other.mention
-			end
+local function next_mention_for(key: string?): number
+	local k = key or here:peek()
+	local top = mention_seq:peek()[k] or 0
+	for _, other in M.peek_cargo(key) do
+		if type(other.mention) == "number" and other.mention > top then
+			top = other.mention
 		end
-		item.mention = top + 1
 	end
+	for _, other in unstaged_map:peek()[k] or {} do
+		if type(other.mention) == "number" and other.mention > top then
+			top = other.mention
+		end
+	end
+	return top + 1
+end
+
+local function assign_mention(key: string?, item: any)
+	local k = key or here:peek()
+	if item.path and item.mention == nil then
+		local n = next_mention_for(key)
+		item.mention = n
+		mention_seq:set_key(k, n)
+	elseif item.path and type(item.mention) == "number" then
+		M.seed_mention_seq(k, { item })
+	end
+end
+
+function M.push_cargo(key: string?, item: any)
+	-- A file or a picture: its number in the draft, strictly monotonic past
+	-- any active or unstaged item in that draft (an `@` mention names it by that).
+	assign_mention(key, item)
 	if key == nil or here:peek() == key then
 		M.cargo:push(item)
 		return
@@ -521,6 +572,7 @@ function M.take_cargo_of(key: string): { any }
 	if #list > 0 then
 		set_cargo(key, {})
 	end
+	clear_draft_meta(key)
 	return list
 end
 
@@ -532,31 +584,149 @@ function M.restore_cargo_of(key: string, list: { any })
 		table.insert(all, item)
 	end
 	set_cargo(key, all)
+	M.seed_mention_seq(key, list)
 end
 
--- Appends inline atomic chips for `items` (each one carrying a mention link)
--- onto `target` (defaulting to the window composer's draft and atoms),
--- preserving clean spacing and leaving the caret right after the last chip.
-function M.insert_cargo_chips(items: { any }, target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?)
-	if #items == 0 then
+function M.displace_draft_meta(key: string?): { unstaged: { any }?, seq: number? }
+	local k = key or here:peek()
+	local u = unstaged_map:peek()
+	local m = mention_seq:peek()
+	local saved = { unstaged = u[k], seq = m[k] }
+	clear_draft_meta(k)
+	return saved
+end
+
+function M.restore_draft_meta(key: string?, saved: { unstaged: { any }?, seq: number? }?)
+	local k = key or here:peek()
+	unstaged_map:set_key(k, if saved then saved.unstaged else nil)
+	mention_seq:set_key(k, if saved then saved.seq else nil)
+end
+
+-- Reconciles `inline_owned` cargo items against `live_atoms`: deleting the
+-- last inline chip unstages the item into `unstaged_map[k]`, and undoing
+-- restores it back into cargo in mention order. Non-inline items stay put.
+function M.reconcile_atoms(live_atoms: { ComposerAtoms.AtomEntry }, key: string?)
+	local k = key or here:peek()
+	local referenced: { [string]: boolean } = {}
+	for _, a in live_atoms do
+		if a.data and type(a.data.cargo_id) == "string" then
+			referenced[a.data.cargo_id] = true
+		end
+	end
+	local cur_cargo = M.peek_cargo(key)
+	local cur_unstaged = unstaged_map:peek()[k] or {}
+	local kept_cargo: { any } = {}
+	local next_unstaged: { any } = {}
+	local cargo_changed = false
+	local unstaged_changed = false
+
+	for _, item in cur_cargo do
+		if item.inline_owned == true and not referenced[item.id] then
+			table.insert(next_unstaged, item)
+			cargo_changed = true
+			unstaged_changed = true
+		else
+			table.insert(kept_cargo, item)
+		end
+	end
+	for _, item in cur_unstaged do
+		if referenced[item.id] then
+			table.insert(kept_cargo, item)
+			cargo_changed = true
+			unstaged_changed = true
+		else
+			table.insert(next_unstaged, item)
+		end
+	end
+	if not cargo_changed and not unstaged_changed then
 		return
+	end
+	local pos: { [any]: number } = {}
+	for i, item in kept_cargo do
+		pos[item] = i
+	end
+	table.sort(kept_cargo, function(a: any, b: any): boolean
+		local am = if type(a.mention) == "number" then a.mention else math.huge
+		local bm = if type(b.mention) == "number" then b.mention else math.huge
+		if am ~= bm then
+			return am < bm
+		end
+		return pos[a] < pos[b]
+	end)
+	ui.batch(function()
+		if cargo_changed then
+			set_cargo(k, kept_cargo)
+		end
+		if unstaged_changed then
+			unstaged_map:set_key(k, if #next_unstaged > 0 then next_unstaged else nil)
+		end
+	end)
+end
+
+-- Inserts inline atomic chips for `items` at the mounted editor's caret/selection
+-- (or at the end of `target` when unmounted). When `replace_selection` is not true
+-- and the editor has an active selection, inserts after it rather than overwriting
+-- (so drag/attach never wipes a chip selected by Backspace+Undo). Returns
+-- `(inserted_ok, did_focus)`.
+function M.insert_cargo_chips(
+	items: { any },
+	target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?,
+	key: string?,
+	replace_selection: boolean?
+): (boolean, boolean)
+	if #items == 0 then
+		return false, false
 	end
 	local text_state = if target then target.text else M.text
 	local atoms_state = if target then target.atoms else M.atoms
-	local next_text = text_state:peek()
-	local next_atoms = ComposerAtoms.live(atoms_state)
-	local caret_byte = #next_text
-	local changed = false
+	local specs: { ComposerAtoms.ChipSpec } = {}
 	for _, item in items do
 		local spec = Carried.chip_spec(item)
 		if spec then
-			next_text, next_atoms, caret_byte = ComposerAtoms.splice_insert(next_text, next_atoms, #next_text, #next_text, spec, true)
-			changed = true
+			table.insert(specs, spec)
 		end
 	end
-	if changed then
-		ComposerAtoms.apply(text_state, atoms_state, next_text, next_atoms, nil, caret_byte)
+	if #specs == 0 then
+		return false, false
 	end
+	local el = ComposerAtoms.bound_editor(atoms_state)
+	local cur_text = text_state:peek()
+	local b0, b1 = #cur_text, #cur_text
+	if el then
+		local sel_a, sel_b = el:selection_bytes()
+		if type(sel_a) == "number" and type(sel_b) == "number" then
+			b0 = math.min(sel_a, sel_b)
+			b1 = math.max(sel_a, sel_b)
+			if replace_selection ~= true and b0 < b1 then
+				b0 = b1
+			end
+		end
+	end
+	local caret_byte, ok = ComposerAtoms.insert_many_at(el, text_state, atoms_state, b0, b1, specs, true)
+	if ok then
+		if el then
+			el:focus()
+			el:set_selection_bytes(caret_byte, caret_byte)
+		end
+		if b0 < b1 then
+			M.reconcile_atoms(atoms_state:peek(), key)
+		end
+	end
+	return ok, (ok and el ~= nil)
+end
+
+local function make_file_item(f: any, inline_owned: boolean?): (any, string)
+	local raw = f.name or f.path or "file"
+	local name = AttachmentMentions.friendly_name(raw)
+	local picture = is_image(name)
+	return {
+		id = chip_id("file"),
+		kind = if picture then "image" else "file",
+		name = name,
+		src = if picture then f.path else nil,
+		path = f.path,
+		inline_owned = if inline_owned then true else nil,
+	}, name
 end
 
 -- Files picked or dropped: chips, carried with the message. (`key`, a chat
@@ -566,16 +736,7 @@ end
 function M.attach_files(files: { any }, key: string?): { any }
 	local added: { any } = {}
 	for _, f in files do
-		local raw = f.name or f.path or "file"
-		local name = AttachmentMentions.friendly_name(raw)
-		local picture = is_image(name)
-		local item = {
-			id = chip_id("file"),
-			kind = if picture then "image" else "file",
-			name = name,
-			src = if picture then f.path else nil,
-			path = f.path,
-		}
+		local item = make_file_item(f, false)
 		M.push_cargo(key, item)
 		table.insert(added, item)
 	end
@@ -585,26 +746,80 @@ function M.attach_files(files: { any }, key: string?): { any }
 	return added
 end
 
--- Files dragged and dropped onto a chat or its composer: attach to cargo
--- and insert their inline atomic chips into the draft.
-function M.drop_files(files: { any }, key: string?, target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?)
-	local added = M.attach_files(files, key)
-	if target or key == nil then
-		M.insert_cargo_chips(added, target)
+-- User-initiated file attach/drop/paste: attaches to cargo and inserts inline
+-- atomic chips at the caret. Falls back to visible cargo tiles if the editor
+-- rejects the edit (e.g. read-only / disabled).
+function M.attach_inline_files(
+	files: { any },
+	key: string?,
+	target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?,
+	replace_selection: boolean?
+): ({ any }, boolean)
+	local added: { any } = {}
+	local orig_names: { [string]: string } = {}
+	local focused = false
+	ui.batch(function()
+		for _, f in files do
+			local item, friendly = make_file_item(f, true)
+			orig_names[item.id] = friendly
+			assign_mention(key, item)
+			if item.kind == "image" then
+				item.name = Carried.mention_name(item) or item.name
+			end
+			M.push_cargo(key, item)
+			table.insert(added, item)
+		end
+		local ok, did_focus = M.insert_cargo_chips(added, target, key, replace_selection)
+		focused = did_focus
+		if not ok then
+			local updated = table.clone(M.peek_cargo(key))
+			for i, item in updated do
+				if orig_names[item.id] ~= nil then
+					local copy = table.clone(item)
+					copy.inline_owned = nil
+					copy.name = orig_names[item.id]
+					updated[i] = copy
+				end
+			end
+			set_cargo(key or here:peek(), updated)
+		end
+	end)
+	if not focused and key == nil then
+		M.focus:add(1)
 	end
+	return added, focused
 end
 
--- A picture pasted from the clipboard: gives it a readable timestamped name
--- (`Clipboard 1.45.12 PM.png`, deduplicated against current cargo) instead of
--- `image.png`.
-function M.attach_pasted_image(path: string, key: string?)
+-- Files dragged and dropped onto a chat or its composer: attach to cargo
+-- and insert their inline atomic chips into the draft.
+function M.drop_files(
+	files: { any },
+	key: string?,
+	target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?
+): ({ any }, boolean)
+	if target or key == nil then
+		return M.attach_inline_files(files, key, target)
+	end
+	return M.attach_files(files, key), false
+end
+
+-- A picture pasted from the clipboard: inline `[Image N]` at the caret when
+-- targeting a composer, or a readable timestamped chip otherwise.
+function M.attach_pasted_image(
+	path: string,
+	key: string?,
+	target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?
+): ({ any }, boolean)
+	if target or key == nil then
+		return M.attach_inline_files({ { name = "image.png", path = path } }, key, target, true)
+	end
 	local existing: { string } = {}
 	for _, item in M.peek_cargo(key) do
 		if type(item.name) == "string" then
 			table.insert(existing, item.name)
 		end
 	end
-	M.attach_files({ { name = AttachmentMentions.pasted_name(existing), path = path } }, key)
+	return M.attach_files({ { name = AttachmentMentions.pasted_name(existing), path = path } }, key), false
 end
 
 -- Files of the project (the files pane's, dragged here or its "Add to
@@ -613,7 +828,7 @@ end
 -- path there, not uploaded again; `paths` are the project's own (relative
 -- to `root`, the project's folder there), and a chip says where in it the
 -- file is. One already carried isn't added twice.
-function M.add_to_chat(paths: { string }, root: string?, key: string?): { any }
+function M.add_to_chat(paths: { string }, root: string?, key: string?, inline: boolean?): { any }
 	local have: { [string]: any } = {}
 	for _, item in M.peek_cargo(key) do
 		if item.path then
@@ -638,7 +853,22 @@ function M.add_to_chat(paths: { string }, root: string?, key: string?): { any }
 			seen[at] = true
 			local existing = have[at]
 			if existing then
-				table.insert(attached, existing)
+				if inline and existing.inline_owned ~= true then
+					local copy = table.clone(existing)
+					copy.inline_owned = true
+					local list = table.clone(M.peek_cargo(key))
+					for i, c in list do
+						if c.id == existing.id then
+							list[i] = copy
+							break
+						end
+					end
+					set_cargo(key or here:peek(), list)
+					have[at] = copy
+					table.insert(attached, copy)
+				else
+					table.insert(attached, existing)
+				end
 			else
 				local name = string.match(rel, "([^/]+)/?$") or rel
 				local picture = here and is_image(name)
@@ -652,6 +882,7 @@ function M.add_to_chat(paths: { string }, root: string?, key: string?): { any }
 					path = at,
 					rel = rel,
 					on_host = true,
+					inline_owned = if inline then true else nil,
 				}
 				have[at] = item
 				M.push_cargo(key, item)
@@ -659,7 +890,7 @@ function M.add_to_chat(paths: { string }, root: string?, key: string?): { any }
 			end
 		end
 	end
-	if key == nil then
+	if not inline and key == nil then
 		M.focus:add(1)
 	end
 	return attached
@@ -898,9 +1129,9 @@ local function zone_props(
 	landed: (() -> ())?,
 	target: { text: State<string>, atoms: State<{ ComposerAtoms.AtomEntry }> }?
 ): { [string]: any }
-	local function land()
+	local function land(focused: boolean?)
 		map:set({})
-		if landed then
+		if landed and not focused then
 			landed()
 		end
 	end
@@ -909,8 +1140,8 @@ local function zone_props(
 			over_in(map, zone, inside)
 		end,
 		on_file_drop = function(files: { any })
-			M.drop_files(files, key, target)
-			land()
+			local _, focused = M.drop_files(files, key, target)
+			land(focused)
 		end,
 		drop_when = function(payload: any): boolean
 			-- (Files, and a sidebar session: a mention.)
@@ -928,16 +1159,42 @@ local function zone_props(
 			end
 		end,
 		on_drop = function(payload: any)
+			local focused = false
 			local paths = workspace_paths(payload)
 			if paths then
-				local items = M.add_to_chat(paths, payload.root, key)
-				if target or key == nil then
-					M.insert_cargo_chips(items, target)
+				local inline = target ~= nil or key == nil
+				local prev_inline: { [string]: boolean? } = {}
+				if inline then
+					for _, item in M.peek_cargo(key) do
+						prev_inline[item.id] = item.inline_owned
+					end
+				end
+				local items = M.add_to_chat(paths, payload.root, key, inline)
+				if inline then
+					local ok, did_focus = M.insert_cargo_chips(items, target, key)
+					focused = did_focus
+					if not ok then
+						local reverts: { [string]: boolean } = {}
+						for _, item in items do
+							reverts[item.id] = true
+						end
+						local updated = table.clone(M.peek_cargo(key))
+						for i, item in updated do
+							if reverts[item.id] then
+								local copy = table.clone(item)
+								copy.inline_owned = prev_inline[item.id]
+								updated[i] = copy
+							end
+						end
+						set_cargo(key or here:peek(), updated)
+					elseif not did_focus and key == nil then
+						M.focus:add(1)
+					end
 				end
 			elseif type(payload) == "table" and type(payload.session) == "string" then
 				M.mention_chat(payload.session, key)
 			end
-			land()
+			land(focused)
 		end,
 	}
 end

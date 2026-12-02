@@ -347,7 +347,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 	}
 	-- A queued message edited in its composer. (A split's pane: a press
 	-- focuses it, the window's composer doing this.)
-	local editing = ui.state(`chat_lane_editing_{chat}`, nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }? }?)
+	local editing = ui.state(`chat_lane_editing_{chat}`, nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }?, aside_meta: any? }?)
 	local edits = Asks.queue_edits {
 		id = function(): string?
 			return chat
@@ -367,6 +367,15 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		set_cargo = function(list: { any })
 			Shared.set_cargo_of(chat, list)
 		end,
+		displace_meta = function(): any
+			return Shared.displace_draft_meta(chat)
+		end,
+		restore_meta = function(saved: any)
+			Shared.restore_draft_meta(chat, saved)
+		end,
+		seed_meta = function(list: { any })
+			Shared.seed_mention_seq(chat, list)
+		end,
 	}
 	-- A tab closed mid-edit lets go of the edit, and made again finds its row
 	-- no longer held: the draft it set aside back. (A row gone is another
@@ -382,10 +391,11 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 				if row.id == e.item and not row.editing then
 					ui.batch(function()
 						editing:set(nil)
-						ComposerAtoms.apply(draft, atoms, e.aside, e.aside_atoms or {})
+						Shared.restore_draft_meta(chat, e.aside_meta)
 						if e.aside_cargo then
 							Shared.set_cargo_of(chat, e.aside_cargo)
 						end
+						ComposerAtoms.apply(draft, atoms, e.aside, e.aside_atoms or {})
 					end)
 				end
 			end
@@ -716,6 +726,9 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		cargo = carried,
 		-- (Its chips' × under the pointer, as the chat page's.)
 		on_remove_cargo = remove_carried,
+		on_reconcile_atoms = if split then nil else function(live: { ComposerAtoms.AtomEntry })
+			Shared.reconcile_atoms(live, chat)
+		end,
 		cargo_chip = Carried.chip_spec,
 		-- (What's dropped on it is its tab's to take, or a split pane's card,
 		-- under their own overlays.)
@@ -728,18 +741,31 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			else function()
 				ui.open_files({ title = ui.t("chat.composer.attach_files"):get(), multiple = true }):after(function(files: any)
 					if files and #files > 0 then
-						Shared.attach_files(files, chat)
-						focus:add(1)
+						local _, focused = Shared.attach_inline_files(files, chat, { text = draft, atoms = atoms })
+						if not focused then
+							focus:add(1)
+						end
 					end
 				end, function() end)
+			end,
+		on_files = if split
+			then nil
+			else function(files: { any })
+				Shared.dropping_own:set({})
+				local _, focused = Shared.drop_files(files, chat, { text = draft, atoms = atoms })
+				if not focused then
+					focus:add(1)
+				end
 			end,
 		on_paste_image = if split
 			then nil
 			else function(): boolean
 				store.paste_image():after(function(path: string?)
 					if type(path) == "string" and path ~= "" then
-						Shared.attach_pasted_image(path, chat)
-						focus:add(1)
+						local _, focused = Shared.attach_pasted_image(path, chat, { text = draft, atoms = atoms })
+						if not focused then
+							focus:add(1)
+						end
 					end
 				end, function() end)
 				return true
@@ -884,10 +910,10 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			req.appshots = Appshots.of_cargo(chips)
 			local function failed(err: any)
 				ui.batch(function()
+					Shared.restore_cargo_of(chat, chips)
 					ComposerAtoms.apply(draft, atoms, text, said_atoms)
 					quotes:set(said_quotes)
 				end)
-				Shared.restore_cargo_of(chat, chips)
 				local why = if type(err) == "table" and err.message then tostring(err.message) else nil
 				notice:set({
 					tone = "danger",

@@ -45,6 +45,7 @@ local status = require("@self/status")
 local material = require("@self/material")
 local control = require("@self/control")
 local cargo = require("@self/composer_cargo")
+local AttachmentMentions = require("@self/attachment_mentions")
 local locale = require("@self/locale")
 local Grid = require("@self/grid")
 
@@ -782,6 +783,40 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 	return top, floating
 end
 
+-- Filters out attachments already referenced by inline mention chips in `text`
+-- so queued rows don't duplicate them as thumbnails beside the plain prompt.
+local function unchipped_cargo(items: { cargo.Item }?, text: string): { cargo.Item }
+	local list = items or {}
+	if #list == 0 then
+		return list
+	end
+	local mentions = AttachmentMentions.mentions(text)
+	if #mentions == 0 then
+		return list
+	end
+	local out: { cargo.Item } = {}
+	for _, it in list do
+		local chipped = false
+		if it.kind == "image" or it.kind == "file" then
+			local path: string? = (it :: any).path
+			for _, m in mentions do
+				if
+					(type(it.name) == "string" and AttachmentMentions.names(m, it.name))
+					or (type(path) == "string" and AttachmentMentions.names(m, path))
+					or (type(it.src) == "string" and AttachmentMentions.names(m, it.src))
+				then
+					chipped = true
+					break
+				end
+			end
+		end
+		if not chipped then
+			table.insert(out, it)
+		end
+	end
+	return out
+end
+
 -- A queued message's thumbnails: its first picture or two (one, narrow),
 -- and how many more.
 local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
@@ -1002,6 +1037,10 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 			primary,
 		}
 	end
+	local shown_cargo = ui.computed(function(): { cargo.Item }
+		local cur = row:get()
+		return unchipped_cargo(cur.cargo, cur.text)
+	end)
 	return ui.row {
 		h = height,
 		pl = "$space.1",
@@ -1012,7 +1051,7 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 		rounded = "$zeron.composer.tray.row_radius",
 		role = "listitem",
 		label = function()
-			return `{i()}. {now().text}`
+			return `{i()}. {AttachmentMentions.prompt(now().text)}`
 		end,
 		opacity = function(): number
 			return if locked() then 0.55 else 1
@@ -1046,16 +1085,31 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 			text_size = "$font.size.xs",
 			color = "$text.tertiary",
 		},
-		ui.show(function()
-			return not narrow() or (q.cargo ~= nil and #(q.cargo :: { cargo.Item }) > 0)
-		end, thumbs(q.cargo or {}, narrow) or ui.div {}),
+		ui.show(function(): boolean
+			return #shown_cargo:get() > 0
+		end, ui.presence(function(): string
+			local list = shown_cargo:get()
+			if #list == 0 then
+				return ""
+			end
+			local ids: { string } = {}
+			for _, it in list do
+				table.insert(ids, `{it.id}:{it.name}:{it.src or ""}`)
+			end
+			return table.concat(ids, "|")
+		end, function(sig: string): Node
+			if sig == "" then
+				return ui.div {}
+			end
+			return thumbs(shown_cargo:peek(), narrow) or ui.div {}
+		end, { shrink = 0 })),
 		FadeText {
 			function()
 				if editing() then
 					return locale.s("ds.composer_dock.editing")
 				end
 				local l = now().locked
-				return if l then l else (string.gsub(now().text, "%s+", " "))
+				return if l then l else (string.gsub(AttachmentMentions.prompt(now().text), "%s+", " "))
 			end,
 			grow = 1,
 			text_size = "$font.size.md",
@@ -1987,7 +2041,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		local queue = props.queue
 		local function summary(): string
 			local first = queue:get()[1]
-			return if first then (string.gsub(first.text, "%s+", " ")) else ""
+			return if first then (string.gsub(AttachmentMentions.prompt(first.text), "%s+", " ")) else ""
 		end
 		local body = ui.column {
 			w_full = true,
@@ -2026,7 +2080,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				exit = { opacity = 0, duration = 140 },
 				reorder = props.on_queue_reorder,
 				item_label = function(q: Queued): string
-					return q.text
+					return AttachmentMentions.prompt(q.text)
 				end,
 			}),
 		}

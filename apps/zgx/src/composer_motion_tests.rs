@@ -261,13 +261,17 @@ fn removing_last_attachment_to_skinny_avoids_transcript_repaint_storm() {
         app
     };
 
-    let drop_path = |app: &mut TestApp, path: PathBuf| {
-        let r = app.bounds("#transcript");
-        app.ui.dispatch(InputEvent::FilesDrop {
-            x: r.x + r.width / 2.,
-            y: r.y + r.height * 0.3,
-            paths: vec![path].into(),
-        });
+    let attach_cargo = |app: &mut TestApp, path: &PathBuf| {
+        let cmd = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            "attach_one_image"
+        } else {
+            "attach_one_file"
+        };
+        assert!(app.host.run_command(cmd), "command {cmd:?} did not run");
         app.frames(30);
     };
 
@@ -289,11 +293,11 @@ fn removing_last_attachment_to_skinny_avoids_transcript_repaint_storm() {
 
     let verify_shrink = |label: &str, path: PathBuf| -> TestApp {
         let mut app = build_app();
-        drop_path(&mut app, path);
+        attach_cargo(&mut app, &path);
         let expanded_h = app.bounds("#chat-composer").height;
         assert!(
             expanded_h > 180.0,
-            "{label}: expected expanded composer with cargo + inline chip, got {expanded_h}"
+            "{label}: expected expanded composer with unchipped cargo strip, got {expanded_h}"
         );
         let _ = app.ui.scene.borrow_mut().flush();
 
@@ -368,7 +372,7 @@ fn removing_last_attachment_to_skinny_avoids_transcript_repaint_storm() {
 
     // Re-attaching an image after 1 -> 0 must still open the Lightbox cleanly
     // (Lightbox.Host stays mounted on the composer root across 0 <-> 1 cargo).
-    drop_path(&mut img_app, img);
+    attach_cargo(&mut img_app, &img);
     img_app.click(r#"#chat-composer >> role:button ~"zgx""#);
     img_app.frames(6);
     assert!(

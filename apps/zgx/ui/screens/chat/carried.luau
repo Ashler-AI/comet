@@ -55,12 +55,26 @@ local function with_chats(words: string, chats: { { name: string, chat: string, 
 	return if string.find(words, "%S") then `{words}\n\n{block}` else block
 end
 
--- The upload and inline-mention name for a path-backed attachment: preserves
--- real filenames (including cleaned screenshots and pasted clipboard names),
--- appends the picture's extension for an Appshot whose name is a window title
--- so server/desktop/mobile recognize it as an image, and falls back to
--- `Image N` only if an image somehow has no name.
+local function is_numbered_image(item: any): boolean
+	return item.kind == "image" and item.inline_owned == true and item.rel == nil and item.named_mention ~= true and type(item.mention) == "number"
+end
+
+local function image_ext(item: any): string
+	local ext = if type(item.path) == "string" then string.match(item.path, "(%.[%w]+)$") else nil
+	if not ext and type(item.name) == "string" then
+		ext = string.match(item.name, "(%.[%w]+)$")
+	end
+	return ext or ".png"
+end
+
+-- The upload and inline-mention name for a path-backed attachment: inline-owned
+-- non-workspace images use `Image N.<ext>` (matching proto `attachment_mentions`),
+-- workspace/unchipped attachments preserve real filenames, and Appshots append
+-- the picture's extension when their name is a window title.
 function M.mention_name(item: any): string?
+	if is_numbered_image(item) then
+		return AttachmentMentions.image_label(item.mention) .. image_ext(item)
+	end
 	local name = if type(item.name) == "string" and item.name ~= "" then item.name else nil
 	local picture = item.kind == "image" or item.kind == "appshot"
 	if picture then
@@ -137,6 +151,8 @@ function M.label(item: any): string?
 		return Annotation.label(item.annotation.index or item.index or 0)
 	elseif item.kind == "text" then
 		return nil
+	elseif is_numbered_image(item) then
+		return AttachmentMentions.image_label(item.mention)
 	end
 	return if type(item.name) == "string" and item.name ~= "" then item.name else nil
 end
@@ -170,6 +186,8 @@ function M.mention(item: any): string?
 		return ChatLinks.link(item.name, item.chat)
 	elseif item.kind == "annotation" and item.annotation then
 		return Annotation.token(item.annotation)
+	elseif is_numbered_image(item) then
+		return AttachmentMentions.link(item.mention, nil)
 	elseif item.path and type(item.mention) == "number" then
 		local named = M.mention_name(item)
 		if named and named ~= "" then
@@ -202,7 +220,7 @@ function M.chip_spec(item: any): ComposerAtoms.ChipSpec?
 		return nil
 	end
 	local what, icon = M.kind(item)
-	local label = M.mention_name(item) or name
+	local label = if is_numbered_image(item) then name else (M.mention_name(item) or name)
 	return ComposerAtoms.from_cargo(item, label, link, what, icon)
 end
 
