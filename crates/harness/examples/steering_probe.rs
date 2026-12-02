@@ -53,20 +53,26 @@ async fn main() -> anyhow::Result<()> {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: interrupt.clone(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(vec![]);
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: interrupt.clone(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(vec![]);
+            rx
+        }),
+        turn: Default::default(),
+    };
     let mut stream =
         tokio::time::timeout(Duration::from_secs(90), harness.run(request, controls)).await??;
     let mut injected = false;

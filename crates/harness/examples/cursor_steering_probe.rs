@@ -21,21 +21,27 @@ async fn main() -> anyhow::Result<()> {
         model_options: Default::default(), cwd: workspace.path().to_string_lossy().into_owned(),
         sandbox: SandboxLevel::DangerFullAccess, auto_approve: true,
         access: Default::default(), plan: false,
+ code_mode: false,
+ zeron_mcp_only: false,
         attachments: vec![], worktree: None, resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = CursorHarness::new()
         .run(
             request,
-            RunControls { context: None, realtime: None, execution_lease: None,
-            steering,
-            interrupt: interrupt.clone(),
-            request_input: Box::new(|_| {
-                let (tx, rx) = oneshot::channel();
-                let _ = tx.send(vec![]);
-                rx
-            }),
-            turn: Default::default(), },
+            RunControls {
+                realtime: None,
+                execution_lease: None,
+                steering,
+                interrupt: interrupt.clone(),
+                request_input: Box::new(|_| {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(vec![]);
+                    rx
+                }),
+                turn: Default::default(),
+            },
         )
         .await?;
     let mut injected = false;

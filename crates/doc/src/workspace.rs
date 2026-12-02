@@ -103,11 +103,6 @@ impl WorkspaceDoc {
         row.insert("id", device.id.as_str())?;
         row.insert("name", device.name.as_str())?;
         row.insert("platform", device.platform.as_str())?;
-        set_opt_str(&row, "devboxProvider", device.devbox_provider.map(|provider| match provider {
-            zeron_proto::DeviceEnvironment::Namespace => "namespace",
-            zeron_proto::DeviceEnvironment::Boat => "boat",
-        }))?;
-        set_opt_str(&row, "devboxId", device.devbox_id.as_deref())?;
         set_opt_ms(&row, "lastSeenAt", device.last_seen_at)?;
         set_opt_ms(&row, "createdAt", device.created_at)?;
         set_opt_str(&row, "version", device.version.as_deref())?;
@@ -274,10 +269,6 @@ impl WorkspaceDoc {
             )?,
             None => row.delete("sourceContext")?,
         }
-        match &chat.crew {
-            Some(crew) => row.insert("crew", LoroValue::from(serde_json::to_value(crew)?))?,
-            None => row.delete("crew")?,
-        }
         match &chat.config {
             Some(config) => row.insert("config", LoroValue::from(serde_json::to_value(config)?))?,
             None => row.delete("config")?,
@@ -306,6 +297,7 @@ impl WorkspaceDoc {
         set_opt_str(&row, "parentChatId", chat.parent_chat_id.as_deref())?;
         set_opt_ms(&row, "lastSeenAt", chat.last_seen_at)?;
         set_opt_str(&row, "parentChatId", chat.parent_chat_id.as_deref())?;
+        set_opt_str(&row, "childKind", chat.child_kind.map(zeron_proto::ChildKind::as_str))?;
         self.doc.commit();
         Ok(())
     }
@@ -646,10 +638,6 @@ pub(crate) struct RawDevice {
     name: String,
     platform: String,
     #[serde(default)]
-    devbox_provider: Option<zeron_proto::DeviceEnvironment>,
-    #[serde(default)]
-    devbox_id: Option<String>,
-    #[serde(default)]
     last_seen_at: Option<i64>,
     #[serde(default)]
     created_at: Option<i64>,
@@ -672,8 +660,6 @@ impl From<RawDevice> for Device {
             id: raw.id,
             name: raw.name,
             platform: raw.platform,
-            devbox_provider: raw.devbox_provider,
-            devbox_id: raw.devbox_id,
             last_seen_at: raw.last_seen_at.map(dt),
             created_at: raw.created_at.map(dt),
             version: raw.version,
@@ -700,13 +686,21 @@ pub(crate) struct RawSpace {
     #[serde(default)]
     repository_id: Option<String>,
     github_repo: Option<String>,
+    /// (Read leniently: a malformed icon is no icon, never a lost row.)
+    #[serde(default)]
+    icon: Option<serde_json::Value>,
     #[serde(default)]
     created_at: i64,
 }
 
 impl From<RawSpace> for Space {
     fn from(raw: RawSpace) -> Self {
+        let icon = raw
+            .icon
+            .and_then(|v| serde_json::from_value::<zeron_proto::SpaceIcon>(v).ok())
+            .and_then(|icon| icon.normalized().ok().flatten());
         Space {
+            icon,
             id: raw.id,
             device_id: raw.device_id,
             path: raw.path,
@@ -766,8 +760,18 @@ pub(crate) struct RawChat {
     room_gen: Option<u32>,
     #[serde(default)]
     parent_chat_id: Option<String>,
+    /// LENIENT, as `config`: a kind from a newer peer reads as none.
+    #[serde(default, deserialize_with = "zeron_proto::lenient_child_kind")]
+    child_kind: Option<zeron_proto::ChildKind>,
+    /// Its sleep, a field apiece so each is its own last write
+    /// ([`crate::RegistryDoc::set_chat_sleep`]): until (ms; none, awake),
+    /// when it was put to sleep, and when it woke early.
     #[serde(default)]
-    crew: Option<zeron_proto::CrewChatMetadata>,
+    sleep_until: Option<i64>,
+    #[serde(default)]
+    slept_at: Option<i64>,
+    #[serde(default)]
+    sleep_woke_at: Option<i64>,
 }
 
 /// Decode a chat row's `config` leniently: unknown enum values (a newer
@@ -810,7 +814,12 @@ impl From<RawChat> for Chat {
             last_seen_at: raw.last_seen_at.map(dt),
             room_gen: raw.room_gen,
             parent_chat_id: raw.parent_chat_id,
-            crew: raw.crew,
+            child_kind: raw.child_kind,
+            sleep: raw.sleep_until.map(|until| zeron_proto::ChatSleep {
+                until: dt(until),
+                at: dt(raw.slept_at.unwrap_or(until)),
+                woke_at: raw.sleep_woke_at.map(dt),
+            }),
         }
     }
 }
@@ -833,6 +842,20 @@ pub(crate) struct RawSession {
     updated_at: i64,
     #[serde(default)]
     running_subagents: u32,
+    #[serde(default)]
+    background_tasks: Vec<zeron_proto::BackgroundTask>,
+    /// LENIENT, as a chat's `config`: a wait this build can't read (a newer
+    /// peer's) costs the wait, not the row.
+    #[serde(default, deserialize_with = "lenient_waiting")]
+    waiting: Option<zeron_proto::SessionWaiting>,
+}
+
+fn lenient_waiting<'de, D>(deserializer: D) -> Result<Option<zeron_proto::SessionWaiting>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 impl From<RawSession> for Session {
@@ -847,6 +870,8 @@ impl From<RawSession> for Session {
             last_turn_outcome: raw.last_turn_outcome,
             terminal_activity: raw.terminal_activity,
             running_subagents: raw.running_subagents,
+            background_tasks: raw.background_tasks,
+            waiting: raw.waiting,
         }
     }
 }
@@ -865,8 +890,6 @@ mod tests {
             id: id.into(),
             name: name.into(),
             platform: "linux".into(),
-            devbox_provider: None,
-            devbox_id: None,
             last_seen_at: Some(ts(1_000)),
             created_at: Some(ts(500)),
             version: Some("0.1.0".into()),
@@ -908,7 +931,6 @@ mod tests {
     fn chat(id: &str, device_id: &str) -> Chat {
         Chat {
             id: id.into(),
-            crew: None,
             device_id: device_id.into(),
             title: Some("First chat".into()),
             archived: false,
@@ -932,9 +954,11 @@ mod tests {
             harness_session_cwd: None,
             harness_session_harness: None,
             parent_chat_id: Some("parent-chat".into()),
+            child_kind: None,
             space_id: None,
             last_seen_at: None,
             room_gen: None,
+            sleep: None,
         }
     }
 
@@ -949,6 +973,7 @@ mod tests {
             checkout_id: None,
             repository_id: None,
             github_repo: None,
+            icon: None,
             created_at: ts(1_500),
         }
     }
@@ -964,6 +989,8 @@ mod tests {
             last_turn_outcome: None,
             terminal_activity: None,
             running_subagents: 0,
+            background_tasks: Vec::new(),
+            waiting: None,
         }
     }
 
@@ -1040,6 +1067,19 @@ mod tests {
             .delete("lastCompletedTurn")
             .unwrap();
         assert_eq!(ws.read_sessions().unwrap()[0].last_completed_turn, None);
+    }
+
+    #[test]
+    fn a_child_kind_round_trips() {
+        let ws = WorkspaceDoc::new();
+        let mut sub = chat("chat-1", "dev-a");
+        sub.child_kind = Some(zeron_proto::ChildKind::Subagent);
+        ws.upsert_chat(&sub).unwrap();
+        assert_eq!(ws.chat("chat-1").unwrap(), Some(sub.clone()));
+        // Cleared by a full-row upsert without one.
+        sub.child_kind = None;
+        ws.upsert_chat(&sub).unwrap();
+        assert_eq!(ws.chat("chat-1").unwrap().unwrap().child_kind, None);
     }
 
     #[test]

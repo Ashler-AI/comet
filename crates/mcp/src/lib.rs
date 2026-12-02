@@ -16,14 +16,16 @@
 //! environment. Every send from such an agent is then attributed to its
 //! originating chat, and a chat can never message itself.
 
-pub mod computer_use;
+pub mod http;
 mod jsonrpc;
+pub mod proxy;
 mod tools;
 mod transcript;
 mod zeron;
 
+pub use http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyResponse};
 pub use jsonrpc::serve_stdio;
-pub use tools::{ToolDef, Tools};
+pub use tools::{ListedTool, ToolDef, Tools};
 pub use transcript::{RenderOptions, RenderedMessage, render_entries};
 pub use zeron::{Origin, Zeron};
 
@@ -32,11 +34,12 @@ pub use zeron::{Origin, Zeron};
 pub struct McpConfig {
     /// Loopback IPC port of the engine to proxy (`ZERON_IPC_PORT`, default 27654).
     pub ipc_port: u16,
-    /// The engine's data dir, whose `ipc-token` authenticates the IPC dial
-    /// (`ZERON_DATA_DIR`; the `zeron` binary fills in its default). The token
-    /// itself is resolved at every dial — `ZERON_IPC_TOKEN`, then the
-    /// `ZERON_IPC_TOKEN_FILE` the engine injects, then `{data_dir}/ipc-token`
-    /// — so a long-lived server follows the engine across restarts.
+    /// The engine's data dir, whose `ipc-token-agent` authenticates the IPC
+    /// dial (`ZERON_DATA_DIR`; the `zeron` binary fills in its default). The
+    /// token itself is resolved at every dial — the `ZERON_IPC_TOKEN_FILE`
+    /// the engine injects, else `{data_dir}/ipc-token-agent`, never the
+    /// app's full token — so a long-lived server follows the engine across
+    /// restarts and reaches only what its tools need.
     pub data_dir: Option<std::path::PathBuf>,
     /// The chat whose agent spawned this server, when injected by the engine.
     pub origin: Origin,
@@ -66,9 +69,4 @@ pub async fn run(config: McpConfig) -> anyhow::Result<()> {
     let zeron = Zeron::new(config.ipc_port, config.data_dir, config.origin);
     let tools = Tools::new(std::sync::Arc::new(zeron));
     serve_stdio(std::sync::Arc::new(tools)).await
-}
-
-/// Run Crew's native desktop computer-use MCP server on stdin/stdout until stdin closes.
-pub async fn run_computer_use() -> anyhow::Result<()> {
-    computer_use::run_stdio().await
 }

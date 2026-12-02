@@ -147,10 +147,13 @@ async fn steer_now_interrupts_a_streaming_answer() {
                     auto_approve: true,
                     access: Default::default(),
                     plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
                     attachments: vec![],
                     worktree: None,
                     resume: None,
                     env: Default::default(),
+                    extra_mcp: Vec::new(),
                 },
             },
         )

@@ -1,10 +1,33 @@
-//! Engine authentication: explicit WorkOS, resource-bound Scaffold, or opt-in dev.
-//! Scaffold OAuth and device-grant contracts live in zeron_sync::scaffold_auth
-//! so mobile and desktop share the same trust boundaries.
+//! Auth — the engine owns the WorkOS session for its device (feature-inventory §3.7,
+//! ARCHITECTURE §5). Port of zeron's `apps/backend/src/auth.ts`.
+//!
+//! The engine is a public client: it builds the AuthKit authorize URL itself but
+//! delegates the secret-bearing **code exchange** and **refresh** to the edge Worker
+//! (`/auth/exchange`, `/auth/refresh` — the WorkOS API key lives only there).
+//!
+//! Three modes:
+//! - **Runner** (a Cloud device — `{data_dir}/runner.json`, see [`crate::runner`]): always
+//!   signed in as the enrolled `{userId}` in `{orgId}`; bearers are runner JWTs minted by a
+//!   signed `POST /runner/token`, cached + refreshed with the same single-flight, cooldown
+//!   and background loop as WorkOS. Never touches `session.json` or WorkOS.
+//! - **Dev** (no WorkOS client id configured, or the edge reports `auth: "dev"`): always
+//!   signed in; the bearer IS the configured user id (current M2/M3 behavior).
+//! - **WorkOS**: authorization-code flow. Headed devices use a loopback callback server
+//!   on an ephemeral port; headless devices use the paste-code flow (the redirect is the
+//!   edge's hosted `/auth/cli/callback` page, which shows `state.code` to paste back via
+//!   stdin or the `CompleteSignIn` RPC). The refresh token is persisted 0600 in the data
+//!   dir; access tokens are cached with dual-clock expiry (monotonic AND wall, whichever
+//!   aged more — see [`AccessEntry`]) and refreshed on demand plus by a background loop,
+//!   so the device-room relay and room clients always dial with a live `?token=`, even
+//!   on the first redial after a laptop wakes from sleep. Org onboarding: an org-less session is `NeedsOrganization`; `SelectOrg`
+//!   runs an org-scoped refresh and the state follows the returned token's `org_id`.
+//!
+//! Crew adds a fourth, **Scaffold** (`AuthConfig::scaffold`, see `crew_auth.rs`), which
+//! replaces WorkOS and dev mode alike. And dev mode is only ever explicit here
+//! (`AuthConfig::allow_dev_auth`): no WorkOS client id alone signs nobody in.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -16,18 +39,27 @@ use tokio::sync::watch;
 use crate::EngineError;
 use crate::http_error::describe_http_error;
 use zeron_rpc::TokenError;
-use zeron_proto::AccessToken;
-use zeron_sync::scaffold_auth::{
-    AuthError as ScaffoldError, DeviceConfig, ScaffoldAuth, ScaffoldConfig, ScaffoldSession,
-};
+
+// Crew: Scaffold sign-in, a child module so it reaches this one's state.
+#[path = "crew_auth.rs"]
+mod crew;
+pub use crew::{DeviceGrantAuthority, ProfileTokens, SCAFFOLD_UNSUPPORTED, ScaffoldScope};
 
 const SIGN_IN_TTL: Duration = Duration::from_secs(15 * 60);
 /// Refresh when the cached token has less than this much life left.
 const TOKEN_SLACK: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_RETRY_BASE: Duration = Duration::from_secs(1);
+/// A Cloud runner has nothing else to do until its first token, and a machine
+/// just restored often loses its first outbound connection: try again soon,
+/// and don't let one lost SYN hold a whole `HTTP_TIMEOUT`.
+const RUNNER_RETRY_BASE: Duration = Duration::from_millis(250);
+const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// DNS can recover without an OS path event. Keep polling even at the cap.
 const REFRESH_RETRY_CAP: Duration = Duration::from_secs(5);
+/// A runner whose key the edge rejected (device deleted/revoked) retries
+/// this slowly: it stays dark, but recovers if the rejection was transient.
+const RUNNER_REJECTED_RETRY: Duration = Duration::from_secs(60);
 
 type RefreshFlight =
     futures::future::Shared<futures::future::BoxFuture<'static, Result<Option<String>, String>>>;
@@ -44,6 +76,8 @@ struct RefreshFailure {
     at: tokio::time::Instant,
     wall: std::time::SystemTime,
     delay: Duration,
+    /// The authority said how long to wait (Crew: Scaffold's Retry-After):
+    /// a connectivity hint doesn't cut it short ([`Auth::retry_refresh`]).
     server_cooldown: bool,
 }
 
@@ -142,13 +176,52 @@ impl Serialize for AuthState {
 // Config + construction
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+/// Which screen the hosted sign-in opens on (AuthKit's `screen_hint`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenHint {
+    #[serde(rename = "sign-in")]
+    SignIn,
+    #[serde(rename = "sign-up")]
+    SignUp,
+}
+
+/// How a headed sign-in opens (`SignIn {screenHint?, fresh?}`). The default
+/// is the hosted page's own default, exactly as before these existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInOptions {
+    #[serde(default)]
+    pub screen_hint: Option<ScreenHint>,
+    /// Ask afresh (`max_age=0`): the hosted page doesn't go on as the
+    /// account the browser is still signed into.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+impl SignInOptions {
+    /// What the options add to the authorize URL's query (empty for none).
+    fn query(&self) -> String {
+        let mut query = String::new();
+        match self.screen_hint {
+            Some(ScreenHint::SignIn) => query.push_str("&screen_hint=sign-in"),
+            Some(ScreenHint::SignUp) => query.push_str("&screen_hint=sign-up"),
+            None => {}
+        }
+        if self.fresh {
+            query.push_str("&max_age=0");
+        }
+        query
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AuthConfig {
     /// Edge base URL (`/auth/*` routes).
     pub edge_url: String,
     /// Data dir for the persisted session (`session.json`, 0600).
     pub data_dir: PathBuf,
-    /// Explicit WorkOS mode; absent credentials do not opt into development.
+    /// WorkOS client id; `None` = dev mode when [`Self::allow_dev_auth`],
+    /// else signed out with no authority (Crew).
     pub workos_client_id: Option<String>,
     /// WorkOS API base (authorize URL host).
     pub workos_api_base: String,
@@ -156,20 +229,14 @@ pub struct AuthConfig {
     pub dev_user_id: String,
     /// Loopback callback port; `None` = ephemeral.
     pub callback_port: Option<u16>,
-    /// Managed Crew authority. Missing/invalid configuration never enables dev auth.
-    pub scaffold: Option<ScaffoldConfig>,
-    pub device: Option<DeviceConfig>,
+    /// Crew: the Scaffold authority. Set, it replaces WorkOS and dev mode;
+    /// invalid, it signs nobody in (never dev mode).
+    pub scaffold: Option<zeron_sync::scaffold_auth::ScaffoldConfig>,
+    /// Crew: a sandbox host's one-use device grant (never a user's credential).
+    pub device: Option<zeron_sync::scaffold_auth::DeviceConfig>,
+    /// Crew: dev mode (always signed in, bearer = user id) only when this
+    /// says so, never because a WorkOS client id is missing or empty.
     pub allow_dev_auth: bool,
-}
-
-impl std::fmt::Debug for AuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthConfig").field("edge_url", &self.edge_url)
-            .field("data_dir", &self.data_dir).field("scaffold", &self.scaffold)
-            .field("device", &self.device).field("workos_client_id", &self.workos_client_id)
-            .field("workos_api_base", &self.workos_api_base).field("callback_port", &self.callback_port)
-            .field("dev_user_id", &"<redacted>").field("allow_dev_auth", &self.allow_dev_auth).finish()
-    }
 }
 
 impl AuthConfig {
@@ -189,7 +256,7 @@ impl AuthConfig {
 }
 
 /// The persisted session (refresh token + user + last org scope).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSession {
     refresh_token: String,
@@ -232,6 +299,15 @@ impl AccessEntry {
         }
     }
 
+    fn with_ttl(token: String, ttl: Duration) -> Self {
+        Self {
+            token,
+            ttl,
+            got_at: Instant::now(),
+            got_wall: std::time::SystemTime::now(),
+        }
+    }
+
     fn remaining(&self) -> Duration {
         let monotonic = self.got_at.elapsed();
         let wall = std::time::SystemTime::now()
@@ -243,11 +319,6 @@ impl AccessEntry {
 
 struct AuthInner {
     config: AuthConfig,
-    scaffold: Option<ScaffoldAuth>,
-    scaffold_session: Mutex<Option<ScaffoldSession>>,
-    /// Startup workspace intent only, never evidence of verified authority.
-    loaded_scaffold_session: bool,
-    device_mode: bool,
     /// `Some(client_id)` = WorkOS mode; `None` = dev mode.
     workos: Option<String>,
     /// Whether construction loaded a parseable WorkOS session. This is an
@@ -261,27 +332,104 @@ struct AuthInner {
     /// Pending OAuth states plus the cancellation generation that fences code
     /// exchanges already in flight when sign-out occurs.
     sign_in: Mutex<SignInLifecycle>,
-    /// Single-flight refresh/verification. Rotating credentials must finish even
-    /// if an individual HTTP/WS consumer cancels its wait.
+    /// Single-flight refresh: WorkOS refresh tokens are single-use (rotated per
+    /// exchange); two concurrent refreshes would race and could revoke the session.
     refresh_gate: tokio::sync::Mutex<()>,
-    /// Set during managed-engine shutdown after any rotating credential has
-    /// finished. No later consumer may start another exchange in this process.
-    refresh_quiesced: AtomicBool,
+    /// The flight in the air, and the sign-in generation it serves: a
+    /// replaced session never shares the old one's (Crew).
     refresh_flight: Mutex<Option<(u64, RefreshFlight)>>,
+    /// Set at shutdown ([`Auth::quiesce_refresh`]): no refresh after.
+    refresh_quiesced: std::sync::atomic::AtomicBool,
     /// Failed refreshes are shared across every HTTP/WS token consumer, not
     /// just delayed by the background loop. Resettable without waiting on HTTP.
     refresh_retry: Mutex<RefreshRetry>,
     retry_tx: watch::Sender<u64>,
     /// Loopback callback listener port, bound lazily on the first headed sign-in.
     loopback: tokio::sync::Mutex<Option<u16>>,
+    /// `Some` = runner mode (a Cloud device's enrolled identity).
+    runner: Option<Arc<crate::runner::RunnerIdentity>>,
+    /// The edge definitively rejected the runner's signed token request
+    /// (deleted/revoked device): bearer consumers see `SignedOut`.
+    runner_rejected: std::sync::atomic::AtomicBool,
+    /// The step-up ticket of the last interactive sign-in (`stepUp` from
+    /// `/auth/exchange`): proof a person just signed in, which binding a new
+    /// plugin signing key and deleting the account need. Memory only, never
+    /// on disk or over IPC; until it expires (10 min at most).
+    step_up: Mutex<Option<(String, Instant)>>,
+    /// Sign-ins begun as a step-up for the account signed in now
+    /// ([`Auth::start_step_up`]): their exchange keeps the ticket and
+    /// nothing else.
+    step_up_states: Mutex<std::collections::HashSet<String>>,
+    /// [`Auth::on_fresh_ticket`].
+    fresh_ticket: Mutex<Option<FreshTicketHook>>,
+    /// Crew: the Scaffold authority, its helper and verified credential.
+    crew: crew::CrewAuth,
+}
+
+/// The longest a step-up ticket is kept.
+const STEP_UP_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long a sign-in waits on what must happen while its ticket is fresh
+/// ([`Auth::on_fresh_ticket`]) before it's announced anyway.
+const FRESH_TICKET_WAIT: Duration = Duration::from_secs(8);
+
+/// What runs when an interactive sign-in (or step-up) brings a fresh ticket,
+/// given the signed-in user's id: before a sign-in is announced, so before
+/// the app restarts the engine and the in-memory ticket is gone.
+pub type FreshTicketHook =
+    Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Why [`Auth::delete_account`] didn't.
+#[derive(Debug)]
+pub enum DeleteAccountError {
+    /// The edge wants a fresh sign-in first ([`Auth::start_step_up`]).
+    StepUpRequired,
+    /// No account is signed in here.
+    SignedOut,
+    /// The edge couldn't be reached (the text says why).
+    Offline(String),
+    /// The edge refused: `invalid` (the address typed isn't the account's),
+    /// `last_admin` (the only admin of `organization`, which others are in),
+    /// `busy` (another admin change is under way: try again), or `upstream`
+    /// (anything else on the edge's side).
+    Refused { code: String, organization: Option<String> },
+}
+
+impl DeleteAccountError {
+    /// Its stable code: `step_up_required`, `signed_out`, `offline`, or the
+    /// edge's (`invalid`, `last_admin`, `busy`, `upstream`).
+    pub fn code(&self) -> &str {
+        match self {
+            DeleteAccountError::StepUpRequired => "step_up_required",
+            DeleteAccountError::SignedOut => "signed_out",
+            DeleteAccountError::Offline(_) => "offline",
+            DeleteAccountError::Refused { code, .. } => code,
+        }
+    }
+}
+
+impl std::fmt::Display for DeleteAccountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteAccountError::StepUpRequired => write!(f, "Sign in again to confirm it's you, then delete the account"),
+            DeleteAccountError::SignedOut => write!(f, "Sign in first"),
+            DeleteAccountError::Offline(why) => write!(f, "Zeron couldn't reach its server: {why}"),
+            DeleteAccountError::Refused { code, organization } => match (code.as_str(), organization) {
+                ("invalid", _) => write!(f, "That isn't this account's email address"),
+                ("last_admin", Some(org)) => write!(f, "You're the only admin of {org}: make someone else an admin first"),
+                ("last_admin", None) => write!(f, "You're the only admin of an organization others are in: make someone else an admin first"),
+                ("busy", _) => write!(f, "Another change to your organizations is under way; try again in a moment"),
+                _ => write!(f, "The account couldn't be deleted right now; try again later"),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
 struct SignInLifecycle {
     generation: u64,
-    invalidated: bool,
-    device_refresh_at: i64,
     pending: HashMap<String, Instant>,
+    /// Crew: the Scaffold credential's lifecycle, fenced by the same lock.
+    crew: crew::Lifecycle,
 }
 
 /// The auth service — cheap to clone by `Arc`.
@@ -291,33 +439,16 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// Construct signed out; persisted managed authority is verified asynchronously.
+    /// Build from config: WorkOS when a client id is configured; Crew's
+    /// Scaffold authority instead of either when one is; dev mode only when
+    /// [`AuthConfig::allow_dev_auth`] says so; else signed out.
     pub fn new(mut config: AuthConfig) -> Self {
-        let scaffold = config.scaffold.clone().and_then(|config| ScaffoldAuth::new(config).ok());
-        let device_file = config.data_dir.join("scaffold-device-session.json");
-        let device_mode = config.device.is_some() || device_file.exists();
-        let scaffold_session = if device_mode {
-            zeron_sync::scaffold_auth::load_session(&device_file).ok().flatten().filter(|session| {
-                session.device.as_ref().is_some_and(|saved| config.device.as_ref().is_none_or(|device| {
-                    // A new grant re-enrolls; a consumed grant restores its durable credential.
-                    device.join_grant.is_empty() || device.join_grant.strip_prefix("cg1.")
-                        .and_then(|grant| grant.split_once('.'))
-                        .is_some_and(|(id, _)| id == saved.grant_id)
-                }))
-            })
-        } else if config.scaffold.is_some() {
-            zeron_sync::scaffold_auth::load_session(&config.data_dir.join("scaffold-session.json")).ok().flatten().filter(|session| session.device.is_none())
-        } else { None };
-        if config.device.is_none() {
-            config.device = scaffold_session.as_ref().and_then(|session| session.device.as_ref()).map(|device| DeviceConfig {
-                join_grant: String::new(), device_id: device.device_id.clone(), session_id: device.session_id.clone(),
-                deployment_id: device.deployment_id.clone(), sandbox_id: device.sandbox_id.clone(), lifecycle_epoch: device.lifecycle_epoch,
-            });
-        }
+        // Crew: signed out until a retained credential is verified.
+        let crew = crew::CrewAuth::load(&mut config);
         let workos = config
             .workos_client_id
             .clone()
-            .filter(|_| config.scaffold.is_none() && !device_mode)
+            .filter(|_| !crew.enabled())
             .filter(|s| !s.trim().is_empty());
         let session_file = config.data_dir.join("session.json");
         let stored: Option<StoredSession> = if workos.is_some() {
@@ -328,7 +459,7 @@ impl Auth {
             None
         };
         let initial = match (&workos, &stored) {
-            (None, _) if config.allow_dev_auth && config.scaffold.is_none() && !device_mode => AuthState::SignedIn {
+            (None, _) if config.allow_dev_auth && !crew.enabled() => AuthState::SignedIn {
                 user: AuthUser {
                     id: config.dev_user_id.clone(),
                     email: config.dev_user_id.clone(),
@@ -336,25 +467,48 @@ impl Auth {
                 },
                 org_id: None,
             },
+            (None, _) => AuthState::SignedOut,
             (Some(_), Some(session)) => state_for(session.user.clone(), session.org_id.clone()),
             (Some(_), None) => AuthState::SignedOut,
-            (None, _) => AuthState::SignedOut,
         };
         let loaded_workos_session = workos.is_some() && stored.is_some();
-        let loaded_scaffold_session = scaffold_session.is_some();
+        Self::assemble(config, workos, loaded_workos_session, stored, initial, None, crew)
+    }
+
+    /// Runner mode: a Cloud device authenticating with its enrolled key. The
+    /// identity is fixed (`SignedIn{user: userId, org: orgId}`); WorkOS and
+    /// `session.json` are never consulted.
+    pub fn new_runner(config: AuthConfig, identity: Arc<crate::runner::RunnerIdentity>) -> Self {
+        let initial = AuthState::SignedIn {
+            user: AuthUser {
+                id: identity.user_id().to_string(),
+                email: String::new(),
+                name: None,
+            },
+            org_id: Some(identity.org_id().to_string()),
+        };
+        Self::assemble(config, None, false, None, initial, Some(identity), crew::CrewAuth::default())
+    }
+
+    fn assemble(
+        config: AuthConfig,
+        workos: Option<String>,
+        loaded_workos_session: bool,
+        stored: Option<StoredSession>,
+        initial: AuthState,
+        runner: Option<Arc<crate::runner::RunnerIdentity>>,
+        crew: crew::CrewAuth,
+    ) -> Self {
         let (state_tx, _) = watch::channel(initial);
         let (token_tx, _) = watch::channel(0);
         let (retry_tx, _) = watch::channel(0);
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut http = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+        if runner.is_some() {
+            http = http.connect_timeout(RUNNER_CONNECT_TIMEOUT);
+        }
+        let http = http.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(AuthInner {
-                scaffold,
-                scaffold_session: Mutex::new(scaffold_session),
-                loaded_scaffold_session,
-                device_mode,
                 config,
                 workos,
                 loaded_workos_session,
@@ -365,34 +519,73 @@ impl Auth {
                 access: Mutex::new(None),
                 sign_in: Mutex::new(SignInLifecycle::default()),
                 refresh_gate: tokio::sync::Mutex::new(()),
-                refresh_quiesced: AtomicBool::new(false),
                 refresh_flight: Mutex::new(None),
+                refresh_quiesced: std::sync::atomic::AtomicBool::new(false),
                 refresh_retry: Mutex::new(RefreshRetry::default()),
                 retry_tx,
                 loopback: tokio::sync::Mutex::new(None),
+                runner,
+                runner_rejected: std::sync::atomic::AtomicBool::new(false),
+                step_up: Mutex::new(None),
+                step_up_states: Mutex::new(std::collections::HashSet::new()),
+                fresh_ticket: Mutex::new(None),
+                crew,
             }),
         }
     }
 
-    /// Revalidate persisted credentials before a managed profile can be selected.
-    pub async fn detect(config: AuthConfig) -> Self {
-        let auth = Self::new(config);
-        if auth.scaffold_enabled()
-            && let Err(error) = auth.access_token().await
-        {
-            if auth.device_mode() {
-                tracing::error!(%error, "Crew sandbox device authentication failed; native host startup requires verified authority");
-            } else if auth.loaded_scaffold_session() {
-                match error {
-                    TokenError::TemporarilyUnavailable(_) => tracing::warn!("initial managed session verification unavailable; synced profile requires verified authority"),
-                    TokenError::SignedOut => tracing::warn!("initial managed session verification rejected; synced workspace remains unavailable"),
-                }
+    /// Whether this is a Cloud runner (enrolled key, no WorkOS session).
+    pub fn is_runner(&self) -> bool {
+        self.inner.runner.is_some()
+    }
+
+    /// The runner identity (signing key + ids), in runner mode.
+    pub fn runner_identity(&self) -> Option<Arc<crate::runner::RunnerIdentity>> {
+        self.inner.runner.clone()
+    }
+
+    fn runner_rejected(&self) -> bool {
+        self.inner
+            .runner_rejected
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Like [`Auth::new`], but additionally probes `{edge}/health`: an edge running in
+    /// dev auth mode forces dev mode even when a client id is configured (matching the
+    /// edge's "bearer = user id" verification). Crew: only where dev auth is
+    /// explicitly allowed, never in place of a Scaffold authority; and a
+    /// retained Scaffold credential is verified before a profile is chosen.
+    pub async fn detect(mut config: AuthConfig) -> Self {
+        if config.workos_client_id.is_some() && config.allow_dev_auth && config.scaffold.is_none() {
+            #[derive(Deserialize)]
+            struct Health {
+                auth: Option<String>,
+            }
+            let url = format!("{}/health", config.edge_url.trim_end_matches('/'));
+            let probe = async {
+                reqwest::Client::new()
+                    .get(&url)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?
+                    .json::<Health>()
+                    .await
+                    .ok()
+            };
+            if let Some(health) = probe.await
+                && health.auth.as_deref() == Some("dev")
+            {
+                tracing::info!("auth: edge is in dev mode — using dev bearer");
+                config.workos_client_id = None;
             }
         }
+        let auth = Self::new(config);
+        auth.verify_retained_scaffold().await;
         auth
     }
 
-    /// Configured audience for authenticated edge requests, including releases.
+    /// The edge this auth signs in against.
     pub fn edge_url(&self) -> &str {
         &self.inner.config.edge_url
     }
@@ -401,187 +594,17 @@ impl Auth {
         self.inner.workos.is_some()
     }
 
-    pub fn scaffold_enabled(&self) -> bool {
-        self.inner.config.scaffold.is_some() || self.inner.device_mode
-    }
-
-    pub fn device_mode(&self) -> bool { self.inner.device_mode }
-
-    pub fn dev_enabled(&self) -> bool {
-        self.inner.config.allow_dev_auth && !self.scaffold_enabled() && !self.workos_enabled()
-    }
-
-    pub fn capabilities(&self) -> Vec<String> {
-        if !self.state().is_signed_in() { return Vec::new(); }
-        lock(&self.inner.scaffold_session).as_ref().map(|session| session.identity.capabilities.clone()).unwrap_or_default()
-    }
-
-    pub fn has_capability(&self, capability: &str) -> bool {
-        self.state().is_signed_in() && lock(&self.inner.scaffold_session).as_ref()
-            .is_some_and(|session| session.identity.capabilities.iter().any(|value| value == capability))
-    }
-
-    pub fn verified_scope(&self) -> Option<zeron_proto::CollaborationScope> {
-        if !self.state().is_signed_in() { return None; }
-        let session = lock(&self.inner.scaffold_session);
-        let session = session.as_ref()?;
-        Some(zeron_proto::CollaborationScope {
-            project_id: session.identity.project_scope.clone(),
-            deployment_id: session.identity.deployment_id.clone(),
-            session_id: session.device.as_ref().map(|device| device.session_id.clone()),
-            unknown: Default::default(),
-        })
-    }
-
-    pub fn verified_profile_key(&self) -> Option<String> {
-        if !self.state().is_signed_in() { return None; }
-        lock(&self.inner.scaffold_session).as_ref().map(zeron_sync::scaffold_auth::profile_key)
-    }
-
-    pub fn device_grant_authority(&self) -> Option<DeviceGrantAuthority> {
-        if !self.state().is_signed_in() { return None; }
-        let stored = lock(&self.inner.scaffold_session);
-        let session = stored.as_ref()?;
-        let device = session.device.as_ref()?;
-        if device.expires_at <= chrono::Utc::now().timestamp_millis() { return None; }
-        Some(DeviceGrantAuthority {
-            grant_id: device.grant_id.clone(), expires_at: device.expires_at,
-            principal_subject: session.identity.user_id.clone(),
-            scope: zeron_proto::CollaborationScope { project_id: session.identity.project_scope.clone(), deployment_id: Some(device.deployment_id.clone()), session_id: Some(device.session_id.clone()), unknown: Default::default() },
-            sandbox_id: device.sandbox_id.clone(), device_id: device.device_id.clone(),
-            lifecycle_epoch: device.lifecycle_epoch, capabilities: session.identity.capabilities.clone(),
-        })
-    }
-
-    pub fn verified_scaffold_session(&self) -> Option<ScaffoldSession> {
-        let _lifecycle = lock(&self.inner.sign_in);
-        if !self.state().is_signed_in() { return None; }
-        lock(&self.inner.scaffold_session).clone()
-    }
-
-    /// A retained session reserves the synced boundary, not its unverified identity.
-    /// Like loaded_workos_session, sign-out cannot rewrite this startup fact.
-    pub fn loaded_scaffold_session(&self) -> bool {
-        self.inner.loaded_scaffold_session
-    }
-
-    /// Only retained user credentials may defer startup for background verification.
-    /// Device bootstrap stays fail closed; rejection/sign-out removes this pending state.
-    pub fn pending_scaffold_verification(&self) -> bool {
-        let _lifecycle = lock(&self.inner.sign_in);
-        !self.device_mode()
-            && self.inner.scaffold.is_some()
-            && !self.inner.state_tx.borrow().is_signed_in()
-            && lock(&self.inner.scaffold_session).is_some()
-    }
-
-    pub fn is_authenticated_mode(&self) -> bool {
-        self.scaffold_enabled() || self.workos_enabled()
-    }
-
-    pub fn verified_owner_email(&self) -> Option<String> {
-        if !self.state().is_signed_in() { return None; }
-        lock(&self.inner.scaffold_session).as_ref().map(|session| session.identity.email.clone())
-    }
-
-    fn install_scaffold_session(&self, session: ScaffoldSession, lifecycle: &mut SignInLifecycle) {
-        let state = state_for(AuthUser { id: session.identity.user_id.clone(), email: session.identity.email.clone(), name: session.identity.name.clone() }, Some(session.identity.project_scope.clone()));
-        let changed = lifecycle.invalidated || lock(&self.inner.scaffold_session).as_ref().is_none_or(|old| old.access_token != session.access_token);
-        lifecycle.invalidated = false;
-        lifecycle.device_refresh_at = session.device.as_ref().map_or(0, |device| {
-            // Short or unchanged grants must not make the background loop spin.
-            device.expires_at.saturating_sub(TOKEN_SLACK.as_millis() as i64)
-                .max(chrono::Utc::now().timestamp_millis().saturating_add(1_000))
-        });
-        *lock(&self.inner.scaffold_session) = Some(session);
-        self.inner.state_tx.send_if_modified(|old| {
-            if *old == state { false } else { *old = state; true }
-        });
-        if changed { self.inner.token_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1)); }
-    }
-
-    /// Called only under refresh_gate; commit is fenced against sign-out and
-    /// credential/profile replacement by the same lifecycle as OAuth callbacks.
-    async fn scaffold_refresh_locked(&self) -> Result<Option<String>, ScaffoldError> {
-        let helper = self.inner.scaffold.as_ref().ok_or_else(|| ScaffoldError::Unavailable {
-            message: "Scaffold auth is not configured correctly".into(), retry_after: None,
-        })?;
-        let (generation, invalidated, refresh_at, current) = {
-            let lifecycle = lock(&self.inner.sign_in);
-            (lifecycle.generation, lifecycle.invalidated, lifecycle.device_refresh_at, lock(&self.inner.scaffold_session).clone())
-        };
-        let result = match (&self.inner.config.device, current.as_ref()) {
-            (Some(device), None) if generation == 0 && !device.join_grant.is_empty() => helper.exchange_device(device).await,
-            (Some(device), Some(session)) => {
-                // Use the grant's real deadline, including wall time elapsed in suspend.
-                let now = chrono::Utc::now().timestamp_millis();
-                if !invalidated && self.state().is_signed_in() && now < refresh_at {
-                    if session.device.as_ref().is_some_and(|grant| grant.expires_at > now) {
-                        return Ok(Some(session.access_token.clone()));
-                    }
-                    return Err(ScaffoldError::Unavailable {
-                        message: "device grant expired; renewal is cooling down".into(),
-                        retry_after: Some(Duration::from_millis((refresh_at - now) as u64)),
-                    });
-                }
-                helper.refresh_device(session, device).await
-            }
-            (None, Some(session)) if !self.device_mode() => helper.verify(session).await,
-            _ => return Ok(None),
-        };
-        let mut lifecycle = lock(&self.inner.sign_in);
-        if lifecycle.generation != generation {
-            // Rejection feedback can arrive while a rotating grant is in flight.
-            // Preserve that replacement secret, but require a new verification;
-            // sign-out/profile replacement must never be resurrected here.
-            if lifecycle.invalidated && current.as_ref().is_some_and(|old| {
-                old.device.is_some() && lock(&self.inner.scaffold_session).as_ref()
-                    .is_some_and(|saved| saved.access_token == old.access_token)
-            }) {
-                match result {
-                    Ok(session) => {
-                        let persistence = zeron_sync::scaffold_auth::save_session(
-                            &self.inner.config.data_dir.join("scaffold-device-session.json"), &session,
-                        );
-                        *lock(&self.inner.scaffold_session) = Some(session);
-                        persistence?;
-                    }
-                    // Feedback against this same credential cannot erase the
-                    // authority's concurrent request to stop retrying it.
-                    Err(error @ ScaffoldError::Unavailable { .. }) => return Err(error),
-                    Err(ScaffoldError::Rejected) => {}
-                }
-            }
-            return Ok(None);
-        }
-        match result {
-            Ok(session) => {
-                let token = session.access_token.clone();
-                let persistence = if session.device.is_some() {
-                    zeron_sync::scaffold_auth::save_session(&self.inner.config.data_dir.join("scaffold-device-session.json"), &session)
-                } else { Ok(()) };
-                if let Err(error) = persistence {
-                    lifecycle.invalidated = true;
-                    // Retain the rotated token in memory, but never complete bootstrap
-                    // until its restart credential is durable.
-                    *lock(&self.inner.scaffold_session) = Some(session);
-                    return Err(error);
-                }
-                self.install_scaffold_session(session, &mut lifecycle);
-                Ok(Some(token))
-            }
-            Err(ScaffoldError::Rejected) => {
-                self.clear_session(&mut lifecycle);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// True when construction loaded a parseable persisted WorkOS session.
     /// The value stays true even if a later refresh revokes that session.
     pub fn loaded_workos_session(&self) -> bool {
         self.inner.loaded_workos_session
+    }
+
+    /// Whether this device keeps its chats local while signed in
+    /// ([`zeron_proto::KEEP_CHATS_LOCAL_FILE`] in the data dir). Only
+    /// [`crate::Engine::initial_workspace_scope`] should act on it, once.
+    pub fn keeps_chats_local(&self) -> bool {
+        zeron_proto::keeps_chats_local(&self.inner.config.data_dir)
     }
 
     /// Live auth status (current value + changes).
@@ -598,6 +621,9 @@ impl Auth {
     /// Dev mode mirrors the edge's dev-bearer parsing (`user@org` → `user`,
     /// a bare token IS the user id). `None` = signed out (WorkOS only).
     pub fn user_id(&self) -> Option<String> {
+        if let Some(runner) = &self.inner.runner {
+            return Some(runner.user_id().to_string());
+        }
         if self.dev_enabled() {
             let dev = &self.inner.config.dev_user_id;
             return Some(dev.split('@').next().unwrap_or(dev).to_string());
@@ -610,101 +636,62 @@ impl Auth {
     /// Dev mode: the configured user id. WorkOS: cached access token, refreshed when
     /// it has under 30s left.
     pub async fn access_token(&self) -> Result<String, TokenError> {
-        self.credential().await.map(|credential| credential.value)
-    }
-
-    /// A bearer and its rejection fence are captured under the same lifecycle lock.
-    pub async fn credential(&self) -> Result<AccessToken, TokenError> {
+        if self.inner.runner.is_some() {
+            return self.runner_access_token().await;
+        }
         if self.scaffold_enabled() {
-            let generation = lock(&self.inner.sign_in).generation;
-            let result = self.refresh(None).await;
-            let lifecycle = lock(&self.inner.sign_in);
-            // Never hand a late flight's bearer/error to a replacement profile
-            // or to consumers after an explicit rejection, even for the same token.
-            if lifecycle.generation != generation {
-                return if lock(&self.inner.scaffold_session).is_none() {
-                    Err(TokenError::SignedOut)
-                } else {
-                    Err(TokenError::TemporarilyUnavailable("session changed during verification; retry".into()))
-                };
-            }
-            if lock(&self.inner.scaffold_session).as_ref().and_then(|session| session.device.as_ref())
-                .is_some_and(|device| device.expires_at <= chrono::Utc::now().timestamp_millis())
-            {
-                return Err(TokenError::TemporarilyUnavailable("device grant expired; renewal required".into()));
-            }
-            return result.map_err(|error| TokenError::TemporarilyUnavailable(error.to_string()))?
-                .map(|value| AccessToken { value, generation: *self.inner.token_tx.borrow() })
-                .ok_or(TokenError::SignedOut);
+            return self.scaffold_credential().await.map(|(token, _)| token);
         }
+        if self.inner.workos.is_none() {
+            // Crew: the dev bearer only where dev auth is allowed and signed in.
+            return if self.dev_enabled() && self.state().is_signed_in() {
+                Ok(self.inner.config.dev_user_id.clone())
+            } else {
+                Err(TokenError::SignedOut)
+            };
+        }
+        if let Some(entry) = &*lock(&self.inner.access)
+            && entry.remaining() > TOKEN_SLACK
         {
-            let _lifecycle = lock(&self.inner.sign_in);
-            if self.inner.workos.is_none() {
-                return if self.dev_enabled() && self.state().is_signed_in() {
-                    Ok(AccessToken { value: self.inner.config.dev_user_id.clone(), generation: *self.inner.token_tx.borrow() })
-                } else { Err(TokenError::SignedOut) };
-            }
-            if let Some(entry) = &*lock(&self.inner.access)
-                && entry.remaining() > TOKEN_SLACK
-            {
-                return Ok(AccessToken { value: entry.token.clone(), generation: *self.inner.token_tx.borrow() });
-            }
+            return Ok(entry.token.clone());
         }
-        let generation = lock(&self.inner.sign_in).generation;
         let result = self.refresh(None).await;
         // Sign-in/out may replace the session while a shared request is in
         // flight. Report the current credentials, never a discarded response's
         // `None` as a revocation of the replacement session.
-        let lifecycle = lock(&self.inner.sign_in);
+        let _session = lock(&self.inner.sign_in);
         if lock(&self.inner.stored).is_none() {
             return Err(TokenError::SignedOut);
         }
         if let Some(entry) = &*lock(&self.inner.access)
             && entry.remaining() > TOKEN_SLACK
         {
-            return Ok(AccessToken { value: entry.token.clone(), generation: *self.inner.token_tx.borrow() });
-        }
-        if lifecycle.generation != generation {
-            return Err(TokenError::TemporarilyUnavailable("session changed during refresh; retry".into()));
+            return Ok(entry.token.clone());
         }
         result
             .map_err(|e| TokenError::TemporarilyUnavailable(e.to_string()))?
-            .map(|value| AccessToken { value, generation: *self.inner.token_tx.borrow() })
             .ok_or_else(|| {
                 TokenError::TemporarilyUnavailable("session changed during refresh; retry".into())
             })
     }
 
-    /// Only the rejected lease may invalidate authority. Bump its fence before
-    /// waking consumers so concurrent failures cannot clear a newer verification.
-    pub fn invalidate(&self, generation: u64) {
-        let mut lifecycle = lock(&self.inner.sign_in);
-        if *self.inner.token_tx.borrow() != generation || !self.is_authenticated_mode() {
-            return;
-        }
-        // WorkOS rejection concerns the access lease, not its rotating refresh
-        // secret. Keep that flight's lifecycle valid so its replacement commits;
-        // token_tx below still fences every rejected access lease immediately.
-        if self.scaffold_enabled() {
-            lifecycle.generation = lifecycle.generation.wrapping_add(1);
-            lifecycle.invalidated = true;
-            if let Some(helper) = &self.inner.scaffold {
-                helper.invalidate(helper.generation());
-            }
-        }
-        *lock(&self.inner.access) = None;
-        self.inner.token_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-    }
-
     /// Allow one fresh attempt after a connectivity hint or an explicit Retry.
-    /// Connectivity hints do not override a managed authority's Retry-After.
+    /// Consumers still serialize on the refresh gate and share its outcome.
+    /// An authority's own Retry-After (Crew: Scaffold's) still stands.
     pub fn retry_refresh(&self) {
         self.reset_refresh_retry(false);
     }
 
+    /// [`Self::retry_refresh`]; a sign-in or sign-out (`lifecycle_change`)
+    /// also ends an authority's cooldown, which was the old credential's.
     fn reset_refresh_retry(&self, lifecycle_change: bool) {
         let mut retry = lock(&self.inner.refresh_retry);
-        if !lifecycle_change && retry.failure.as_ref().is_some_and(|failure| failure.server_cooldown && !failure.remaining().is_zero()) {
+        if !lifecycle_change
+            && retry
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.server_cooldown && !failure.remaining().is_zero())
+        {
             return;
         }
         retry.generation = retry.generation.wrapping_add(1);
@@ -719,44 +706,9 @@ impl Auth {
         let auth = self.clone();
         tokio::spawn(async move {
             if auth.scaffold_enabled() {
-                let mut wake = zeron_sync::wake::subscribe();
-                let mut online = zeron_sync::wake::subscribe_online();
-                let mut tokens = auth.inner.token_tx.subscribe();
-                let mut state = auth.watch_state();
-                let mut retries = auth.inner.retry_tx.subscribe();
-                loop {
-                    let wait = {
-                        let lifecycle = lock(&auth.inner.sign_in);
-                        let session = lock(&auth.inner.scaffold_session);
-                        let active = session.is_some() || (auth.device_mode() && lifecycle.generation == 0 && auth.inner.config.device.as_ref().is_some_and(|device| !device.join_grant.is_empty()));
-                        if !active { None }
-                        else if let Some(failure) = &lock(&auth.inner.refresh_retry).failure {
-                            Some(failure.remaining())
-                        } else if lifecycle.invalidated || !auth.state().is_signed_in() {
-                            Some(Duration::ZERO)
-                        } else {
-                            session.as_ref().and_then(|session| session.device.as_ref()).map(|_| {
-                                Duration::from_millis(lifecycle.device_refresh_at.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64)
-                            })
-                        }
-                    };
-                    tokio::select! {
-                        _ = async {
-                            match wait {
-                                Some(wait) => tokio::time::sleep(wait).await,
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => {}
-                        _ = wake.recv() => { auth.retry_refresh(); }
-                        _ = online.recv() => { auth.retry_refresh(); }
-                        changed = tokens.changed() => { if changed.is_err() { return; } continue; }
-                        changed = state.changed() => { if changed.is_err() { return; } continue; }
-                        changed = retries.changed() => { if changed.is_err() { return; } continue; }
-                    }
-                    let _ = auth.access_token().await;
-                }
+                return auth.scaffold_refresh_loop().await;
             }
-            if auth.inner.workos.is_none() {
+            if auth.inner.workos.is_none() && auth.inner.runner.is_none() {
                 return;
             }
             let mut state_rx = auth.watch_state();
@@ -821,47 +773,58 @@ impl Auth {
     /// Begin a headed sign-in: returns the AuthKit authorize URL redirecting to our
     /// loopback callback server (bound lazily on an ephemeral port).
     pub async fn start_sign_in(&self) -> Result<String, EngineError> {
+        self.start_sign_in_with(SignInOptions::default()).await
+    }
+
+    /// [`Self::start_sign_in`] with how the hosted page opens: on making an
+    /// account or on signing in, and whether it asks afresh rather than
+    /// going on as the account the browser is already signed into.
+    pub async fn start_sign_in_with(&self, options: SignInOptions) -> Result<String, EngineError> {
+        // Crew: Scaffold's own page; it has no hints.
         if self.scaffold_enabled() {
-            if self.device_mode() { return Err(EngineError::Other("device hosts cannot start user sign-in".into())); }
-            let helper = self.inner.scaffold.as_ref().ok_or_else(|| EngineError::Other("Scaffold auth is not configured correctly".into()))?;
-            let port = self.ensure_loopback().await?;
-            return helper.begin_sign_in(&format!("http://127.0.0.1:{port}/callback")).await.map_err(|error| EngineError::Other(error.to_string()));
+            return self.start_scaffold_sign_in().await;
         }
         if self.inner.workos.is_none() {
-            return if self.dev_enabled() { Ok(String::new()) } else { Err(EngineError::Other("Crew sign-in authority is not configured".into())) };
+            // dev mode: nothing to do (TS parity)
+            return self.no_sign_in_authority().map(|()| String::new());
         }
         let port = self.ensure_loopback().await?;
-        Ok(self.begin_sign_in(&format!("http://127.0.0.1:{port}/callback")))
+        Ok(self.begin_sign_in(&format!("http://127.0.0.1:{port}/callback"), options))
+    }
+
+    /// The bearer for a local client that calls the edge itself (IPC-only
+    /// `AccessToken`), with its expiry (unix seconds) when the token says.
+    /// Refreshed as [`Self::access_token`] refreshes; the refresh token never
+    /// leaves the engine.
+    pub async fn access_token_with_expiry(&self) -> Result<(String, Option<i64>), TokenError> {
+        let token = self.access_token().await?;
+        let expires_at = jwt_claims(&token).and_then(|claims| claims.exp);
+        Ok((token, expires_at))
     }
 
     /// Begin a headless sign-in: the redirect is the edge's hosted paste-code page —
     /// nothing ever redirects to this machine, so the browser can be anywhere.
+    /// Crew: Scaffold redirects to this machine's loopback, as a headed sign-in does.
     pub async fn start_headless_sign_in(&self) -> Result<String, EngineError> {
-        if self.scaffold_enabled() { return self.start_sign_in().await; }
-        if self.inner.workos.is_none() { return self.start_sign_in().await; }
+        if self.scaffold_enabled() || self.inner.workos.is_none() {
+            return self.start_sign_in().await;
+        }
         let edge = self.inner.config.edge_url.trim_end_matches('/');
-        Ok(self.begin_sign_in(&format!("{edge}/auth/cli/callback")))
+        Ok(self.begin_sign_in(
+            &format!("{edge}/auth/cli/callback"),
+            SignInOptions::default(),
+        ))
     }
 
     /// Finish a headless sign-in with the pasted `state.code` string. The state half
     /// must match a sign-in started HERE (same CSRF discipline as the loopback flow).
+    /// Crew: Scaffold takes that, or the whole callback URL.
     pub async fn complete_sign_in(&self, pasted: &str) -> Result<(), EngineError> {
         if self.scaffold_enabled() {
-            if self.device_mode() { return Err(EngineError::Other("device hosts cannot complete user sign-in".into())); }
-            let generation = lock(&self.inner.sign_in).generation;
-            let helper = self.inner.scaffold.as_ref().ok_or_else(|| EngineError::Other("Scaffold auth is not configured correctly".into()))?;
-            let session = helper.complete_sign_in(pasted).await.map_err(|error| EngineError::Other(error.to_string()))?;
-            let mut lifecycle = lock(&self.inner.sign_in);
-            if lifecycle.generation != generation { return Err(EngineError::Other("sign-in was canceled".into())); }
-            zeron_sync::scaffold_auth::save_session(&self.inner.config.data_dir.join("scaffold-session.json"), &session).map_err(|error| EngineError::Other(error.to_string()))?;
-            lifecycle.generation = lifecycle.generation.wrapping_add(1);
-            lifecycle.invalidated = true;
-            self.reset_refresh_retry(true);
-            self.install_scaffold_session(session, &mut lifecycle);
-            return Ok(());
+            return self.complete_scaffold_sign_in(pasted).await;
         }
         if self.inner.workos.is_none() {
-            return if self.dev_enabled() { Ok(()) } else { Err(EngineError::Other("Crew sign-in authority is not configured".into())) };
+            return self.no_sign_in_authority();
         }
         let trimmed = pasted.trim();
         let (state, code) = trimmed.split_once('.').unwrap_or(("", ""));
@@ -878,34 +841,142 @@ impl Auth {
             ));
         };
         let result = self.exchange_code(code).await?;
-        self.finish_sign_in(result, generation)
+        self.finish_exchange(state, result, generation).await
+    }
+
+    /// What must run while a sign-in's step-up ticket is fresh (registering
+    /// this device's plugin signing key): awaited, briefly, before the
+    /// sign-in is announced, and again on each step-up.
+    pub fn on_fresh_ticket(&self, hook: FreshTicketHook) {
+        *lock(&self.inner.fresh_ticket) = Some(hook);
+    }
+
+    async fn run_fresh_ticket(&self, user_id: String) {
+        let hook = lock(&self.inner.fresh_ticket).clone();
+        if let Some(hook) = hook
+            && tokio::time::timeout(FRESH_TICKET_WAIT, hook(user_id)).await.is_err()
+        {
+            tracing::warn!("auth: what a fresh sign-in runs took too long; signing in anyway");
+        }
+    }
+
+    /// The step-up ticket of the last interactive sign-in, while it's
+    /// fresh. Not used up here: the edge uses it up when it binds a new key
+    /// or deletes the account.
+    pub fn step_up(&self) -> Option<String> {
+        let mut slot = lock(&self.inner.step_up);
+        match slot.as_ref() {
+            Some((ticket, until)) if Instant::now() < *until => Some(ticket.clone()),
+            _ => {
+                *slot = None;
+                None
+            }
+        }
+    }
+
+    /// Begin a fresh interactive sign-in as the account signed in now, for
+    /// a step-up ticket alone (the session stays as it is). Returns the URL
+    /// to open, as [`Self::start_sign_in`]; a sign-in as anyone else is
+    /// refused when it lands.
+    pub async fn start_step_up(&self) -> Result<String, EngineError> {
+        if self.inner.workos.is_none() || self.user_id().is_none() {
+            return Err(EngineError::Other("Sign in first".into()));
+        }
+        let port = self.ensure_loopback().await?;
+        let url = self.begin_sign_in(
+            &format!("http://127.0.0.1:{port}/callback"),
+            SignInOptions { fresh: true, ..SignInOptions::default() },
+        );
+        if let Some(state) = url.split("&state=").nth(1).and_then(|rest| rest.split('&').next()) {
+            lock(&self.inner.step_up_states).insert(state.to_owned());
+        }
+        Ok(url)
+    }
+
+    /// Delete the signed-in account (`DELETE /auth/me`), with the step-up
+    /// ticket of a fresh sign-in. `confirm`: the account's email, as typed.
+    /// Signed out after.
+    pub async fn delete_account(&self, confirm: &str) -> Result<(), DeleteAccountError> {
+        if self.user_id().is_none() {
+            return Err(DeleteAccountError::SignedOut);
+        }
+        let Some(ticket) = self.step_up() else {
+            return Err(DeleteAccountError::StepUpRequired);
+        };
+        let res = self
+            .authed_send(
+                reqwest::Method::DELETE,
+                "/auth/me",
+                Some(serde_json::json!({ "confirm": confirm, "stepUp": ticket })),
+            )
+            .await
+            .map_err(|e| DeleteAccountError::Offline(e.to_string()))?;
+        let status = res.status().as_u16();
+        if (200..300).contains(&status) {
+            *lock(&self.inner.step_up) = None;
+            let mut sign_in = lock(&self.inner.sign_in);
+            self.clear_session(&mut sign_in);
+            return Ok(());
+        }
+        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        match (status, body["error"].as_str().unwrap_or_default()) {
+            (403, "step_up_required") => {
+                *lock(&self.inner.step_up) = None;
+                Err(DeleteAccountError::StepUpRequired)
+            }
+            (_, code) => Err(DeleteAccountError::Refused {
+                code: match code {
+                    "invalid" | "last_admin" | "busy" => code.to_owned(),
+                    _ => "upstream".to_owned(),
+                },
+                organization: body["organization"].as_str().map(str::to_owned),
+            }),
+        }
+    }
+
+    /// A code exchanged: a step-up keeps its ticket if it's the account
+    /// signed in now (and changes nothing else); a sign-in signs in.
+    async fn finish_exchange(&self, state: &str, result: SignInResult, generation: u64) -> Result<(), EngineError> {
+        if lock(&self.inner.step_up_states).remove(state) {
+            if self.user_id().as_deref() != Some(result.user.id.as_str()) {
+                return Err(EngineError::Other("That was another account: sign in as the one using Zeron here".into()));
+            }
+            let fresh = result.step_up.is_some();
+            self.keep_step_up(result.step_up);
+            if fresh {
+                self.run_fresh_ticket(result.user.id).await;
+            }
+            return Ok(());
+        }
+        let (user, org_id) = self.commit_sign_in(result, generation)?;
+        // While the ticket is in this process: the app restarts the engine
+        // as soon as the sign-in is announced.
+        self.run_fresh_ticket(user.id.clone()).await;
+        self.announce_sign_in(user, org_id, generation)
+    }
+
+    fn keep_step_up(&self, step_up: Option<(String, Duration)>) {
+        *lock(&self.inner.step_up) = step_up.map(|(ticket, ttl)| (ticket, Instant::now() + ttl.min(STEP_UP_TTL)));
     }
 
     pub fn sign_out(&self) {
+        if self.is_runner() {
+            // A runner's identity is its enrolled key, not a session: there
+            // is nothing to sign out of (delete the Cloud device instead).
+            tracing::info!("auth: sign-out ignored on a Cloud runner");
+            return;
+        }
         let mut sign_in = lock(&self.inner.sign_in);
         self.clear_session(&mut sign_in);
     }
 
     fn clear_session(&self, sign_in: &mut SignInLifecycle) {
         sign_in.generation = sign_in.generation.wrapping_add(1);
-        sign_in.invalidated = false;
-        if let Some(helper) = &self.inner.scaffold { helper.cancel_sign_in(); }
-        *lock(&self.inner.scaffold_session) = None;
-        if self.device_mode() {
-            // Preserve a restrictive role tombstone across restart, never a usable secret.
-            let path = self.inner.config.data_dir.join("scaffold-device-session.json");
-            if std::fs::create_dir_all(&self.inner.config.data_dir).and_then(|()| write_private(&path, b"{}")).is_err() {
-                tracing::warn!("auth: could not clear device credential");
-            }
-        }
-        if self.scaffold_enabled() && !self.device_mode() {
-            match std::fs::remove_file(self.inner.config.data_dir.join("scaffold-session.json")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => tracing::warn!("auth: could not remove Scaffold credential"),
-            }
-        }
         sign_in.pending.clear();
+        // Crew: and the Scaffold credential, its verification and its file.
+        self.clear_scaffold_session(sign_in);
+        *lock(&self.inner.step_up) = None;
+        lock(&self.inner.step_up_states).clear();
         *lock(&self.inner.stored) = None;
         *lock(&self.inner.access) = None;
         self.reset_refresh_retry(true);
@@ -934,30 +1005,55 @@ impl Auth {
     }
 
     /// Create an org (the edge makes us its first admin member) and scope to it.
+    /// Each user creates one: if we already did (a double-submit, a retry, or an
+    /// earlier session), the edge answers 409 with that org and we continue in it.
     pub async fn create_org(&self, name: &str) -> Result<(), EngineError> {
-        if self.scaffold_enabled() { return Err(EngineError::Other("Scaffold project scope is authority-managed".into())); }
+        if self.scaffold_enabled() {
+            return Err(EngineError::Other("Scaffold project scope is authority-managed".into()));
+        }
         if self.inner.workos.is_none() {
             return Ok(());
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Created {
-            organization_id: String,
+            organization_id: Option<String>,
         }
-        let created: Created = self
-            .authed_json(
+        let res = self
+            .authed_send(
                 reqwest::Method::POST,
                 "/auth/orgs",
                 Some(serde_json::json!({ "name": name })),
             )
             .await?;
-        self.select_org(&created.organization_id).await
+        let conflict = res.status() == reqwest::StatusCode::CONFLICT;
+        if !conflict && !res.status().is_success() {
+            return Err(EngineError::Other(format!(
+                "workspace request failed ({})",
+                res.status().as_u16()
+            )));
+        }
+        let created: Created = res.json().await.map_err(|e| {
+            EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
+        })?;
+        match created.organization_id {
+            Some(organization_id) => self.select_org(&organization_id).await,
+            // Our other request is still creating it.
+            None if conflict => Err(EngineError::Other(
+                "your workspace is still being created — try again in a moment".into(),
+            )),
+            None => Err(EngineError::Other(
+                "malformed response: missing organizationId".into(),
+            )),
+        }
     }
 
     /// Scope the session to an org: one refresh with `organizationId`; the state follows
     /// the returned token's `org_id` claim.
     pub async fn select_org(&self, organization_id: &str) -> Result<(), EngineError> {
-        if self.scaffold_enabled() { return Err(EngineError::Other("Scaffold project scope is immutable; reopen its profile".into())); }
+        if self.scaffold_enabled() {
+            return Err(EngineError::Other("Scaffold project scope is immutable; reopen its profile".into()));
+        }
         if self.inner.workos.is_none() {
             return Ok(());
         }
@@ -977,7 +1073,7 @@ impl Auth {
 
     // -- internals ----------------------------------------------------------
 
-    fn begin_sign_in(&self, redirect_uri: &str) -> String {
+    fn begin_sign_in(&self, redirect_uri: &str, options: SignInOptions) -> String {
         let state = uuid::Uuid::new_v4().to_string();
         {
             let mut sign_in = lock(&self.inner.sign_in);
@@ -989,11 +1085,12 @@ impl Auth {
         }
         let client_id = self.inner.workos.clone().unwrap_or_default();
         format!(
-            "{}/user_management/authorize?response_type=code&client_id={}&redirect_uri={}&provider=authkit&state={}",
+            "{}/user_management/authorize?response_type=code&client_id={}&redirect_uri={}&provider=authkit&state={}{}",
             self.inner.config.workos_api_base.trim_end_matches('/'),
             url_encode(&client_id),
             url_encode(redirect_uri),
-            state
+            state,
+            options.query()
         )
     }
 
@@ -1022,10 +1119,20 @@ impl Auth {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct StepUp {
+            token: String,
+            /// Epoch ms.
+            #[serde(default)]
+            expires_at: i64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Exchange {
             user: WireUser,
             access_token: String,
             refresh_token: String,
+            #[serde(default)]
+            step_up: Option<StepUp>,
         }
         let url = format!(
             "{}/auth/exchange",
@@ -1070,10 +1177,16 @@ impl Auth {
             },
             access_token: body.access_token,
             refresh_token: body.refresh_token,
+            step_up: body.step_up.filter(|s| !s.token.is_empty()).map(|s| {
+                let left_ms = s.expires_at - chrono::Utc::now().timestamp_millis();
+                let ttl = if s.expires_at > 0 { Duration::from_millis(left_ms.max(0) as u64) } else { STEP_UP_TTL };
+                (s.token, ttl)
+            }),
         })
     }
 
-    fn finish_sign_in(&self, result: SignInResult, generation: u64) -> Result<(), EngineError> {
+    /// Keep a sign-in's credentials (not yet announced): its user and org.
+    fn commit_sign_in(&self, result: SignInResult, generation: u64) -> Result<(AuthUser, Option<String>), EngineError> {
         // Serialize the final commit with sign-out. A callback can consume its
         // OAuth state and spend time exchanging the code; if cancellation wins
         // during that await, its old generation must never restore credentials.
@@ -1084,6 +1197,7 @@ impl Auth {
             ));
         }
         let org_id = jwt_claims(&result.access_token).and_then(|c| c.org_id);
+        self.keep_step_up(result.step_up.clone());
         *lock(&self.inner.access) = Some(AccessEntry::fresh(result.access_token));
         let session = StoredSession {
             refresh_token: result.refresh_token,
@@ -1093,11 +1207,22 @@ impl Auth {
         self.persist(Some(&session));
         *lock(&self.inner.stored) = Some(session);
         self.reset_refresh_retry(true);
-        tracing::info!(email = %result.user.email, org = org_id.as_deref().unwrap_or("<none>"),
+        Ok((result.user, org_id))
+    }
+
+    /// Say a committed sign-in is in, unless a sign-out came first.
+    fn announce_sign_in(&self, user: AuthUser, org_id: Option<String>, generation: u64) -> Result<(), EngineError> {
+        let sign_in = lock(&self.inner.sign_in);
+        if sign_in.generation != generation {
+            return Err(EngineError::Other(
+                "sign-in was canceled — start again from Zeron".into(),
+            ));
+        }
+        tracing::info!(email = %user.email, org = org_id.as_deref().unwrap_or("<none>"),
             "auth: signed in");
         self.inner
             .state_tx
-            .send_replace(state_for(result.user, org_id));
+            .send_replace(state_for(user, org_id));
         self.inner
             .token_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -1111,10 +1236,12 @@ impl Auth {
         if organization_id.is_some() {
             return self.refresh_serialized(organization_id).await;
         }
+        // Crew: a flight serves the sign-in it started under; a sign-in or
+        // sign-out since starts another (they still queue on the gate).
         let generation = lock(&self.inner.sign_in).generation;
         let flight = {
             let mut active = lock(&self.inner.refresh_flight);
-            if let Some((_, flight)) = active.as_ref().filter(|(epoch, _)| *epoch == generation) {
+            if let Some((_, flight)) = active.as_ref().filter(|(served, _)| *served == generation) {
                 flight.clone()
             } else {
                 let auth = self.clone();
@@ -1126,7 +1253,7 @@ impl Auth {
                         .await
                         .map_err(|e| e.to_string());
                     let mut active = lock(&auth.inner.refresh_flight);
-                    if active.as_ref().is_some_and(|(epoch, _)| *epoch == generation) {
+                    if active.as_ref().is_some_and(|(served, _)| *served == generation) {
                         *active = None;
                     }
                     result
@@ -1144,13 +1271,21 @@ impl Auth {
         flight.await.map_err(EngineError::Other)
     }
 
-    /// Bound shutdown on an in-flight credential rotation and prevent a new
-    /// one from starting before the successor engine takes the profile lock.
-    pub async fn quiesce_refresh(&self, limit: Duration) {
+    /// Shutdown: wait (bounded) for a token refresh already in flight, then
+    /// let no other start in this process. A refresh token is single-use; a
+    /// process that quits mid-exchange lets the next engine spend the same
+    /// token, and the loser of that race deletes the shared session file.
+    pub async fn quiesce_refresh(&self, limit: std::time::Duration) {
+        // Set while holding the gate (when it's had in time): a refresh
+        // queued behind the in-flight one then sees the flag, never a window
+        // between our release and the store. Later ones answer "no token" at
+        // once, never waiting (shutdown's own flushes may ask for a bearer).
         let gate = tokio::time::timeout(limit, self.inner.refresh_gate.lock()).await;
-        self.inner.refresh_quiesced.store(true, Ordering::SeqCst);
+        self.inner
+            .refresh_quiesced
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if gate.is_err() {
-            tracing::warn!("an auth refresh was still running at shutdown");
+            tracing::warn!("a token refresh was still running at shutdown");
         }
     }
 
@@ -1159,11 +1294,17 @@ impl Auth {
         organization_id: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
         let _gate = self.inner.refresh_gate.lock().await;
-        if self.inner.refresh_quiesced.load(Ordering::SeqCst) {
+        if self
+            .inner
+            .refresh_quiesced
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Ok(None);
         }
         // Re-check under the gate: the refresh we queued behind may have done the work.
-        if !self.scaffold_enabled() && organization_id.is_none()
+        // (Crew: a Scaffold bearer isn't cached here; its verification is.)
+        if organization_id.is_none()
+            && !self.scaffold_enabled()
             && let Some(entry) = &*lock(&self.inner.access)
             && entry.remaining() > TOKEN_SLACK
         {
@@ -1180,13 +1321,10 @@ impl Auth {
             }
             retry.generation
         };
+        // Crew: Scaffold verifies (or renews a device grant), and may say how
+        // long to wait before asking again.
         let (result, retry_after) = if self.scaffold_enabled() {
-            let result = self.scaffold_refresh_locked().await;
-            let retry_after = match &result {
-                Err(ScaffoldError::Unavailable { retry_after, .. }) => *retry_after,
-                _ => None,
-            };
-            (result.map_err(|error| EngineError::Other(error.to_string())), retry_after)
+            self.scaffold_refresh_locked().await
         } else {
             (self.refresh_locked(organization_id).await, None)
         };
@@ -1196,11 +1334,21 @@ impl Auth {
             match &result {
                 Err(err) if organization_id.is_none() => {
                     retry.failures = retry.failures.saturating_add(1);
-                    let backoff =
-                        REFRESH_RETRY_BASE.saturating_mul(1 << (retry.failures - 1).min(8));
+                    let base = if self.inner.runner.is_some() {
+                        RUNNER_RETRY_BASE
+                    } else {
+                        REFRESH_RETRY_BASE
+                    };
+                    let backoff = base.saturating_mul(1 << (retry.failures - 1).min(8));
                     let jitter =
                         Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
-                    let delay = retry_after.unwrap_or_else(|| (backoff + jitter).min(REFRESH_RETRY_CAP)).max(REFRESH_RETRY_BASE);
+                    let delay = if let Some(server) = retry_after {
+                        server.max(REFRESH_RETRY_BASE)
+                    } else if self.runner_rejected() {
+                        RUNNER_REJECTED_RETRY
+                    } else {
+                        (backoff + jitter).min(REFRESH_RETRY_CAP)
+                    };
                     tracing::warn!(error = %err, retry_ms = delay.as_millis() as u64,
                         "auth: refresh failed; cooling down");
                     retry.failure = Some(RefreshFailure {
@@ -1226,6 +1374,9 @@ impl Auth {
         &self,
         organization_id: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
+        if let Some(runner) = self.inner.runner.clone() {
+            return self.refresh_runner_locked(&runner).await;
+        }
         let (generation, refresh_token) = {
             let sign_in = lock(&self.inner.sign_in);
             let Some(refresh_token) = lock(&self.inner.stored)
@@ -1340,6 +1491,135 @@ impl Auth {
         Ok(Some(tokens.access_token))
     }
 
+    /// Runner bearer: cached runner JWT, else a signed `/runner/token`
+    /// through the shared single-flight refresh. A definitive rejection
+    /// (deleted/revoked device) reads as `SignedOut`; everything else is
+    /// `TemporarilyUnavailable`.
+    async fn runner_access_token(&self) -> Result<String, TokenError> {
+        let fresh = || {
+            lock(&self.inner.access)
+                .as_ref()
+                .filter(|entry| entry.remaining() > TOKEN_SLACK)
+                .map(|entry| entry.token.clone())
+        };
+        if let Some(token) = fresh() {
+            return Ok(token);
+        }
+        let result = self.refresh(None).await;
+        if let Some(token) = fresh() {
+            return Ok(token);
+        }
+        match result {
+            Ok(Some(token)) => Ok(token),
+            _ if self.runner_rejected() => Err(TokenError::SignedOut),
+            Ok(None) => Err(TokenError::TemporarilyUnavailable(
+                "runner token unavailable".into(),
+            )),
+            Err(err) => Err(TokenError::TemporarilyUnavailable(err.to_string())),
+        }
+    }
+
+    /// `POST {edge}/runner/token {orgId, userId, deviceId, ts, sig}` →
+    /// `{accessToken, expiresAt}`. Called only under the refresh gate.
+    async fn refresh_runner_locked(
+        &self,
+        runner: &crate::runner::RunnerIdentity,
+    ) -> Result<Option<String>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RunnerToken {
+            access_token: String,
+            #[serde(default)]
+            expires_at: Option<i64>,
+        }
+        let url = format!("{}/runner/token", runner.edge_url());
+        let mut attempt = 0;
+        let res = loop {
+            attempt += 1;
+            let res = self
+                .inner
+                .http
+                .post(&url)
+                .json(&runner.token_request())
+                .send()
+                .await
+                .map_err(|err| {
+                    EngineError::Other(format!(
+                        "could not reach the edge for a runner token: {}",
+                        describe_http_error(err)
+                    ))
+                })?;
+            let status = res.status().as_u16();
+            if res.status().is_success() {
+                crate::wake_trace::mark(crate::wake_trace::Stage::Token);
+                break res;
+            }
+            let body = crate::runner::EdgeErrorBody::read(res).await;
+            // Replay fence: our ts lagged the last accepted one (clock
+            // stepped back across a restart). Retry once with a fresh ts.
+            if body.error == "stale" && attempt == 1 {
+                continue;
+            }
+            if (400..500).contains(&status) && !matches!(status, 408 | 429) && body.error != "stale"
+            {
+                if !self
+                    .inner
+                    .runner_rejected
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    tracing::error!(
+                        status,
+                        detail = %body.describe(),
+                        device = %runner.device_id(),
+                        "auth: the edge REJECTED this Cloud runner's key — the device was \
+                         deleted or revoked; it stays offline until re-provisioned"
+                    );
+                }
+                *lock(&self.inner.access) = None;
+                return Err(EngineError::Other(format!(
+                    "runner credentials rejected ({status}): {}",
+                    body.describe()
+                )));
+            }
+            return Err(EngineError::Other(format!(
+                "runner token request failed ({status}): {}",
+                body.describe()
+            )));
+        };
+        let token: RunnerToken = res.json().await.map_err(|err| {
+            EngineError::Other(format!(
+                "malformed runner token response: {}",
+                describe_http_error(err)
+            ))
+        })?;
+        if self
+            .inner
+            .runner_rejected
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tracing::info!("auth: runner credentials accepted again");
+        }
+        // TTL: the JWT's own lifetime when it has one (skew-immune); else the
+        // edge's `expiresAt` (dev-mode bearers are not JWTs).
+        let jwt_ttl = jwt_claims(&token.access_token).and_then(|c| match (c.exp, c.iat) {
+            (Some(exp), Some(iat)) if exp > iat => Some(Duration::from_secs((exp - iat) as u64)),
+            _ => None,
+        });
+        let ttl = jwt_ttl.unwrap_or_else(|| {
+            let remaining_ms = token
+                .expires_at
+                .map(|at| at - crate::now_ms())
+                .unwrap_or(240_000);
+            Duration::from_millis(remaining_ms.max(60_000) as u64)
+        });
+        tracing::info!(ttl_s = ttl.as_secs(), "auth: runner token refreshed");
+        *lock(&self.inner.access) = Some(AccessEntry::with_ttl(token.access_token.clone(), ttl));
+        self.inner
+            .token_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        Ok(Some(token.access_token))
+    }
+
     fn session_file(&self) -> PathBuf {
         self.inner.config.data_dir.join("session.json")
     }
@@ -1368,25 +1648,7 @@ impl Auth {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, EngineError> {
-        let token = self.credential().await?;
-        let url = format!(
-            "{}{}",
-            self.inner.config.edge_url.trim_end_matches('/'),
-            path
-        );
-        let mut req = self.inner.http.request(method, &url).bearer_auth(&token.value);
-        if let Some(body) = body {
-            req = req.json(&body);
-        }
-        let res = req.send().await.map_err(|e| {
-            EngineError::Other(format!(
-                "the edge is unreachable: {}",
-                describe_http_error(e)
-            ))
-        })?;
-        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate(token.generation);
-        }
+        let res = self.authed_send(method, path, body).await?;
         if !res.status().is_success() {
             return Err(EngineError::Other(format!(
                 "workspace request failed ({})",
@@ -1395,6 +1657,30 @@ impl Auth {
         }
         res.json::<T>().await.map_err(|e| {
             EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
+        })
+    }
+
+    async fn authed_send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, EngineError> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}{}",
+            self.inner.config.edge_url.trim_end_matches('/'),
+            path
+        );
+        let mut req = self.inner.http.request(method, &url).bearer_auth(token);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        req.send().await.map_err(|e| {
+            EngineError::Other(format!(
+                "the edge is unreachable: {}",
+                describe_http_error(e)
+            ))
         })
     }
 
@@ -1422,24 +1708,12 @@ impl Auth {
     }
 }
 
-/// Verified device authority; never confers access to the personal registry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceGrantAuthority {
-    pub grant_id: String,
-    pub expires_at: i64,
-    pub principal_subject: String,
-    pub scope: zeron_proto::CollaborationScope,
-    pub sandbox_id: String,
-    pub device_id: String,
-    pub lifecycle_epoch: u64,
-    pub capabilities: Vec<String>,
-}
-
 struct SignInResult {
     user: AuthUser,
     access_token: String,
     refresh_token: String,
+    /// The step-up ticket and how long it's good for.
+    step_up: Option<(String, Duration)>,
 }
 
 fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {
@@ -1454,18 +1728,37 @@ fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {
     }
 }
 
+/// The session's bearer, whether or not the sign-in is announced yet
+/// ([`Auth::session_bearer`]).
+struct SessionBearer(Auth);
+
+#[async_trait::async_trait]
+impl zeron_rpc::TokenSource for SessionBearer {
+    async fn token(&self) -> Result<String, TokenError> {
+        self.0.access_token().await
+    }
+}
+
+impl Auth {
+    /// A token source for what runs while a sign-in's ticket is fresh
+    /// ([`Auth::on_fresh_ticket`]): the session's bearer, already there
+    /// though the sign-in isn't announced yet (the plain source says signed
+    /// out until it is).
+    pub fn session_bearer(&self) -> Arc<dyn zeron_rpc::TokenSource> {
+        Arc::new(SessionBearer(self.clone()))
+    }
+}
+
 /// The relay/room token seam: `Auth` IS a [`zeron_rpc::TokenSource`], so the host relay
 /// and link cache always dial with a fresh bearer after refreshes.
 #[async_trait::async_trait]
 impl zeron_rpc::TokenSource for Auth {
-    async fn token(&self) -> Result<AccessToken, TokenError> {
+    async fn token(&self) -> Result<String, TokenError> {
         if self.inner.workos.is_some() && !self.state().is_signed_in() {
             return Err(TokenError::SignedOut);
         }
-        self.credential().await
+        self.access_token().await
     }
-
-    fn invalidate(&self, generation: u64) { Auth::invalidate(self, generation); }
 
     fn subscribe(&self) -> Option<watch::Receiver<u64>> {
         Some(self.inner.token_tx.subscribe())
@@ -1517,15 +1810,9 @@ async fn handle_loopback_conn(
     let (status, body) = if path != "/callback" {
         ("404 Not Found", page("Not found."))
     } else if auth.scaffold_enabled() {
+        // Crew: Scaffold checks the whole callback against its redirect.
         let callback = format!("http://127.0.0.1:{}{target}", stream.local_addr()?.port());
-        if request_line.split_whitespace().next() != Some("GET") {
-            ("405 Method Not Allowed", page("Use the sign-in callback link."))
-        } else {
-            match auth.complete_sign_in(&callback).await {
-                Ok(()) => ("200 OK", page("Signed in. You can return to Crew.")),
-                Err(_) => ("400 Bad Request", page("Sign-in failed or expired. Start again from Crew.")),
-            }
-        }
+        crew::scaffold_callback(&auth, request_line.split_whitespace().next(), &callback).await
     } else {
         let params: HashMap<String, String> = query
             .split('&')
@@ -1543,7 +1830,7 @@ async fn handle_loopback_conn(
         match (code, state) {
             (Some(code), Some(state)) => match auth.take_pending(state) {
                 Some(generation) => match auth.exchange_code(code).await {
-                    Ok(result) => match auth.finish_sign_in(result, generation) {
+                    Ok(result) => match auth.finish_exchange(state, result, generation).await {
                         Ok(()) => (
                             "200 OK",
                             page("Signed in. You can close this tab and return to Zeron."),
@@ -1839,53 +2126,7 @@ mod tests {
 
 #[async_trait::async_trait]
 impl zeron_preview::signaling::TokenSource for Auth {
-    async fn token(&self) -> anyhow::Result<AccessToken> {
-        Ok(self.credential().await?)
+    async fn token(&self) -> anyhow::Result<String> {
+        Ok(self.access_token().await?)
     }
-    fn invalidate(&self, generation: u64) { Auth::invalidate(self, generation); }
-}
-
-/// Network credentials pinned to one runtime's verified profile, never retargeted.
-pub struct ProfileTokens {
-    auth: Auth,
-    scaffold: bool,
-    key: Option<String>,
-}
-
-impl Auth {
-    pub fn for_profile_tokens(&self) -> Arc<ProfileTokens> {
-        Arc::new(ProfileTokens {
-            auth: self.clone(), scaffold: self.scaffold_enabled(),
-            key: self.verified_profile_key(),
-        })
-    }
-}
-
-impl ProfileTokens {
-    async fn credential(&self) -> Result<AccessToken, TokenError> {
-        let token = self.auth.credential().await?;
-        let _lifecycle = lock(&self.auth.inner.sign_in);
-        if token.generation != *self.auth.inner.token_tx.borrow() {
-            return Err(TokenError::TemporarilyUnavailable("session changed during verification; retry".into()));
-        }
-        if self.scaffold && (self.key.is_none() || self.auth.verified_profile_key() != self.key) {
-            return Err(TokenError::SignedOut);
-        }
-        Ok(token)
-    }
-}
-
-#[async_trait::async_trait]
-impl zeron_rpc::TokenSource for ProfileTokens {
-    async fn token(&self) -> Result<AccessToken, TokenError> { self.credential().await }
-    fn invalidate(&self, generation: u64) { self.auth.invalidate(generation); }
-    fn subscribe(&self) -> Option<watch::Receiver<u64>> {
-        Some(self.auth.inner.token_tx.subscribe())
-    }
-}
-
-#[async_trait::async_trait]
-impl zeron_preview::signaling::TokenSource for ProfileTokens {
-    async fn token(&self) -> anyhow::Result<AccessToken> { Ok(self.credential().await?) }
-    fn invalidate(&self, generation: u64) { self.auth.invalidate(generation); }
 }

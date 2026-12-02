@@ -466,3 +466,371 @@ async fn later_local_work_imports_as_a_delta() {
     assert_eq!(skipped_chats, 2);
     synced.shutdown().await;
 }
+
+/// A row as Crew's registry holds another host's (a devbox, a sandbox).
+fn foreign_chat(id: &str, device: &str, space: Option<&str>) -> zeron_proto::Chat {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "deviceId": device, "title": id, "archived": true, "cwd": "/home/dev/repo",
+        "branch": null, "checkoutId": "their-checkout", "config": null,
+        "lastMessagePreview": null, "lastMessageAt": null,
+        "createdAt": "2026-11-01T00:00:00Z", "spaceId": space,
+    }))
+    .expect("chat row")
+}
+
+fn transcript(doc_id: &str, text: &str) -> Vec<u8> {
+    let doc = SessionDoc::init(doc_id).expect("init doc");
+    doc.push_message(&SessionMessageEntry {
+        id: format!("{doc_id}-m1"),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text { id: "t1".into(), text: text.into() }],
+        created_at: 1_700_000_000_000,
+        device_id: "crew".into(),
+        status: None,
+        continuation_of: None,
+        duration_ms: None,
+    })
+    .expect("push message");
+    doc.export_snapshot().expect("snapshot")
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// Crew: a copy of a Crew profile from this Mac, where Crew ran as another
+/// device. Its chats and projects become this device's (onto the project
+/// this device has at the same folder), another host's chat comes along as
+/// history only with its transcript, a chat whose project is gone keeps
+/// none (or this device's orphan sweep would delete it), subagent
+/// transcripts follow their chat, and Crew's upload paths read from the copy.
+#[tokio::test]
+async fn a_crew_profile_copy_imports_onto_this_device() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crew_dir = dir.path().join("crew");
+    let crew = assemble(EngineProfile::local(&crew_dir).expect("crew profile"));
+    let crew_device = crew.device_id.clone();
+    let ws = &crew.workspace;
+    ws.create_space("crew-shared", &crew_device, "/tmp/shared", None, true).expect("space");
+    ws.create_space("crew-own", &crew_device, "/tmp/crew-only", None, false).expect("space");
+    ws.create_chat("chat-shared", Some("crew-shared"), None, None, Some("/tmp/shared".into())).expect("chat");
+    ws.create_chat("chat-own", Some("crew-own"), None, None, None).expect("chat");
+    ws.import_chat_row(&foreign_chat("chat-lost-project", &crew_device, Some("crew-deleted"))).expect("row");
+    ws.import_space_row(
+        &serde_json::from_value(serde_json::json!({
+            "id": "devbox-space", "deviceId": "devbox-1", "path": "/home/dev/repo",
+            "createdAt": "2026-11-01T00:00:00Z",
+        }))
+        .expect("space row"),
+    )
+    .expect("devbox space");
+    ws.import_chat_row(&foreign_chat("chat-devbox", "devbox-1", Some("devbox-space"))).expect("row");
+    ws.import_chat_row(&foreign_chat("chat-sandbox", "sandbox-1", None)).expect("row");
+    let crew_root = crew_dir.join("profiles").join("local");
+    let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+    for (doc_id, text) in [
+        ("chat-shared", "from Crew"),
+        ("chat-shared--sub--t1", "a subagent"),
+        ("chat-devbox", "on the devbox"),
+    ] {
+        store.save_snapshot_with_cursor(doc_id, &transcript(doc_id, text), 41, 2).expect("save doc");
+    }
+    drop(store);
+    std::fs::create_dir_all(crew_root.join("uploads")).expect("uploads");
+    std::fs::write(crew_root.join("uploads/ab12cd34-shot.png"), b"crew png").expect("attachment");
+    crew.shutdown().await;
+
+    // The copy, as `scripts/crew/import-crew-profile.mjs snapshot` makes it.
+    let zgx_dir = dir.path().join("zgx");
+    let copy = zgx_dir.join("imports").join("crew-staging");
+    copy_tree(&crew_root, &copy);
+    std::fs::write(
+        copy.join("crew-source.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "deviceId": crew_device, "uploadsRoot": crew_root.join("uploads"),
+        }))
+        .expect("json"),
+    )
+    .expect("crew-source.json");
+
+    let synced = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    let here = synced.device_id.clone();
+    assert_ne!(here, crew_device);
+    synced.workspace.create_space("mine-shared", &here, "/tmp/shared", None, true).expect("space");
+    let importer = synced.local_import.clone().expect("importer");
+    assert!(importer.for_crew(&crew_root).is_err(), "a copy must be in the data dir's imports/");
+
+    let importer = importer.for_crew(&copy).expect("crew importer");
+    let status = importer.status().expect("status");
+    assert_eq!((status.available_chats, status.available_spaces), (4, 2));
+    assert!(!status.imported_before);
+    let mut events = Vec::new();
+    importer.run(|event| events.push(event)).expect("import");
+    assert_eq!(summary(&events), (4, 2, 1, 1));
+
+    let chat = |id: &str| synced.workspace.chat(id).expect("read chat");
+    let shared = chat("chat-shared").expect("chat-shared");
+    assert_eq!(shared.device_id, here);
+    assert_eq!(shared.space_id.as_deref(), Some("mine-shared"), "onto this device's project");
+    assert_eq!(shared.room_gen, Some(2));
+    let own = chat("chat-own").expect("chat-own");
+    assert_eq!((own.device_id.as_str(), own.space_id.as_deref()), (here.as_str(), Some("crew-own")));
+    let space = synced.workspace.space("crew-own").expect("read space").expect("crew-own");
+    assert_eq!((space.device_id.as_str(), space.git_checked_at), (here.as_str(), None));
+    assert!(synced.workspace.space("crew-shared").expect("read").is_none(), "no second project");
+    let lost = chat("chat-lost-project").expect("chat-lost-project");
+    assert_eq!((lost.device_id.as_str(), lost.space_id.as_deref(), lost.checkout_id.as_deref()), (here.as_str(), None, None));
+    let devbox = chat("chat-devbox").expect("chat-devbox");
+    assert_eq!((devbox.device_id.as_str(), devbox.space_id.as_deref()), ("devbox-1", Some("devbox-space")));
+    assert_eq!(synced.workspace.space("devbox-space").expect("read").expect("devbox space").device_id, "devbox-1");
+    assert!(chat("chat-sandbox").is_none(), "another host's chat without its transcript stays behind");
+
+    let target = zeron_sync::DocsStore::open(zgx_dir.join("orgs").join("org1").join("user1")).expect("store");
+    for doc_id in ["chat-shared", "chat-shared--sub--t1", "chat-devbox"] {
+        let (_, cursor, epoch) = target.load_snapshot_with_cursor(doc_id).expect("load").expect(doc_id);
+        assert_eq!((cursor, epoch), (0, 2), "{doc_id} is born chat2 here");
+    }
+    drop(target);
+    let journals = zgx_dir.join("orgs").join("org1").join("user1").join("journals");
+    assert!(!journal_paths(&journals, "chat-shared").0.exists(), "Crew's journals stay behind");
+
+    // Crew's upload path reads from the copy, now and after a restart.
+    let named = crew_root.join("uploads/ab12cd34-shot.png");
+    std::fs::write(&named, b"changed after the copy").expect("crew keeps working");
+    let read = |core: &EngineCore| {
+        let chunk = core.uploads.read_chunk(named.to_str().unwrap(), 0, &[]).expect("read attachment");
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(chunk.data).expect("base64")
+    };
+    assert_eq!(read(&synced), b"crew png");
+    assert_eq!(
+        zeron_engine::local_import::marker_crew_uploads(&zgx_dir, "org1", "user1"),
+        vec![(crew_root.join("uploads"), std::fs::canonicalize(&copy).unwrap().join("uploads"))]
+    );
+    assert!(marker_grants_read_root(&zgx_dir, "org1", "user1").is_none(), "not a local-profile import");
+
+    // Again: nothing more to bring, and it's on record.
+    let status = importer.status().expect("status");
+    assert_eq!((status.available_chats, status.available_spaces, status.imported_before), (0, 0, true));
+    let mut events = Vec::new();
+    importer.run(|event| events.push(event)).expect("import again");
+    assert_eq!(summary(&events), (0, 0, 5, 3));
+    synced.shutdown().await;
+    drop((importer, synced)); // the data dir's lock
+
+    let again = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    assert_eq!(read(&again), b"crew png");
+    again.shutdown().await;
+}
+
+/// One more message on a Crew chat's transcript, as Crew would add it.
+fn add_message(store: &zeron_sync::DocsStore, doc_id: &str, text: &str) {
+    let bytes = store.load_snapshot(doc_id).expect("load").expect("doc");
+    let raw = loro::LoroDoc::new();
+    raw.import(&bytes).expect("import");
+    let doc = SessionDoc::from_doc(raw);
+    doc.push_message(&SessionMessageEntry {
+        id: format!("{doc_id}-{text}"),
+        role: MessageRole::Assistant,
+        parts: vec![MessagePart::Text { id: "t".into(), text: text.into() }],
+        created_at: 1_700_000_100_000,
+        device_id: "crew".into(),
+        status: None,
+        continuation_of: None,
+        duration_ms: None,
+    })
+    .expect("push message");
+    store.save_snapshot_with_cursor(doc_id, &doc.export_snapshot().expect("snapshot"), 42, 2).expect("save");
+}
+
+/// A copy of `crew_root` under `zgx_dir`'s imports, as the script makes it.
+fn crew_copy(crew_root: &std::path::Path, crew_device: &str, zgx_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let copy = zgx_dir.join("imports").join(name);
+    copy_tree(crew_root, &copy);
+    std::fs::write(
+        copy.join("crew-source.json"),
+        serde_json::to_vec(&serde_json::json!({ "deviceId": crew_device, "uploadsRoot": crew_root.join("uploads") }))
+            .expect("json"),
+    )
+    .expect("crew-source.json");
+    copy
+}
+
+/// Crew: Crew kept being used after a first copy came over. A later copy
+/// brings the chats made since, and a chat already here takes exactly the
+/// messages Crew added, queued in its chat outbox for the doc host to apply
+/// and push, its row taking Crew's new title; run again, it adds nothing; a
+/// chat open here is left for another run.
+#[tokio::test]
+async fn a_later_crew_copy_refreshes_what_an_earlier_one_brought() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crew_dir = dir.path().join("crew");
+    let crew_root = crew_dir.join("profiles").join("local");
+    let zgx_dir = dir.path().join("zgx");
+    let crew_device;
+    {
+        let crew = assemble(EngineProfile::local(&crew_dir).expect("crew profile"));
+        crew_device = crew.device_id.clone();
+        crew.workspace.create_space("crew-p", &crew_device, "/tmp/p", None, false).expect("space");
+        for id in ["chat-a", "chat-open"] {
+            crew.workspace.create_chat(id, Some("crew-p"), None, None, None).expect("chat");
+        }
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        for id in ["chat-a", "chat-open"] {
+            store.save_snapshot_with_cursor(id, &transcript(id, "first"), 7, 2).expect("save");
+        }
+        drop(store);
+        crew.shutdown().await;
+    }
+    let first = crew_copy(&crew_root, &crew_device, &zgx_dir, "crew-1");
+    let synced = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    let run = |copy: &std::path::Path| {
+        let importer = synced.local_import.clone().expect("importer").for_crew(copy).expect("crew importer");
+        let mut events = Vec::new();
+        importer.run(|event| events.push(event)).expect("import");
+        match events.pop().expect("summary") {
+            ImportEvent::Summary { imported_chats, refreshed_chats, refresh_deferred, errors, .. } => {
+                assert!(errors.is_empty(), "{errors:?}");
+                (imported_chats, refreshed_chats, refresh_deferred)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(run(&first), (2, 0, 0));
+
+    // Crew goes on: a reply, a rename, a new chat; and "chat-open" is open here.
+    {
+        let crew = assemble(EngineProfile::local(&crew_dir).expect("crew profile"));
+        crew.workspace.rename_chat("chat-a", "Renamed in Crew").expect("rename");
+        crew.workspace.create_chat("chat-later", Some("crew-p"), None, None, None).expect("chat");
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        add_message(&store, "chat-a", "later");
+        add_message(&store, "chat-open", "later");
+        store.save_snapshot_with_cursor("chat-later", &transcript("chat-later", "new"), 1, 2).expect("save");
+        drop(store);
+        crew.shutdown().await;
+    }
+    let _open = synced.doc_host.open("chat-open").expect("open");
+    let second = crew_copy(&crew_root, &crew_device, &zgx_dir, "crew-2");
+    assert_eq!(run(&second), (1, 1, 1));
+
+    let row = synced.workspace.chat("chat-a").expect("read").expect("chat-a");
+    assert_eq!(row.title.as_deref(), Some("Renamed in Crew"));
+    assert_eq!((row.device_id.as_str(), row.space_id.as_deref()), (synced.device_id.as_str(), Some("crew-p")));
+    let target = zeron_sync::DocsStore::open(zgx_dir.join("orgs").join("org1").join("user1")).expect("store");
+    let pending = target.pending_chat_updates("chat-a").expect("outbox");
+    assert_eq!(pending.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["crew-refresh:crew-2:chat-a"]);
+    let raw = loro::LoroDoc::new();
+    raw.import(&target.load_snapshot("chat-a").expect("load").expect("doc")).expect("import");
+    raw.import(&pending[0].1).expect("delta");
+    let texts: Vec<String> = SessionDoc::from_doc(raw)
+        .read_entries()
+        .expect("entries")
+        .iter()
+        .flat_map(|e| e.parts.iter().filter_map(|p| match p { MessagePart::Text { text, .. } => Some(text.clone()), _ => None }))
+        .collect();
+    assert_eq!(texts, ["first", "later"], "this device's transcript and Crew's reply, once each");
+    assert!(target.pending_chat_updates("chat-open").expect("outbox").is_empty(), "an open chat is left");
+    drop(target);
+
+    // The same copy again: nothing more.
+    assert_eq!(run(&second), (0, 0, 1));
+    drop(_open);
+    synced.shutdown().await;
+}
+
+/// Crew: a devbox's own zgx engine imports its Crew's copy (docs/crew/
+/// crew-devboxes.md). The devbox's chats came earlier as history, with the
+/// Mac's copy; now they and their project move onto this engine, even with
+/// transcripts that haven't changed. Only the chats the owner's rule takes
+/// come: made before the move, and not archived.
+#[tokio::test]
+async fn a_devbox_s_own_copy_moves_its_chats_and_takes_only_those_in_use() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crew_dir = dir.path().join("crew");
+    let crew_root = crew_dir.join("profiles").join("local");
+    let zgx_dir = dir.path().join("zgx");
+    let devbox;
+    {
+        // The devbox's Crew: a project, a chat in use, an archived one, and
+        // one made after the move.
+        let crew = assemble(EngineProfile::local(&crew_dir).expect("crew profile"));
+        devbox = crew.device_id.clone();
+        crew.workspace.create_space("devbox-p", &devbox, "/home/user/repo", None, true).expect("space");
+        crew.workspace.create_chat("chat-in-use", Some("devbox-p"), None, None, None).expect("chat");
+        crew.workspace.import_chat_row(&foreign_chat("chat-archived", &devbox, Some("devbox-p"))).expect("row");
+        let mut later = foreign_chat("chat-later", &devbox, Some("devbox-p"));
+        later.archived = false;
+        later.created_at = "2031-01-01T00:00:00Z".parse().expect("time");
+        crew.workspace.import_chat_row(&later).expect("row");
+        // The Mac's chat, whose transcript this Crew holds too.
+        let mut mac = foreign_chat("chat-mac", "crew-mac", None);
+        mac.archived = false;
+        crew.workspace.import_chat_row(&mac).expect("row");
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        for id in ["chat-in-use", "chat-archived", "chat-later", "chat-mac"] {
+            store.save_snapshot_with_cursor(id, &transcript(id, "on the devbox"), 3, 2).expect("save");
+        }
+        drop(store);
+        crew.shutdown().await;
+    }
+    let synced = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    let here = synced.device_id.clone();
+    let selection = zeron_engine::local_import::CrewSelection {
+        created_before: Some("2030-01-01T00:00:00Z".parse().expect("time")),
+        skip_archived: true,
+    };
+    let run = |copy: &std::path::Path| {
+        let importer = synced.local_import.clone().expect("importer").for_crew(copy).expect("crew importer").selecting(selection.clone());
+        let mut events = Vec::new();
+        importer.run(|event| events.push(event)).expect("import");
+        match events.pop().expect("summary") {
+            ImportEvent::Summary { imported_chats, refreshed_chats, errors, .. } => {
+                assert!(errors.is_empty(), "{errors:?}");
+                (imported_chats, refreshed_chats)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // The Mac's copy (Crew ran as another device there): history, on the
+    // devbox; the Mac's own chat moves to the Mac's engine, here "mac-zgx".
+    let from_mac = crew_copy(&crew_root, "crew-mac", &zgx_dir, "from-mac");
+    assert_eq!(run(&from_mac), (2, 0));
+    let mut mac = synced.workspace.chat("chat-mac").expect("read").expect("moved");
+    mac.device_id = "mac-zgx".into();
+    synced.workspace.import_chat_row(&mac).expect("on the Mac's engine");
+    let row = synced.workspace.chat("chat-in-use").expect("read").expect("history");
+    assert_eq!(row.device_id, devbox);
+    assert_eq!(synced.workspace.space("devbox-p").expect("read").expect("space").device_id, devbox);
+
+    // Crew went on with the Mac's chat, and the devbox's Crew has that too.
+    {
+        let store = zeron_sync::DocsStore::open(&crew_root).expect("crew store");
+        add_message(&store, "chat-mac", "later");
+    }
+    // The devbox's own copy, transcripts unchanged: they move here. The Mac's
+    // chat takes the news, and stays on the Mac's engine.
+    let from_devbox = crew_copy(&crew_root, &devbox, &zgx_dir, "from-devbox");
+    assert_eq!(run(&from_devbox), (0, 2));
+    assert_eq!(synced.workspace.chat("chat-mac").expect("read").expect("chat-mac").device_id, "mac-zgx");
+    let row = synced.workspace.chat("chat-in-use").expect("read").expect("moved");
+    assert_eq!((row.device_id.as_str(), row.space_id.as_deref()), (here.as_str(), Some("devbox-p")));
+    let space = synced.workspace.space("devbox-p").expect("read").expect("space");
+    assert_eq!((space.device_id.as_str(), space.git_checked_at), (here.as_str(), None));
+    for id in ["chat-archived", "chat-later"] {
+        assert!(synced.workspace.chat(id).expect("read").is_none(), "{id} isn't taken");
+    }
+    // Again: nothing more to move.
+    assert_eq!(run(&from_devbox), (0, 0));
+    synced.shutdown().await;
+}

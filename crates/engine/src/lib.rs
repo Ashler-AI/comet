@@ -11,38 +11,55 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 pub use zeron_proto::{EngineInfo, HarnessId, WorkspaceScope};
-use zeron_rpc::{RpcError, RpcReply, RpcService, TokenSource, methods};
+use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 
 use zeron_sync::DocsStore;
 
-/// The process advertises the same features before and after profile assembly.
-fn engine_capabilities() -> Vec<String> {
-    let mut capabilities = zeron_proto::capabilities::current();
-    if desktop_notify::enabled() {
-        capabilities.push(zeron_proto::capabilities::DESKTOP_NOTIFICATIONS_V1.to_string());
-    }
-    capabilities
-}
-
+pub mod acp_registry;
 pub mod agent_accounts;
+
+/// Which build this engine is: its git commit and when its executable was
+/// built (the file's modification time, in seconds), as
+/// `"<commit>.<seconds>"`. Read once, as the engine starts: a binary replaced
+/// on disk while it runs leaves its id as it was, so a client can compare it
+/// with `zeron-engine --build-id` of the binary there now.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let built = std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        format!("{}.{built}", env!("ZERON_GIT_COMMIT"))
+    })
+}
 pub mod auth;
-mod boat_lease;
-pub mod devbox;
-pub mod deferred;
-pub mod desktop_notify;
-pub mod managed;
-mod namespace_tasks;
-pub mod crew;
-mod crew_directory;
-pub mod scaffold;
-mod inference_relay;
-mod omp_session_artifact;
-mod worktree_handoff;
 mod change_request_store;
 pub mod change_requests;
+mod chat2_checkpoint;
 pub mod chat2_host;
 mod chat_persistence;
+mod cloud_accounts;
+pub mod cloud_client;
+pub mod cloud_disk;
+pub mod commands;
 pub mod commit_credit;
+pub mod credentials;
+// Crew: devboxes, and the Boat TTL their turns run under (docs/crew/crew-devboxes.md).
+mod boat_lease;
+pub mod devbox;
+/// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
+pub mod crew_board;
+/// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
+pub mod crew_cloud;
+/// Crew: managed inference on Agent Auth (slice 5).
+pub mod crew_inference;
+pub mod crew_sandbox;
+pub mod deferred;
+pub mod desktop_notify;
+pub mod device_stats;
 pub mod diff_sync;
 pub mod doc_host;
 mod fs_watch;
@@ -52,8 +69,15 @@ pub(crate) mod home_index;
 mod http_error;
 pub mod instance_lock;
 pub mod local_import;
+pub mod keep_running;
+pub mod heap;
+pub mod managed;
+pub mod mcp_servers;
+mod hosted_models;
 mod model_catalogs;
-pub mod native_profile_import;
+pub mod model_publish;
+mod plugin_agents;
+pub mod plugins;
 pub mod profile;
 pub mod project_actions;
 pub mod registry;
@@ -61,12 +85,19 @@ pub mod remote_terminals;
 pub mod repos;
 pub mod rpc;
 pub mod run_journal;
+pub mod runner;
+pub mod wake_trace;
+pub mod wake_update;
+pub mod self_schedule;
+pub mod sign_in_catalog;
 pub mod sessions;
 pub mod source_control;
 pub mod spaces;
 pub mod terminals;
 pub mod titles;
+pub mod tool_output;
 mod transcript_history;
+mod update_trial;
 pub mod uploads;
 pub mod voice;
 pub mod workspace_files;
@@ -75,7 +106,12 @@ pub mod workspace_search;
 mod worktree_settings;
 
 pub use agent_accounts::{AgentAccounts, AgentAccountsConfig};
-pub use auth::{Auth, AuthConfig, AuthState, AuthUser, OrgMembership};
+pub use auth::{
+    Auth, AuthConfig, AuthState, AuthUser, DeviceGrantAuthority, OrgMembership, ProfileTokens,
+    ScreenHint, SignInOptions,
+};
+/// Crew: Scaffold sign-in's configuration and credential types.
+pub use zeron_sync::scaffold_auth;
 pub use change_requests::{ChangeRequestCacheKey, CheckoutChangeRequests};
 pub use diff_sync::{
     CheckoutDiffSync, DiffFileTextPair, DiffSidecar, DiffSnapshot, TreeSnapshot, TurnSnapshot,
@@ -84,6 +120,7 @@ pub use diff_sync::{
 };
 pub use doc_host::{ChatDocHandle, DocHost, DocHostConfig, EdgeConfig};
 pub use instance_lock::InstanceLock;
+pub use mcp_servers::McpServers;
 pub use profile::EngineProfile;
 pub use project_actions::ProjectActionsStore;
 pub use registry::{HarnessDescriptor, HarnessRegistry, default_registry};
@@ -152,16 +189,15 @@ pub struct EngineConfig {
     /// Workspace-doc org (`ws/{orgId}` room). `None` = `$ZERON_ORG_ID` or the dev default.
     /// In WorkOS mode the signed-in session's org wins.
     pub org_id: Option<String>,
-    /// Optional upstream WorkOS authority, retained for explicit upstream embeds.
+    /// WorkOS client id — enables real auth; `None` = dev mode (bearer =
+    /// `edge_token`) when that's set (Crew), signed out otherwise.
     pub workos_client_id: Option<String>,
-    /// Crew authority, shared by headed and headless initialization.
-    pub scaffold: Option<zeron_sync::scaffold_auth::ScaffoldConfig>,
-    /// One-use, scope-bound sandbox bootstrap; never a user credential.
-    pub device: Option<zeron_sync::scaffold_auth::DeviceConfig>,
-    /// Managed routes are mandatory unless user-owned local execution is explicit.
-    pub managed_inference: bool,
-    /// Consume the private one-use bootstrap only after verified exchange.
-    pub device_bootstrap_file: Option<PathBuf>,
+    /// Crew: the Scaffold authority (`<data_dir>/crew-runtime.json`), which
+    /// replaces WorkOS and dev mode.
+    pub scaffold: Option<scaffold_auth::ScaffoldConfig>,
+    /// Crew: a sandbox host's one-use device grant (never a user credential),
+    /// and the bootstrap file it came in (crew_sandbox.rs).
+    pub device: Option<crew_sandbox::DeviceLaunch>,
 }
 
 /// The assembled engine core — also constructible without the IPC server for tests
@@ -174,6 +210,8 @@ pub struct EngineCore {
     pub repos: Repos,
     pub workspace_files: WorkspaceFiles,
     pub terminals: Terminals,
+    /// Agents' shell commands on this device ([`commands`]).
+    pub commands: commands::Commands,
     /// I/O routing for terminals on other devices (direct link or relay).
     pub remote_terminals: remote_terminals::RemoteTerminals,
     pub project_actions: ProjectActionsStore,
@@ -189,9 +227,11 @@ pub struct EngineCore {
     pub viewport_focus: desktop_notify::ViewportFocus,
     /// Local→synced profile import (account-scoped runtimes only).
     pub local_import: Option<local_import::LocalImporter>,
+    /// Plugins under `{data}/plugins/` (the plugins contract).
+    pub plugins: plugins::Plugins,
+    /// Managed external MCP servers (Vault + local store + OAuth + loopback gateway).
+    pub mcp_servers: Arc<mcp_servers::McpServers>,
     workspace_scope: WorkspaceScope,
-    crew: Option<crew::CrewServices>,
-    crew_jobs: parking_lot::Mutex<[Option<tokio::task::JoinHandle<()>>; 2]>,
     /// Auth service (attached by [`Engine::run`]; a lazy dev-mode instance otherwise).
     auth: std::sync::Mutex<Option<Auth>>,
     /// Peer link cache for `targetDeviceId` routing (attached when edge+auth are ready).
@@ -201,7 +241,16 @@ pub struct EngineCore {
     updater: std::sync::Mutex<Option<zeron_update::Updater>>,
     /// The updater's token-change wake forwarder — owned so shutdown can end it.
     updater_wake: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Cloud runner only: credential broker + heartbeat (dropped on shutdown).
+    cloud: std::sync::Mutex<Option<runner::CloudRunner>>,
+    /// Crew: a Scaffold desktop's sandboxes behind the Cloud RPCs.
+    crew_cloud: std::sync::OnceLock<Arc<crew_cloud::CrewCloud>>,
+    /// Crew: the boards a Scaffold desktop's chats lead.
+    crew_board: std::sync::OnceLock<Arc<crew_board::CrewBoard>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
+    /// This process's agents, recorded in the data dir so that whatever
+    /// a killed engine leaves running is ended by the next one.
+    _agent_ledger: zeron_harness::process::registry::Attachment,
     _instance_lock: InstanceLock,
 }
 
@@ -260,21 +309,16 @@ impl EngineCore {
         edge: Option<EdgeConfig>,
         lock: InstanceLock,
     ) -> Result<Self, EngineError> {
-        Self::assemble_with_services_locked(profile, registry, default_harness, edge, lock, None)
-    }
-
-    fn assemble_with_services_locked(
-        profile: EngineProfile,
-        registry: Arc<HarnessRegistry>,
-        default_harness: HarnessId,
-        edge: Option<EdgeConfig>,
-        lock: InstanceLock,
-        crew_context: Option<(Auth, scaffold::ScaffoldRuntime)>,
-    ) -> Result<Self, EngineError> {
-        crate::devbox::host_binding().map_err(EngineError::Other)?;
         let data_dir = profile.device_root();
         std::fs::create_dir_all(data_dir)?;
+        update_trial::refuse_mid_update(data_dir)?;
+        // Agents an engine on this data dir left running when it died (a
+        // SIGKILL, a crash) are ended; ours are recorded for the next one
+        // to do the same. Only with the data dir's lock held.
+        let agent_ledger = zeron_harness::process::registry::attach(data_dir);
+        zeron_harness::process::registry::sweep_in_background(data_dir);
         let legacy_uploads_root = profile.claim_legacy_uploads_root()?;
+        // Crew: a sandbox host is the device its grant names.
         let device_id = match profile.device_id_override() {
             Some(device) => device.to_owned(),
             None => load_or_create_device_id(data_dir)?,
@@ -283,16 +327,14 @@ impl EngineCore {
         // engine data dir — per-device, like the CLI installs it gates.
         registry.load_prefs(data_dir);
         let store = Arc::new(DocsStore::open(profile.store_root())?);
+        if store.recovery().is_some() {
+            runner::note_store_recovered(chrono::Utc::now().timestamp_millis());
+        }
         let store_for_import = store.clone();
-        let crew = crew_context
-            .map(|(auth, runtime)| crew::CrewServices::new(auth, runtime, store.clone()))
-            .transpose()?;
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal, registry.clone());
-        sessions.load_crew_import(profile.store_root())?;
-        if let Some(crew) = &crew {
-            sessions.set_crew(crew.clone());
-        }
+        // Crew: a Boat devbox's turns run under its TTL (boat_lease.rs).
+        sessions.install_boat_lease(boat_lease::BoatLease::detect());
         let doc_host = DocHost::new(
             store.clone(),
             DocHostConfig {
@@ -301,34 +343,114 @@ impl EngineCore {
                 edge: edge.clone(),
             },
         );
+        // A new version on trial may yet be undone, and a Cloud machine looking
+        // for a release would cut off whatever started now: neither starts
+        // work until it's decided (`update_trial`, `wake_update`). Said before
+        // the host is given anything to run: a message waiting on disk drains
+        // as soon as it has its sessions, while the rest is being assembled.
+        let holds_work = zeron_update::transaction::in_trial() || wake_update::armed();
+        if holds_work {
+            doc_host.hold_work();
+        }
         let workspace = WorkspaceHost::open(
             store,
             WorkspaceHostConfig {
                 device_id: device_id.clone(),
                 device_name: local_device_name(&device_id),
-                platform: std::env::consts::OS.to_string(),
+                // `ZERON_DEVICE_PLATFORM` (a Cloud device stamps `cloud`).
+                platform: runner::device_platform(),
                 org_id: profile.org_id().to_string(),
                 user_id: profile.user_id().to_string(),
                 edge: edge.clone(),
                 local_only: matches!(profile.scope(), WorkspaceScope::Local),
-                owner_registry: profile.device_id_override().is_none(),
             },
         )?;
         doc_host.set_workspace(workspace.clone());
+        // A Cloud machine is made for one chat: it runs each agent as the
+        // person chose for Cloud, which the account's registry holds.
+        if runner::is_cloud_platform() {
+            let workspace = workspace.clone();
+            registry.follow_cloud_choices(move |harness| workspace.cloud_agent_choices(harness));
+        }
         doc_host.set_sessions(sessions.clone());
+        sessions.follow_chat_deletions(workspace.watch_chats());
+        let plugins = plugins::Plugins::new(data_dir, &device_id);
+        plugins.set_workspace(workspace.clone());
+        // A service's `zeron.folders()`: where this device's chats and
+        // projects are (the built-in Git service works in these alone).
+        {
+            let (workspace, device_id) = (workspace.clone(), device_id.clone());
+            plugins.set_folders(move || {
+                let chats = workspace.read_chats().unwrap_or_default();
+                let spaces = workspace.read_spaces().unwrap_or_default();
+                let mut folders: Vec<String> = chats
+                    .into_iter()
+                    .filter(|c| c.device_id == device_id)
+                    .filter_map(|c| c.cwd)
+                    .chain(spaces.into_iter().filter(|s| s.device_id == device_id).map(|s| s.path))
+                    .filter(|f| !f.is_empty())
+                    .collect();
+                folders.sort();
+                folders.dedup();
+                folders
+            });
+        }
+        // A plugin service's `zeron.notify`: as `PostNotification` posts.
+        let viewport_focus = desktop_notify::ViewportFocus::default();
+        {
+            let (data_dir, focus) = (data_dir.to_path_buf(), viewport_focus.clone());
+            plugins.set_notifier(move |source, title, body, session| {
+                let title: String = title.lines().next().unwrap_or_default().trim().chars().take(120).collect();
+                desktop_notify::post_for(&data_dir, &focus, source, &title, body, session).to_owned()
+            });
+        }
+        // A Cloud machine's token isn't admitted there (edge/src/runner-policy.ts):
+        // it would ask, get a 403, and ask again every 30 s for as long as it's up.
+        // Crew: nor a Scaffold profile's (no plugin keys on Crew's Edge).
+        if let Some(edge) = edge
+            .as_ref()
+            .filter(|_| !runner::is_cloud_platform() && !profile.managed_scaffold())
+        {
+            plugins.set_directory(Arc::new(plugins::keys::EdgeDirectory::new(
+                &edge.url,
+                edge.token.clone(),
+            )));
+        }
+        sessions.set_plugins(plugins.clone());
+        let mcp_servers = mcp_servers::McpServers::new(&profile, data_dir, &device_id, edge.as_ref());
+        sessions.set_mcp_servers(mcp_servers.clone());
         sessions.set_doc_host(doc_host.clone());
+        // Recovering clears the journals' marks of what to resume, which a
+        // rollback doesn't restore: it waits with all other new work.
+        if !holds_work {
+            match sessions.recover_stale() {
+                Ok(0) => {}
+                Ok(recovered) => tracing::info!(recovered, "stale sessions recovered on boot"),
+                Err(err) => tracing::error!(error = %err, "stale-session recovery failed"),
+            }
+            doc_host.boot_recovery_finished();
+        }
         doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
         let repos = Repos::new(data_dir, &device_id);
         sessions.set_scratch_root(repos.scratch_root());
-        sessions.set_managed_state_root(std::path::absolute(
-            profile.store_root().join("managed-homes"),
-        )?);
         doc_host.set_repos(repos.clone());
         let change_requests = CheckoutChangeRequests::start(repos.clone(), &device_id);
-        let workspace_files =
-            WorkspaceFiles::new(repos.clone(), workspace.clone(), device_id.clone());
+        let workspace_files = WorkspaceFiles::with_cloud_checkout(
+            repos.clone(),
+            workspace.clone(),
+            device_id.clone(),
+            runner::session().and_then(|session| {
+                Some(workspace_files::CloudCheckout {
+                    path: std::path::PathBuf::from(session.path.clone()?),
+                    chat_id: session.chat_id.clone(),
+                })
+            }),
+        );
         let terminals = Terminals::new();
         sessions.track_terminal_activity(terminals.clone(), workspace.clone());
+        let commands = commands::Commands::default();
+        // An agent's background commands end with its chat.
+        commands.follow_chats(workspace.watch_chats());
         let project_actions = ProjectActionsStore::open(profile.store_root())?;
         doc_host.set_project_action_runtime(project_actions.clone(), terminals.clone());
         let previews = zeron_preview::PreviewService::new(
@@ -337,6 +459,10 @@ impl EngineCore {
             local_device_name(&device_id),
         )
         .map_err(|e| EngineError::Other(e.to_string()))?;
+        previews.serve_streams(
+            terminals::link::SERVICE_PREFIX,
+            Arc::new(terminals::link::Service::new(terminals.clone())),
+        );
         let uploads = Uploads::from_root_with_fallback(
             profile.uploads_root(),
             legacy_uploads_root.as_deref(),
@@ -344,6 +470,7 @@ impl EngineCore {
         // A recorded local→synced import grants this account the local
         // profile's uploads root read-only — transcripts imported earlier
         // embed absolute paths under it (same shape as the legacy adoption).
+        // (Crew: a Scaffold profile imports nothing implicitly.)
         if profile.scope() != WorkspaceScope::Local
             && !profile.managed_scaffold()
             && let Some(root) =
@@ -351,21 +478,32 @@ impl EngineCore {
         {
             uploads.add_read_only_root(&root);
         }
-        // A cross-authority native import grants its source uploads root the
-        // same way; the marker lives in the importing profile itself.
-        for root in native_profile_import::marker_read_roots(profile.store_root()) {
-            uploads.add_read_only_root(&root);
+        // Crew: transcripts an earlier Crew profile import carried name
+        // Crew's uploads folder; they read from the import's copy.
+        if profile.scope() != WorkspaceScope::Local {
+            for (named, served) in
+                local_import::marker_crew_uploads(data_dir, profile.org_id(), profile.user_id())
+            {
+                uploads.add_read_only_alias(&named, &served);
+            }
         }
         // Queued-attachment support: the doc host resolves `pending://` refs
         // against this store and pushes staged bytes to remote hosts.
-        uploads.load_crew_import(profile.store_root())?;
         doc_host.set_uploads(uploads.clone());
         let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
-        sessions.set_generated_images(
-            uploads.clone(),
-            agent_accounts_config.codex_home.join("generated_images"),
-        );
-        let local_import = (profile.scope() == WorkspaceScope::Synced && !profile.managed_scaffold()).then(|| {
+        // A Cloud device's Codex runs in the broker's managed CODEX_HOME.
+        let codex_home = if runner::is_cloud_platform() {
+            credentials::managed_codex_home(data_dir)
+        } else {
+            agent_accounts_config.codex_home.clone()
+        };
+        sessions.set_generated_images(uploads.clone(), codex_home.join("generated_images"));
+        // Crew: a person's Scaffold profile takes a Crew profile copy asked for
+        // by name, never its data dir's local profile; a sandbox host's
+        // (device credential) imports nothing.
+        let imports = profile.scope() == WorkspaceScope::Synced
+            && (!profile.managed_scaffold() || profile.device_id_override().is_none());
+        let local_import = imports.then(|| {
             local_import::LocalImporter::new(
                 data_dir,
                 &device_id,
@@ -375,22 +513,53 @@ impl EngineCore {
                 profile.store_root().join("journals"),
                 workspace.clone(),
                 uploads.clone(),
+                !profile.managed_scaffold(),
             )
+            .with_doc_host(doc_host.clone())
         });
         // Logins started from another device publish their callback port to
         // the P2P service, which serves it to that device alone.
         let agent_accounts =
             AgentAccounts::with_callback_routes(agent_accounts_config, previews.callback_routes());
-        registry.set_account_environment(Arc::new(agent_accounts::MuseRunEnvironment(
+        registry.set_account_environment(Arc::new(agent_accounts::PinRunEnvironment(
             agent_accounts.clone(),
         )));
-        let update_prefs_root = if profile.managed_scaffold() { profile.store_root() } else { data_dir };
+        // A chat's first run asks the plugins that pin (`run.preparing`).
+        {
+            let agents = plugins.agents().clone();
+            agent_accounts.set_pin_hook(Arc::new(move |harness, chat| {
+                let agents = agents.clone();
+                Box::pin(async move { agents.preparing(harness, &chat).await })
+            }));
+        }
+        // Plugins' agent ops (usage, accounts, models: plugins/agents) reach
+        // the engine as Settings and the composer do, and hear what changes.
+        plugins.agents().set_host(Arc::new(plugin_agents::EngineAgentHost {
+            accounts: agent_accounts.clone(),
+            registry: registry.clone(),
+            data_dir: repos.data_dir().to_path_buf(),
+            workspace: workspace.clone(),
+            sessions: sessions.clone(),
+            doc_host: doc_host.clone(),
+            default_harness,
+        }));
+        plugins.follow_agents(
+            agent_accounts.watch_snapshots(),
+            sessions.watch_sessions(),
+            workspace.watch_chats(),
+        );
+        // Agents added from the ACP registry (this engine's own, under its
+        // data dir): harnesses before the update coordinator lists them.
+        acp_registry::start(data_dir, &registry);
         let harness_updates =
-            harness_updates::HarnessUpdateCoordinator::new(update_prefs_root, registry.clone());
-        if !registry.managed_inference() {
+            harness_updates::HarnessUpdateCoordinator::new(data_dir, registry.clone());
+        // Crew: a sandbox host checks no agent for updates. Platform installs
+        // them (the host refuses their updates), and a check runs each CLI:
+        // Codex's lays links out of the session's roots there, which refuse
+        // every checkpoint the harness takes, and so every pause.
+        if profile.device_id_override().is_none() {
             harness_updates.start();
         }
-        harness_updates.post_update_refresh(update_prefs_root, zeron_update::AUTOMATIC_UPDATES_SUPPORTED);
         sessions.set_titles(TitleGenerator::new(
             workspace.clone(),
             registry.clone(),
@@ -403,13 +572,7 @@ impl EngineCore {
             turn_diff.note_turn_start(chat_id, cwd);
         }));
         let spaces_sync = SpacesSync::start(repos.clone(), workspace.clone(), &device_id);
-        // Recovered commands can execute immediately: wire attachment aliases,
-        // repository/worktree services and turn hooks before admitting any.
-        match sessions.recover_stale() {
-            Ok(0) => {}
-            Ok(recovered) => tracing::info!(recovered, "stale sessions recovered on boot"),
-            Err(err) => tracing::error!(error = %err, "stale-session recovery failed"),
-        }
+        plugins.start();
         Ok(Self {
             sessions,
             doc_host,
@@ -418,6 +581,7 @@ impl EngineCore {
             repos,
             workspace_files,
             terminals,
+            commands,
             remote_terminals: Default::default(),
             project_actions,
             previews,
@@ -428,15 +592,19 @@ impl EngineCore {
             agent_accounts,
             harness_updates,
             device_id,
-            viewport_focus: desktop_notify::ViewportFocus::default(),
             local_import,
+            plugins,
+            mcp_servers,
             workspace_scope: profile.scope(),
-            crew,
-            crew_jobs: parking_lot::Mutex::new(Default::default()),
             auth: std::sync::Mutex::new(None),
             links: std::sync::Mutex::new(None),
             updater: std::sync::Mutex::new(None),
             updater_wake: std::sync::Mutex::new(None),
+            cloud: std::sync::Mutex::new(None),
+            crew_cloud: std::sync::OnceLock::new(),
+            crew_board: std::sync::OnceLock::new(),
+            viewport_focus,
+            _agent_ledger: agent_ledger,
             _instance_lock: lock,
         })
     }
@@ -445,8 +613,26 @@ impl EngineCore {
         self.workspace_scope
     }
 
+    /// When an update may restart this engine: never under a live run, an open
+    /// terminal or a running command. On a Cloud machine, a message waiting counts too: nothing is
+    /// running yet, and a restart would land just as its turn starts.
+    pub fn update_quiescence(&self, cloud: bool) -> zeron_update::QuiescentCheck {
+        let sessions = self.sessions.clone();
+        let terminals = self.terminals.clone();
+        let commands = self.commands.clone();
+        let doc_host = cloud.then(|| self.doc_host.clone());
+        Arc::new(move || {
+            !sessions.any_active()
+                && !terminals.any_open()
+                && commands.running() == 0
+                && !doc_host.as_ref().is_some_and(DocHost::has_waiting_commands)
+        })
+    }
+
     /// Attach the auth service (before building the RPC service / relays).
     pub fn set_auth(&self, auth: Auth) {
+        self.plugins.attach_auth(auth.clone());
+        self.mcp_servers.attach_auth(auth.clone());
         *self
             .auth
             .lock()
@@ -467,6 +653,9 @@ impl EngineCore {
                 .unwrap_or_else(|| "dev-user".into());
             let mut config = AuthConfig::new("http://localhost:27640", std::env::temp_dir());
             config.dev_user_id = dev_user;
+            // Crew: dev auth is only ever explicit — as here, for an embed
+            // that attached none (no authority, no Edge).
+            config.allow_dev_auth = true;
             Auth::new(config)
         })
         .clone()
@@ -476,6 +665,7 @@ impl EngineCore {
     /// [`Self::dial_device`], and the doc host's queued-attachment transfers.
     pub fn set_links(&self, links: Arc<zeron_rpc::LinkCache>) {
         self.doc_host.set_links(links.clone());
+        self.plugins.set_links(links.clone());
         *self
             .links
             .lock()
@@ -531,10 +721,18 @@ impl EngineCore {
     /// re-reads auth on every (re)dial, so token refreshes take effect at reconnect.
     pub fn start_host_relay(&self, edge_url: &str) -> zeron_rpc::HostRelay {
         let auth = self.auth();
-        let config =
+        // Crew: pinned to the runtime's verified profile, as its rooms are.
+        let mut config =
             zeron_rpc::HostRelayConfig::new(edge_url, self.device_id.clone(), auth.for_profile_tokens());
+        if runner::is_cloud_platform() {
+            // One host per device room, so nothing to decorrelate from, and a
+            // message is usually waiting on this very dial.
+            config.max_jitter = std::time::Duration::from_millis(100);
+            config.on_connected = Some(Arc::new(|| wake_trace::mark(wake_trace::Stage::Relay)));
+        }
         let doc_host = self.doc_host.clone();
         let on_nudge: zeron_rpc::NudgeHandler = Arc::new(move |chat_id: String| {
+            wake_trace::mark(wake_trace::Stage::Nudge);
             match doc_host.enqueue_wakeup(&chat_id) {
                 Ok(()) => true,
                 Err(err) => {
@@ -543,10 +741,16 @@ impl EngineCore {
                 }
             }
         });
-        zeron_rpc::HostRelay::spawn(config, Arc::new(self.build_rpc().for_relay()), on_nudge)
+        let mut service: Arc<dyn RpcService> = self.rpc_service();
+        // Cloud runner: requests served to remote devices are the heartbeat's
+        // `clients` activity (idle sleep), counted at the relay boundary.
+        if let Some(activity) = self.relay_activity() {
+            service = activity.wrap(service);
+        }
+        zeron_rpc::HostRelay::spawn(config, service, on_nudge)
     }
 
-    fn build_rpc(&self) -> EngineRpc {
+    pub fn rpc_service(&self) -> Arc<EngineRpc> {
         let mut rpc = EngineRpc::new(
             self.sessions.clone(),
             self.doc_host.clone(),
@@ -565,11 +769,11 @@ impl EngineCore {
         .with_auth(self.auth())
         .with_previews(self.previews.clone())
         .with_remote_terminals(self.remote_terminals.clone())
+        .with_commands(self.commands.clone())
         .with_harness_updates(self.harness_updates.clone())
-        .with_viewport_focus(self.viewport_focus.clone());
-        if let Some(crew) = &self.crew {
-            rpc = rpc.with_crew(crew.clone());
-        }
+        .with_viewport_focus(self.viewport_focus.clone())
+        .with_plugins(self.plugins.clone())
+        .with_mcp_servers(self.mcp_servers.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }
@@ -579,11 +783,43 @@ impl EngineCore {
         if let Some(importer) = self.local_import.clone() {
             rpc = rpc.with_local_import(importer);
         }
-        rpc
+        if let Some(broker) = self.credentials() {
+            rpc = rpc.with_credentials(broker);
+        }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes.
+        if let Some(crew) = self.crew_cloud.get() {
+            rpc = rpc.with_crew_cloud(crew.clone());
+        }
+        if let Some(board) = self.crew_board.get() {
+            rpc = rpc.with_crew_board(board.clone());
+        }
+        Arc::new(rpc)
     }
 
-    pub fn rpc_service(&self) -> Arc<EngineRpc> {
-        Arc::new(self.build_rpc())
+    /// Crew: attach a Scaffold desktop's sandboxes (before the RPC service is
+    /// built), once.
+    pub fn set_crew_cloud(&self, crew: Arc<crew_cloud::CrewCloud>) {
+        if self.crew_cloud.set(crew.clone()).is_ok() {
+            // (A send to a sandbox host not connected wakes its sandbox.)
+            self.doc_host.set_crew_cloud(&crew);
+            crew.start();
+        }
+    }
+
+    /// Crew: attach a Scaffold desktop's boards (before the RPC service is
+    /// built), once: the kept ones are followed again, and its chats' agents
+    /// are offered the board tools from their next run.
+    pub fn set_crew_board(&self, board: Arc<crew_board::CrewBoard>) {
+        if self.crew_board.set(board.clone()).is_ok() {
+            board.resume();
+            self.sessions.offer_board_tools();
+            // Their pages, for Crew's browser panel (crew_board_page.rs).
+            tokio::spawn(async move {
+                if let Err(error) = board.serve_pages().await {
+                    tracing::warn!(%error, "crew: the boards' pages aren't served");
+                }
+            });
+        }
     }
 
     /// Revoke every account-scoped transport before any slower graceful
@@ -601,16 +837,49 @@ impl EngineCore {
     /// Graceful teardown: settle live runs (streaming entries stamped `aborted`),
     /// kill live PTYs, stamp our workspace `lastSeenAt`, and flush every open doc
     /// snapshot.
+    /// Attach the Cloud runner's background work (before building the RPC
+    /// service / relays).
+    pub fn set_cloud(&self, cloud: runner::CloudRunner) {
+        *self
+            .cloud
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cloud);
+    }
+
+    /// The Cloud runner's relay activity counter (`None` on every other device).
+    pub fn relay_activity(&self) -> Option<runner::RelayActivity> {
+        self.cloud
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|cloud| cloud.activity().clone())
+    }
+
+    /// The Cloud runner's credential broker (`None` on every other device).
+    pub fn credentials(&self) -> Option<credentials::CredentialBroker> {
+        self.cloud
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|cloud| cloud.broker().clone())
+    }
+
     pub async fn shutdown(&self) {
-        let jobs = std::mem::take(&mut *self.crew_jobs.lock());
-        for job in jobs.iter().flatten() { job.abort(); }
-        for job in jobs.into_iter().flatten() { let _ = job.await; }
+        // Stop the runner heartbeat + credential refresher first.
+        self.cloud
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.plugins.shutdown();
+        self.mcp_servers.shutdown();
         self.previews.shutdown().await;
         self.harness_updates.shutdown().await;
         // A run interruption transitions its chat to Idle, and Idle normally
         // releases the next queued row. Freeze first so quitting never starts
         // recovered work while the engine is being torn down.
         self.doc_host.pause_all_queues();
+        // Decided here, from the auth state at the stop, so every way an
+        // engine goes down (headless, background, in-process) agrees.
         let auth = self
             .auth
             .lock()
@@ -620,7 +889,18 @@ impl EngineCore {
             self.sessions.forgo_revival();
         }
         self.sessions.shutdown().await;
+        // Crew: managed inference's routes end with the runs; sandbox
+        // observation and attaches stop.
+        crew_inference::shutdown(&self.registry);
+        if let Some(crew) = self.crew_cloud.get() {
+            crew.shutdown();
+        }
+        // Crew: boards stop being followed (the Board's rounds go on).
+        if let Some(board) = self.crew_board.get() {
+            board.shutdown();
+        }
         self.terminals.shutdown();
+        self.commands.shutdown().await;
         self.sessions.stop_activity_projection().await;
         self.agent_accounts.shutdown();
         self.change_requests.shutdown();
@@ -650,6 +930,9 @@ impl EngineCore {
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.workspace.shutdown();
+        // Last: the WAL into the database file, so a stopped engine leaves one
+        // self-contained file (a Cloud machine's disk is snapshotted next).
+        self.doc_host.checkpoint_store();
         // Break the sessions ⇄ doc-host retain cycle so the replaced graph can
         // actually be freed once the last handle drops.
         self.sessions.clear_doc_host();
@@ -666,6 +949,8 @@ pub struct Engine {
 pub struct EngineRuntime {
     core: EngineCore,
     host_relay: std::sync::Mutex<Option<zeron_rpc::HostRelay>>,
+    /// Desktop banners for this engine's sessions (desktop engines only).
+    notifier: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// IPC-only lifecycle control owned by `zeron headless`. The regular
@@ -673,12 +958,37 @@ pub struct EngineRuntime {
 /// attached to another headed process cannot shut down that process's engine.
 struct HeadlessRpc {
     inner: Arc<dyn RpcService>,
+    doc_host: DocHost,
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    data_dir: PathBuf,
 }
 
 #[async_trait]
 impl RpcService for HeadlessRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if method == methods::QUIESCE_FOR_SLEEP {
+            // Local IPC only (never relayed): a Cloud sleep's last check.
+            return RpcReply::value(&match self.doc_host.quiesce_for_sleep().await {
+                Ok(()) => {
+                    // Asleep it can't make room: leave it fitting its size.
+                    // Bounded, and never in the sleep's way.
+                    cloud_disk::pre_sleep_cleanup(&self.data_dir).await;
+                    // The provider snapshots the disk from outside once the
+                    // engine stops: the docs written so far go into the store,
+                    // and the store's WAL into its file, now. The stop does it
+                    // again, and the stop command flushes the disk after.
+                    let doc_host = self.doc_host.clone();
+                    let checkpointed = tokio::task::spawn_blocking(move || {
+                        doc_host.flush_all();
+                        doc_host.checkpoint_store()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    serde_json::json!({ "quiesced": true, "checkpointed": checkpointed })
+                }
+                Err(busy) => serde_json::json!({ "quiesced": false, "busy": busy }),
+            });
+        }
         if method != methods::STOP_ENGINE {
             return self.inner.handle(method, params).await;
         }
@@ -715,28 +1025,52 @@ impl EngineRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.stop_notifier();
+        // While the edge is still reachable: a relaying chat's newest changes may
+        // be only here, and a device opening it while this one is off would get
+        // an older checkpoint.
+        self.core
+            .doc_host
+            .checkpoint_relayed_chats_before_stop(std::time::Duration::from_secs(5))
+            .await;
         self.disconnect_edge();
         self.core.shutdown().await;
     }
 
-    /// `shutdown` for a host stopped on purpose (signal, IPC stop): each hosted
-    /// chat2 room's final tail sidecar goes out first, so a paused Scaffold
-    /// sandbox still shows how its last turn ended. Not for sign-out, whose
-    /// credentials are already revoked.
+    /// Crew (Crew main #243): `shutdown` for a host stopped on purpose (a
+    /// signal, the IPC stop): each hosted chat2 room's final tail goes out
+    /// first, so a paused Scaffold sandbox still shows how its last turn ended
+    /// (crew_final_tail.rs). Not for sign-out, whose credentials are revoked.
     pub async fn shutdown_publishing_tails(&self, limit: std::time::Duration) {
-        // Capture the hosted rooms while their clients exist, then start
-        // nothing new while the tails go out: no queued row, no relay RPC, no
-        // room row. The revocation is the same one `shutdown` begins with.
+        self.stop_notifier();
+        self.core
+            .doc_host
+            .checkpoint_relayed_chats_before_stop(std::time::Duration::from_secs(5))
+            .await;
+        // The rooms while their clients exist; then nothing new starts (no
+        // queued row, no relay RPC) while the tails go out.
         let tails = self.core.doc_host.final_tails();
         self.core.doc_host.pause_all_queues();
         self.disconnect_edge();
         self.core.doc_host.publish_final_tails(tails, limit).await;
         self.core.shutdown().await;
     }
+
+    fn stop_notifier(&self) {
+        if let Some(task) = self
+            .notifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl Drop for EngineRuntime {
     fn drop(&mut self) {
+        self.stop_notifier();
         self.host_relay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -753,66 +1087,93 @@ impl Engine {
     /// modes. A clean WorkOS boot deliberately avoids probing Edge: signed-out
     /// installations must be able to start locally without network access.
     pub async fn build_auth(config: &EngineConfig) -> Auth {
+        // Crew: a Scaffold authority is this engine's; no Cloud runner then.
+        let crew = config.scaffold.is_some() || config.device.is_some();
+        // A Cloud runner authenticates with its enrolled key; runner.json
+        // wins over every other mode (and never touches session.json).
+        match runner::RunnerIdentity::load(&config.data_dir) {
+            Ok(Some(_)) if crew => {
+                tracing::warn!("a Scaffold authority is configured; ignoring runner.json");
+            }
+            Ok(Some(identity)) => {
+                let auth_config = AuthConfig::new(identity.edge_url(), config.data_dir.clone());
+                return Auth::new_runner(auth_config, Arc::new(identity));
+            }
+            Ok(None) => {}
+            Err(err) => tracing::error!(error = %err, "runner identity unusable; ignoring it"),
+        }
         let mut auth_config = AuthConfig::new(config.edge_url.clone(), config.data_dir.clone());
         auth_config.workos_client_id = config.workos_client_id.clone();
         auth_config.scaffold = config.scaffold.clone();
-        auth_config.device = config.device.clone();
-        auth_config.allow_dev_auth = config.edge_token.as_ref().is_some_and(|token| !token.is_empty());
+        auth_config.device = config.device.as_ref().map(|launch| launch.grant.clone());
+        // Crew: dev mode only with an explicit development bearer.
+        auth_config.allow_dev_auth = config
+            .edge_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
         if let Ok(base) = std::env::var("ZERON_WORKOS_API_BASE")
             && !base.trim().is_empty()
         {
             auth_config.workos_api_base = base;
         }
-        auth_config.callback_port = Some(
-            std::env::var("ZERON_CALLBACK_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(27641),
-        );
+        // Crew: Scaffold registers each sign-in's exact loopback redirect,
+        // on a port of the moment's choosing, or the one `ZERON_CALLBACK_PORT`
+        // names, as Crew's does: a devbox signs in through a forward of a
+        // port fixed beforehand (ashler-platform `skills/devbox`).
+        let named_port = std::env::var("ZERON_CALLBACK_PORT").ok().and_then(|p| p.parse().ok());
+        auth_config.callback_port = Some(if crew { named_port.unwrap_or(0) } else { named_port.unwrap_or(27641) });
         if let Some(token) = &config.edge_token {
             auth_config.dev_user_id = token.clone();
         }
-        let auth = Auth::detect(auth_config).await;
-        if auth.device_grant_authority().is_some()
-            && let Some(path) = &config.device_bootstrap_file
-            && let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "could not remove consumed device bootstrap");
-        }
+        let auth = Auth::new(auth_config);
+        // Crew: a retained Scaffold credential is verified before a profile
+        // is chosen (no network otherwise), and a sandbox host's bootstrap
+        // is gone once its grant is.
+        auth.verify_retained_scaffold().await;
+        crew_sandbox::consume_bootstrap(&auth, config.device.as_ref());
         auth
     }
 
     /// Capture the workspace boundary once, before refresh or sign-in can mutate auth.
     pub fn initial_workspace_scope(auth: &Auth) -> WorkspaceScope {
-        if auth.scaffold_enabled() {
-            if auth.device_mode() || auth.loaded_scaffold_session() || auth.verified_scaffold_session().is_some() {
+        if auth.is_runner() {
+            // A Cloud runner is always synced for its enrolled {org, user}.
+            WorkspaceScope::Synced
+        } else if auth.scaffold_enabled() {
+            // Crew: a retained (or just verified) Scaffold credential, or a
+            // device host, is synced; else local until a sign-in and restart.
+            if auth.device_mode()
+                || auth.loaded_scaffold_session()
+                || auth.verified_scaffold_session().is_some()
+            {
                 WorkspaceScope::Synced
             } else {
                 WorkspaceScope::Local
             }
         } else if !auth.workos_enabled() {
+            // Crew: development only where dev auth is explicitly allowed.
             if auth.dev_enabled() {
                 WorkspaceScope::Development
             } else {
                 WorkspaceScope::Local
             }
-        } else if auth.loaded_workos_session() {
+        } else if auth.loaded_workos_session() && !auth.keeps_chats_local() {
             WorkspaceScope::Synced
         } else {
+            // Signed out, or signed in with chats kept on this device: the
+            // local profile, with no edge transports.
             WorkspaceScope::Local
         }
     }
 
-    /// Resolve a profile for the captured scope. A synced session awaiting managed
-    /// verification or organization onboarding returns `None`; it never falls
-    /// through to the local or development profile or trusts a persisted identity.
+    /// Resolve a profile for the captured scope. A synced session without an
+    /// organization returns `None` until onboarding selects one; it never falls
+    /// through to the local or development profile.
     pub fn resolve_profile(
         config: &EngineConfig,
         auth: &Auth,
         scope: WorkspaceScope,
     ) -> Result<Option<EngineProfile>, EngineError> {
-        devbox::host_binding().map_err(EngineError::Other)?;
         match scope {
             WorkspaceScope::Local => EngineProfile::local(&config.data_dir).map(Some),
             WorkspaceScope::Development => {
@@ -835,6 +1196,8 @@ impl Engine {
                 )))
             }
             WorkspaceScope::Synced => {
+                // Crew: only a verified Scaffold identity opens its profile;
+                // a retained one still being verified (an outage) waits.
                 if auth.scaffold_enabled() {
                     if auth.pending_scaffold_verification() {
                         return Ok(None);
@@ -864,17 +1227,20 @@ impl Engine {
         config: &EngineConfig,
         workspace_scope: WorkspaceScope,
     ) -> Result<EngineInfo, EngineError> {
-        let binding = crate::devbox::host_binding().map_err(EngineError::Other)?;
-        let (devbox_provider, devbox_id) = binding.map(|(provider, id)| (Some(provider), Some(id)))
-            .unwrap_or_default();
         std::fs::create_dir_all(&config.data_dir)?;
         Ok(EngineInfo {
             device_id: load_or_create_device_id(&config.data_dir)?,
             workspace_scope,
-            devbox_provider,
-            devbox_id,
             cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),
-            capabilities: engine_capabilities(),
+            capabilities: {
+                let mut capabilities = zeron_proto::capabilities::current();
+                if desktop_notify::enabled() {
+                    capabilities
+                        .push(zeron_proto::capabilities::DESKTOP_NOTIFICATIONS_V1.to_string());
+                }
+                capabilities
+            },
+            build: Some(crate::build_id().to_owned()),
         })
     }
 
@@ -907,7 +1273,8 @@ impl Engine {
         profile: EngineProfile,
         lock: Option<InstanceLock>,
     ) -> anyhow::Result<EngineRuntime> {
-        crate::devbox::host_binding().map_err(anyhow::Error::msg)?;
+        // Crew: a Scaffold profile opens only as the identity it was resolved
+        // for, and its network credentials stay pinned to that identity.
         if profile.scaffold_profile_key() != auth.verified_profile_key().as_deref() {
             anyhow::bail!("Crew profile authority changed during initialization");
         }
@@ -952,119 +1319,255 @@ impl Engine {
         });
 
         let preview_org = profile.org_id().to_string();
-        let registry = Arc::new(default_registry().with_execution_policy(
-            config.managed_inference, auth.device_mode(),
-        ));
-        // Commit credit is a per-device opt-in on this non-Cloud engine.
-        registry.set_commit_credit(Arc::new(commit_credit::CommitCredit::open(
-            profile.device_root(),
-            false,
-        )));
-        let omp = if auth.device_mode() {
-            zeron_harness::omp::OmpHarness::scaffold_host()
-        } else {
-            zeron_harness::omp::OmpHarness::new()
-        }.with_supervisor_executable(std::env::current_exe()?);
-        registry.register(Arc::new(omp));
-        let crew_context = if let Some(authority) = &config.scaffold
-            && let Some(scope) = auth.verified_scope()
-        {
-            let deployment = scope.deployment_id.ok_or_else(|| {
-                EngineError::Other("Verified Crew deployment is missing".into())
-            })?;
-            let client = scaffold::ScaffoldClient::new(
-                &authority.control_origin, &authority.project_scope, tokens.clone(),
-            )?;
-            let grants = scaffold::EdgeDeviceJoinGrantClient::new(&config.edge_url, tokens.clone())?;
-            let runtime = scaffold::ScaffoldRuntime::new(client, &config.edge_url, Arc::new(grants))
-                .with_deployment_id(deployment);
-            Some((auth.clone(), runtime))
-        } else {
-            None
-        };
-        let lock = match lock {
-            Some(lock) => lock,
-            None => InstanceLock::acquire(profile.device_root())?,
-        };
-        // Device bootstrap fetches the canonical original-epoch evidence before
-        // any document sync or command drain can observe historical requests.
-        if let Some(authority) = auth.device_grant_authority()
-            && let Some((_, runtime)) = &crew_context
-            && let Some(evidence) = runtime.client().original_epoch_history(
-                &authority.sandbox_id, &authority.scope, &tokio_util::sync::CancellationToken::new(),
-            ).await?
-        {
-            let root = profile.store_root().to_owned();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                let chat = authority.scope.session_id.as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("Original epoch bootstrap requires an exact session grant"))?;
-                let principal = zeron_proto::CollaborationPrincipal {
-                    subject: authority.principal_subject.clone(), email: None,
-                    project_id: authority.scope.project_id.clone(), deployment_id: authority.scope.deployment_id.clone(),
-                    session_id: Some(chat.to_owned()), capabilities: Vec::new(), unknown: Default::default(),
-                };
-                let history = zeron_sync::crew_import::validate_original_epoch_bootstrap(
-                    evidence.proof_json.as_bytes(), &evidence.command_outcomes, &principal,
-                )?;
-                if authority.expires_at <= now_ms() || authority.grant_id.is_empty()
-                    || authority.sandbox_id != history.sandbox_id || authority.lifecycle_epoch <= history.coordinator_lifecycle_epoch
-                    || authority.device_id != scaffold::device_id_for(&authority.sandbox_id, authority.lifecycle_epoch)
-                { anyhow::bail!("Original epoch bootstrap differs from the verified new host grant"); }
-                let store = zeron_sync::DocsStore::open(&root)?;
-                let key = format!("original-epoch-bootstrap:{chat}:{}", history.lifecycle_epoch);
-                let request = serde_json::to_vec(&serde_json::json!({
-                    "proofJson":evidence.proof_json, "commandOutcomes":evidence.command_outcomes, "principal":principal,
-                }))?;
-                store.claim_crew_command(&key, &request)?;
-                for id in evidence.command_outcomes.keys() { store.mark_processed(id)?; }
-                store.finish_crew_command(&key, &serde_json::to_vec(&history)?)?;
-                Ok(())
-            }).await??;
+        let device_root = profile.device_root().to_path_buf();
+        let store_root = profile.store_root().to_path_buf();
+        let registry = Arc::new(default_registry());
+        // Crew: a Scaffold engine's agents run on Agent Auth only, from the
+        // first spawn on (boot recovery's too).
+        let crew = crew_inference::install(config, &auth, tokens.clone(), &registry);
+        // Assembly's boot recovery may start a killed turn before the broker
+        // below is attached: it waits for it.
+        if auth.runner_identity().is_some() {
+            registry.expect_run_environment();
         }
-        let core = EngineCore::assemble_with_services_locked(
-            profile, registry, config.default_harness, edge.clone(), lock, crew_context,
-        )?;
+        let core = match lock {
+            Some(lock) => EngineCore::assemble_with_profile_locked(
+                profile,
+                registry,
+                config.default_harness,
+                edge.clone(),
+                lock,
+            )?,
+            None => EngineCore::assemble_with_profile(
+                profile,
+                registry,
+                config.default_harness,
+                edge.clone(),
+            )?,
+        };
         core.set_auth(auth.clone());
-        let preview_workspace = core.workspace.clone();
+        if let Some(crew) = &crew {
+            crew.follow_workspace(core.workspace.clone());
+            // Its own logins are its own-login agents' alone (crew_accounts.rs).
+            core.agent_accounts.scope_to(crew.own_logins());
+        }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs).
+        let sandbox_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();
+        if edge_enabled
+            && let Some(sandboxes) =
+                crew_cloud::CrewCloud::install(config, &auth, sandbox_tokens, core.workspace.clone(), &store_root)
+        {
+            core.set_crew_cloud(sandboxes);
+        }
+        // Crew: its chats lead Scaffold's Board with the same sign-in
+        // (crew_board.rs).
+        let board_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();
+        if edge_enabled
+            && let Some(board) =
+                crew_board::CrewBoard::install(config, &auth, board_tokens, core.workspace.clone(), &store_root)
+        {
+            core.set_crew_board(board);
+        }
+        // Agents' commits credit Zeron (always on Cloud, else per the
+        // device's setting).
+        core.registry
+            .set_commit_credit(Arc::new(commit_credit::CommitCredit::open(
+                &config.data_dir,
+                runner::is_cloud_platform(),
+            )));
+        // Cloud runner: the credential broker fills agent spawns' env (and
+        // backs ListGithubRepos / CloneRepo); the heartbeat feeds idle sleep.
+        // Attached before the host relay so relayed RPCs see the broker.
+        if let Some(identity) = auth.runner_identity() {
+            // A Cloud machine's agents run on its newest Node: the image's
+            // default `node` can be older than npm-distributed agents need.
+            if runner::is_cloud_platform()
+                && let Some((dir, (major, minor, patch))) = zeron_harness::newest_node_dir()
+            {
+                tracing::info!(dir = %dir.display(), version = %format!("{major}.{minor}.{patch}"),
+                    "agents run on the machine's newest Node");
+                zeron_harness::prefer_node_dir(dir);
+            }
+            let tokens: Arc<dyn zeron_rpc::TokenSource> = Arc::new(auth.clone());
+            wake_trace::report_to(identity.edge_url(), tokens.clone());
+            let broker = credentials::CredentialBroker::new(
+                credentials::BrokerConfig::detect(&device_root),
+                identity.clone(),
+                tokens.clone(),
+            );
+            core.registry.set_run_environment(Arc::new(broker.clone()));
+            broker.start();
+            // Each agent's models as this machine's credentials list them,
+            // kept on the edge for every device's picker while Cloud sleeps.
+            let publisher = model_publish::ModelPublisher::new(
+                &core.registry,
+                Arc::new(model_publish::EdgeSink::new(
+                    identity.edge_url(),
+                    tokens.clone(),
+                )),
+            );
+            core.registry
+                .set_catalog_publisher(Arc::new(publisher.clone()));
+            // Connected agents' catalogs, published soon after a boot, so a
+            // picker lists them before their first run here.
+            publisher.prime();
+            let sessions = core.sessions.clone();
+            let commands = core.commands.clone();
+            let activity = runner::RelayActivity::default();
+            let heartbeat = runner::spawn_heartbeat(
+                identity.edge_url(),
+                tokens,
+                // An agent's running commands (a dev server left running)
+                // keep the machine awake as background work does.
+                Arc::new(move || {
+                    let mut counts = sessions.run_counts();
+                    counts.background += commands.running();
+                    counts
+                }),
+                Arc::new(cloud_disk::machine_usage),
+                activity.clone(),
+                runner::HEARTBEAT_INTERVAL,
+                runner::HEARTBEAT_BUSY_INTERVAL,
+            );
+            // A session machine can stop without warning (a provider
+            // auto-stop, a crash) after accepting a send: the message is in
+            // its chat's room, but the nudge that said so is spent. Look at
+            // every chat it hosts once the registry has synced.
+            if runner::session().is_some()
+                && let Err(err) = core.doc_host.enqueue_wakeup("*")
+            {
+                tracing::warn!(error = %err, "runner: couldn't schedule the hosted chats' reconcile");
+            }
+            // Check the session's project out. Runs dispatched meanwhile
+            // show the setup steps live and start once it is done
+            // (`runner::setup_pending`).
+            if let Some(session) = runner::session()
+                && session.repo.is_some()
+            {
+                runner::begin_setup();
+                let broker = broker.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = runner::prepare_checkout(session, Some(&broker)).await {
+                        // Runs still start (in the parent folder), so the
+                        // agent and the user see the failure in the chat.
+                        tracing::error!(error = %err, "runner: session checkout failed");
+                    }
+                });
+            }
+            core.set_cloud(runner::CloudRunner::new(broker, activity, heartbeat));
+        }
+        // The chats as last published (the list every view watches), not a
+        // fresh parse of every chat row on each scan.
+        let preview_chats = core.workspace.watch_chats();
         let preview_device = core.device_id.clone();
         let preview_terminals = core.terminals.clone();
+        let preview_sessions = core.sessions.clone();
         let projects = Arc::new(move || zeron_preview::Scope {
-            chats: preview_workspace
-                .read_chats()
-                .unwrap_or_default()
-                .into_iter()
+            chats: preview_chats
+                .borrow()
+                .iter()
                 .filter(|chat| chat.device_id == preview_device)
-                .filter_map(|chat| Some((chat.id, std::path::PathBuf::from(chat.cwd?))))
+                .filter_map(|chat| Some((chat.id.clone(), std::path::PathBuf::from(chat.cwd.clone()?))))
                 .collect(),
             terminals: preview_terminals.chats(),
             reserved_ports: zeron_harness::agent_ports::reserved(),
+            live: preview_sessions.active_count() > 0 || preview_terminals.any_open(),
         });
+        // Discovery parks while nothing Zeron started is alive. A run
+        // changing state (a turn starting) or a terminal opening is what can
+        // start a server: wake it then. It keeps its cadence from there for
+        // as long as the run, the terminal, or anything they started lives.
+        // The chats it serves changing (one arriving here with its folder,
+        // as the registry loads after a restart) also wakes it: a server
+        // one of them left running belongs to it from then on.
+        {
+            let previews = core.previews.clone();
+            let mut sessions = core.sessions.watch_sessions();
+            let mut terminals = core.terminals.watch_opened();
+            let mut chats = core.workspace.watch_chats();
+            let device = core.device_id.clone();
+            let folders = move |chats: &[zeron_proto::Chat]| -> Vec<(String, Option<String>)> {
+                chats
+                    .iter()
+                    .filter(|chat| chat.device_id == device)
+                    .map(|chat| (chat.id.clone(), chat.cwd.clone()))
+                    .collect()
+            };
+            let mut served = folders(&chats.borrow_and_update());
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = sessions.changed() => if changed.is_err() { break },
+                        changed = terminals.changed() => if changed.is_err() { break },
+                        changed = chats.changed() => {
+                            if changed.is_err() { break }
+                            let now = folders(&chats.borrow_and_update());
+                            if now == served { continue }
+                            served = now;
+                        }
+                    }
+                    previews.rescan();
+                }
+            });
+        }
         let preview_signaling = edge_enabled.then(|| zeron_preview::signaling::Config {
             edge_url: config.edge_url.clone(),
             org_id: preview_org,
             tokens: tokens.clone(),
         });
         core.previews.start(projects, preview_signaling).await;
-        // Crew updates share this profile's live authorization. Never retain a
-        // bearer snapshot or switch to a public feed when authentication fails.
-        let quiescent: zeron_update::QuiescentCheck = {
-            let sessions = core.sessions.clone();
-            let terminals = core.terminals.clone();
-            Arc::new(move || !sessions.any_active() && !terminals.any_open())
-        };
-        let update_tokens: zeron_update::AccessTokenProvider = {
-            let tokens = tokens.clone();
-            Arc::new(move || {
-                let tokens = tokens.clone();
-                Box::pin(async move { tokens.token().await.map(|credential| credential.value).map_err(anyhow::Error::from) })
-            })
-        };
+        // Release checker: polls {edge}/releases hourly (wall clock); headless
+        // installs with ZERON_AUTO_UPDATE=1 apply + restart themselves — gated
+        // on quiescence so a restart never lands under a live run or open PTY.
+        // Spawned for every install: application updates must not depend on
+        // workspace sync being enabled — the feed is the public release feed
+        // (served without authentication), not an edge feature.
+        let quiescent = core.update_quiescence(runner::is_cloud_platform());
         core.harness_updates.set_compatibility_feed(format!(
             "{}/releases/harness-compatibility.json",
             config.edge_url.trim_end_matches('/')
         ));
-        let updater = zeron_update::Updater::spawn(config.edge_url.clone(), update_tokens, Some(quiescent));
-        if let Some(mut token_changes) = tokens.subscribe() {
+        // The release channel a macOS app install follows lives in the data
+        // dir (update-channel.json), so this report follows the app's choice.
+        zeron_update::channel::set_data_dir(&config.data_dir);
+        // Crew: the app's engine reads Crew's private feed with its sign-in.
+        if let Some(feed) = auth.crew_release_feed() {
+            zeron_update::crew::configure(feed);
+        }
+        let updater = zeron_update::Updater::spawn(config.edge_url.clone(), Some(quiescent));
+        // A check that came due while the machine slept runs as it wakes,
+        // so the loop needn't look at the clock each minute.
+        updater.follow_wakes(zeron_sync::wake::subscribe());
+        // Whatever restarts this engine into another version (an update, a
+        // newer install, a channel switch's update), the store it leaves is
+        // one every version reads.
+        // (Held weakly: the hook is process-wide and outlives this graph;
+        // a strong hold kept a shut-down engine's whole graph alive.)
+        let version_change_docs = core.doc_host.downgrade();
+        let version_change_registry = core.workspace.downgrade();
+        zeron_update::set_before_restart(move || {
+            // Only this process's live engine restarts it: with its graph
+            // gone there is nothing left to prepare.
+            let (Some(version_change_docs), Some(version_change_registry)) =
+                (version_change_docs.upgrade(), version_change_registry.upgrade())
+            else {
+                return;
+            };
+            // No more deltas from here (a debounced registry save is whole
+            // too), the registry saved whole (older builds don't read row
+            // deltas), then every chat saved whole and the WAL folded in.
+            version_change_docs.store().stop_snapshot_deltas();
+            version_change_registry.flush();
+            version_change_docs.prepare_for_version_change();
+        });
+        // (Not on a Cloud machine: every boot's first token would start a
+        // release check, and possibly a download, as the message starts its run.
+        // Its checks keep their own schedule; its token is never a recovery.)
+        if let Some(mut token_changes) = edge
+            .as_ref()
+            .filter(|_| !runner::is_cloud_platform())
+            .and_then(EdgeConfig::token_changes)
+        {
             let updater_for_tokens = updater.clone();
             let wake = tokio::spawn(async move {
                 while token_changes.changed().await.is_ok() {
@@ -1078,7 +1581,9 @@ impl Engine {
         // Managed ACP adapters install in the background at boot (agents
         // whose CLI is present but whose adapter isn't yet), so a first chat
         // never waits on — or dies inside — an npm run.
-        if !config.managed_inference && config.default_harness != HarnessId::Mock {
+        // Not on a Cloud device: it registers only Codex + Claude Code, and
+        // a sandbox's lazy CLI shims install themselves when merely probed.
+        if !runner::is_cloud_platform() {
             zeron_harness::acp::prewarm_managed_adapters();
         }
 
@@ -1092,6 +1597,15 @@ impl Engine {
             link_config.liveness = Some(Arc::new(move |device_id: &str| {
                 workspace_for_liveness.peer_liveness(device_id)
             }));
+            // Prove which device dials (its registered plugin key), so the
+            // peer's edge stamps it and the peer knows who's asking
+            // (`Caller::Peer{device}`); without a key, dials go unstamped.
+            let (proof_dir, proof_device) = (config.data_dir.clone(), core.device_id.clone());
+            link_config.caller_proof = Some(Arc::new(move |target: &str, conn_id: &str, ts: i64| {
+                let (key, signature) =
+                    plugins::signing::device_link_proof(&proof_dir, target, conn_id, ts)?;
+                Some(zeron_rpc::CallerProof { device: proof_device.clone(), key, signature })
+            }));
             let links = zeron_rpc::LinkCache::new(link_config);
             let links_for_presence = links.clone();
             core.workspace
@@ -1102,18 +1616,12 @@ impl Engine {
             core.start_host_relay(&edge.url)
         });
 
-        if let Some(services) = &core.crew {
-            let directory = crew_directory::start(auth.clone(), services.clone(), core.workspace.clone(), core.doc_host.clone());
-            let recovery = (!auth.device_mode()).then(|| {
-                let rpc = core.rpc_service();
-                tokio::spawn(async move { rpc.reconcile_crew_registry().await })
-            });
-            *core.crew_jobs.lock() = [Some(directory), recovery];
-        }
-
+        let notifier = desktop_notify::enabled()
+            .then(|| desktop_notify::spawn(&core, config.data_dir.clone()));
         Ok(EngineRuntime {
             core,
             host_relay: std::sync::Mutex::new(host_relay),
+            notifier: std::sync::Mutex::new(notifier),
         })
     }
 
@@ -1121,22 +1629,54 @@ impl Engine {
     /// executor, IPC server, and — when edge+auth are ready — the device-room host
     /// relay + peer link cache (targetDeviceId routing).
     pub async fn run(self) -> anyhow::Result<()> {
-        let config = self.config;
+        let mut config = self.config;
         tracing::info!(data_dir = %config.data_dir.display(), "engine starting");
+        sessions::expect_ipc_port(true);
 
         std::fs::create_dir_all(&config.data_dir)?;
+        update_trial::boot(&config.data_dir)?;
+        // Cloud runner: runner.json wins; else ZERON_RUNNER_ENROLL enrolls
+        // first (retrying network failures; a rejected code is fatal).
+        // Crew: never with a Scaffold authority.
+        let runner_identity = if config.scaffold.is_some() || config.device.is_some() {
+            None
+        } else {
+            runner::bootstrap(&config.data_dir, &config.edge_url).await?
+        };
+        if let Some(identity) = runner_identity {
+            wake_trace::enable(&config.data_dir);
+            if identity.edge_url() != config.edge_url.trim_end_matches('/') {
+                tracing::info!(edge = %identity.edge_url(), "runner: using the edge this device enrolled with");
+                config.edge_url = identity.edge_url().to_string();
+            }
+            tracing::info!(device = %identity.device_id(), org = %identity.org_id(),
+                platform = %runner::device_platform(), "runner: Cloud device mode");
+            // A session machine: its project (from the provisioning env, or
+            // persisted from a previous boot).
+            let session = runner::CloudSession::resolve(&config.data_dir);
+            if let Some(session) = &session {
+                tracing::info!(chat = %session.chat_id, account = %session.account,
+                    "runner: Cloud session machine");
+            }
+            runner::set_session(session);
+            wake_update::arm();
+        }
+        // Kept across verification and assembly, so a stop meanwhile is heard.
+        // Crew: from here, before a sandbox host's device grant is exchanged:
+        // a stop while the engine starts then ends it cleanly once its
+        // credential is durable, never by the signal's default.
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         let auth = Self::build_auth(&config).await;
         let mut auth_state = auth.watch_state();
         let workspace_scope = Self::initial_workspace_scope(&auth);
         let mut profile = Self::resolve_profile(&config, &auth, workspace_scope)?;
         let _refresh_loop = auth.spawn_refresh_loop();
-        // Keep signal listeners alive across verification and runtime assembly.
-        let shutdown = shutdown_signal();
-        tokio::pin!(shutdown);
 
-        // Retained managed credentials are workspace intent, not authorization.
-        // Let the existing refresh loop recover them before terminal onboarding;
-        // an unattended daemon must neither prompt nor create a local workspace.
+        // Crew: a retained Scaffold credential is workspace intent, not
+        // authorization. While an outage holds up its verification, the
+        // refresh loop retries it; a daemon neither prompts nor opens the
+        // local workspace meanwhile.
         while profile.is_none() && auth.pending_scaffold_verification() {
             tokio::select! {
                 changed = auth_state.changed() => {
@@ -1174,27 +1714,47 @@ impl Engine {
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
         let service: Arc<dyn RpcService> = Arc::new(HeadlessRpc {
             inner: runtime.core().rpc_service(),
+            doc_host: runtime.core().doc_host.clone(),
             stop_tx,
+            data_dir: config.data_dir.clone(),
         });
         let server = serve_ipc(config.ipc_port, &config.data_dir, service).await?;
         // Only a port this process actually serves goes to agents: the
-        // injected MCP server must dial back into THIS engine.
-        runtime.core().sessions.set_ipc_port(config.ipc_port);
+        // injected MCP server must dial back into THIS engine. (Its bearer
+        // first: a run revived on boot waits on the port, then reads both.)
         runtime
             .core()
             .sessions
-            .set_ipc_token_file(zeron_rpc::ipc_auth::token_path(&config.data_dir));
+            .set_ipc_token_file(zeron_rpc::ipc_auth::agent_token_path(&config.data_dir));
+        // Agents' Zeron tools come from this engine itself (before the port:
+        // a run revived on boot waits on the port, then reads both).
+        if let Err(err) = runtime
+            .core()
+            .sessions
+            .serve_mcp_endpoint(runtime.core().rpc_service())
+            .await
+        {
+            tracing::warn!(error = %err, "agent MCP endpoint not served; agents get `zeron mcp`");
+        }
+        runtime.core().sessions.set_ipc_port(config.ipc_port);
+        update_trial::prove_and_commit(runtime.core(), &config);
+        wake_update::start(runtime.core());
+        let corruption_watch = watch_store_corruption(
+            runtime.core().doc_host.store().path().to_path_buf(),
+            runner::session().is_some(),
+        );
 
-        let signed_out = tokio::select! {
+        tokio::select! {
             result = &mut shutdown => {
-                result?;
-                false
+                // Stopped from outside mid-trial (a sleep, a restart): not the
+                // release's fault, and the record should say so.
+                zeron_update::transaction::note_trial_interrupted();
+                result?
             }
             requested = stop_rx.recv() => {
                 if requested.is_some() {
                     tracing::info!("headless shutdown requested over IPC");
                 }
-                false
             }
             _ = wait_for_signed_out(&mut auth_state), if workspace_scope == WorkspaceScope::Synced => {
                 // Edge transports observe the same auth signal and close at
@@ -1203,26 +1763,58 @@ impl Engine {
                 runtime.disconnect_edge();
                 tracing::info!("headless authentication revoked; stopping synced runtime");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                true
             }
-        };
-        tracing::info!("shutting down");
-        server.abort();
-        if signed_out {
-            runtime.shutdown().await;
-        } else {
-            // A Scaffold pause stops this host with SIGTERM; the sandbox's
-            // agent view then reads the transcript from the tail alone.
-            runtime
-                .shutdown_publishing_tails(FINAL_TAIL_PUBLISH_LIMIT)
-                .await;
         }
+        tracing::info!("shutting down");
+        corruption_watch.abort();
+        server.abort();
+        // No token refresh mid-exchange when the next engine takes over the
+        // session file (a refresh token is single-use).
+        runtime
+            .core()
+            .auth()
+            .quiesce_refresh(std::time::Duration::from_secs(10))
+            .await;
+        // Crew: hosted chats' final tails first (a sign-out above already
+        // revoked reachability, and publishes none), within the Scaffold
+        // harness's 30 s clean-exit wait.
+        runtime.shutdown_publishing_tails(std::time::Duration::from_secs(5)).await;
         Ok(())
     }
 }
 
-/// Signed-out synced sessions are explicitly ended; local sessions remain
-/// eligible for crash/shutdown revival because local auth is normally absent.
+/// A docs store that reports corruption while running can't be trusted with
+/// another write, and every chat it holds is stuck behind it. Its next open
+/// checks it in full and rebuilds it ([`zeron_sync::DocsStore::open`]). A
+/// Cloud machine restarts at once for that (its unit starts it again in a
+/// second): nobody is there to restart it, and a waiting message would wait for
+/// good. Elsewhere the next start does it.
+fn watch_store_corruption(store: PathBuf, restart: bool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if zeron_sync::corruption_seen() {
+                zeron_sync::request_store_check(&store);
+                if restart {
+                    tracing::error!("the docs store is damaged; restarting to rebuild it");
+                    std::process::exit(STORE_DAMAGED_EXIT);
+                }
+                tracing::error!("the docs store is damaged; it's rebuilt on the next start");
+                return;
+            }
+        }
+    })
+}
+
+/// A Cloud engine restarting to rebuild a damaged store.
+const STORE_DAMAGED_EXIT: i32 = 70;
+
+/// Whether a stopping engine's cut-off turns stay ended rather than revive on
+/// the next boot ([`EngineCore::shutdown`] asks): a synced engine whose
+/// account is signed out by the time it stops, whichever stop reached it
+/// first — the auth watcher, or the app's StopEngine right after its SignOut.
+/// Sign-out is the user ending the session, like a Stop. A local engine is
+/// signed out as a matter of course.
 pub(crate) fn forgoes_revival(scope: WorkspaceScope, auth: &AuthState) -> bool {
     scope == WorkspaceScope::Synced && matches!(auth, AuthState::SignedOut)
 }
@@ -1238,27 +1830,28 @@ async fn wait_for_signed_out(state: &mut tokio::sync::watch::Receiver<AuthState>
     }
 }
 
-/// How long a deliberate headless stop may spend publishing final tails. The
-/// Scaffold harness waits up to 30 s for Crew's clean exit before refusing a
-/// checkpoint, so this stays well inside it.
-const FINAL_TAIL_PUBLISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Ctrl-C or SIGTERM. systemd/launchd stop (and the auto-updater's service
 /// restart) deliver SIGTERM — without catching it the daemon dies mid-write
 /// and every stop takes the crash-recovery path instead of the graceful drain.
-async fn shutdown_signal() -> std::io::Result<()> {
+/// Crew: the handlers are installed when this is called, not when it's first
+/// polled, so a signal that comes in between is the future's to report
+/// (Scaffold's runner stops a sandbox host with SIGTERM, and wants exit 0).
+fn shutdown_signal() -> impl std::future::Future<Output = std::io::Result<()>> {
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = sigterm.recv() => Ok(()),
+        use tokio::signal::unix::{SignalKind, signal};
+        let handlers = signal(SignalKind::terminate()).and_then(|term| Ok((term, signal(SignalKind::interrupt())?)));
+        async move {
+            let (mut sigterm, mut sigint) = handlers?;
+            tokio::select! {
+                _ = sigint.recv() => Ok(()),
+                _ = sigterm.recv() => Ok(()),
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await
+        tokio::signal::ctrl_c()
     }
 }
 
@@ -1272,24 +1865,37 @@ async fn shutdown_signal() -> std::io::Result<()> {
 ///
 /// Localhost only, exactly as before: this widens *which process* can serve the
 /// port, not who can reach it.
+///
+/// Every call mints a fresh bearer at `{data_dir}/ipc-token` (0600) that each
+/// handshake must present ([`zeron_rpc::ipc_auth`]); viewports and the CLI
+/// read it at dial time. Agents' `zeron mcp` servers get the agent-scoped
+/// one (`{data_dir}/ipc-token-agent`), which reaches only their tools'
+/// methods ([`zeron_rpc::agent_allowed`]). The caller owns `data_dir` (it holds the
+/// [`InstanceLock`]), so rotating the file before binding cannot strand
+/// another engine's clients — and a client that sees the port open always
+/// finds the new token already published.
 pub async fn serve_ipc(
     port: u16,
     data_dir: &Path,
     service: std::sync::Arc<dyn zeron_rpc::RpcService>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
-    let token = zeron_rpc::ipc_auth::issue_token(data_dir)?;
+    let tokens = zeron_rpc::ipc_auth::issue_tokens(data_dir)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "IPC server listening");
-    Ok(tokio::spawn(zeron_rpc::serve_ws_listener(
-        listener, service, token,
+    Ok(tokio::spawn(zeron_rpc::serve_ws_listener_scoped(
+        listener, service, tokens,
     )))
 }
 
-/// Block until the session is signed in AND org-scoped. On a TTY, print the
-/// browser sign-in URL (Scaffold loopback or legacy paste-code) and run workspace
-/// onboarding (create / auto-join / numbered picker). Off a TTY this errors
-/// immediately — a daemon under systemd/launchd must load the session that
+/// Block until the WorkOS session is signed in AND org-scoped. On a TTY, print the
+/// headless (paste-code) sign-in URL, read the pasted `state.code` from stdin, and
+/// run workspace onboarding (create / auto-join / numbered picker). Off a TTY this
+/// errors immediately — a daemon under systemd/launchd must load the session that
 /// `zeron login` persisted, never wait on a prompt nobody can see.
+///
+/// Crew: with a Scaffold authority the browser comes back to this engine's
+/// loopback, so nothing is pasted and stdin is never read (a blocking read
+/// would keep the runtime from ending after sign-in).
 pub async fn terminal_sign_in(auth: &Auth) -> Result<(), EngineError> {
     use std::io::IsTerminal;
     let interactive = std::io::stdin().is_terminal();
@@ -1331,9 +1937,9 @@ pub async fn terminal_sign_in(auth: &Auth) -> Result<(), EngineError> {
                 if !sign_in_started {
                     let url = auth.start_headless_sign_in().await?;
                     sign_in_started = true;
-                    println!("Sign in to Crew:\n\n  {url}\n");
+                    println!("Sign in to Zeron:\n\n  {url}\n");
                     if auth.scaffold_enabled() {
-                        println!("Complete sign-in in your browser. Crew will continue automatically.");
+                        println!("Finish signing in in your browser; this continues on its own.");
                     } else {
                         println!("Then paste the code shown in the browser here and press enter.");
                         let auth = auth.clone();
@@ -1549,43 +2155,6 @@ mod identity_lock_retry_tests {
 }
 
 #[cfg(test)]
-mod device_bootstrap_tests {
-    use super::*;
-    use zeron_sync::scaffold_auth::{DeviceConfig, ScaffoldConfig};
-
-    #[tokio::test]
-    async fn rejected_device_bootstrap_never_opens_a_local_profile_on_start_or_restart() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = EngineConfig {
-            data_dir: directory.path().to_owned(), edge_url: "https://edge.example".into(),
-            edge_token: None, ipc_port: 27954, default_harness: HarnessId::Omp,
-            org_id: None, workos_client_id: None, managed_inference: true,
-            scaffold: Some(ScaffoldConfig::new("https://scaffold.example", "https://edge.example", "project")),
-            device: Some(DeviceConfig {
-                join_grant: "invalid-grant".into(), device_id: "comet-scaffold-box-e1".into(),
-                session_id: "session".into(), deployment_id: "deployment".into(),
-                sandbox_id: "box".into(), lifecycle_epoch: 1,
-            }),
-            device_bootstrap_file: None,
-        };
-        for restart in [false, true] {
-            if restart { config.device = None; }
-            // An invalid grant is rejected locally; no network or provider mutation.
-            // Restart restores device mode from the rejection tombstone, not argv.
-            let auth = Engine::build_auth(&config).await;
-            assert!(auth.device_mode());
-            assert!(auth.device_grant_authority().is_none());
-            let scope = Engine::initial_workspace_scope(&auth);
-            assert_eq!(scope, WorkspaceScope::Synced);
-            assert!(Engine::resolve_profile(&config, &auth, scope).is_err());
-            assert!(!directory.path().join("local-profile.json").exists());
-            assert!(!directory.path().join("device-id").exists());
-            assert!(!directory.path().join("profiles").exists());
-        }
-    }
-}
-
-#[cfg(test)]
 mod device_name_tests {
     use super::select_local_device_name;
 
@@ -1672,7 +2241,6 @@ fn env_or(key: &str, default: &str) -> String {
 
 /// Stable per-installation device id, persisted at `{data_dir}/device-id`.
 fn load_or_create_device_id(data_dir: &Path) -> Result<String, EngineError> {
-    devbox::host_binding().map_err(EngineError::Other)?;
     std::fs::create_dir_all(data_dir)?;
     // EngineInfo is resolved before the lifetime InstanceLock is acquired, so
     // identity creation and legacy repair need their own short critical section.
@@ -1819,5 +2387,37 @@ fn replace_empty_device_id(temp_path: &Path, path: &Path) -> std::io::Result<()>
             Err(err) => return Err(err),
         }
         std::fs::hard_link(temp_path, path)
+    }
+}
+
+#[cfg(test)]
+mod revival_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_signed_out_synced_engine_forgoes_revival() {
+        assert!(forgoes_revival(
+            WorkspaceScope::Synced,
+            &AuthState::SignedOut
+        ));
+        let user = AuthUser {
+            id: "u".into(),
+            email: "u@example.com".into(),
+            name: None,
+        };
+        assert!(!forgoes_revival(
+            WorkspaceScope::Synced,
+            &AuthState::SignedIn {
+                user: user.clone(),
+                org_id: Some("o".into()),
+            }
+        ));
+        assert!(!forgoes_revival(
+            WorkspaceScope::Synced,
+            &AuthState::NeedsOrganization { user }
+        ));
+        for scope in [WorkspaceScope::Local, WorkspaceScope::Development] {
+            assert!(!forgoes_revival(scope, &AuthState::SignedOut));
+        }
     }
 }

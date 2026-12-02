@@ -98,7 +98,7 @@ impl MuseHarness {
         )
         .ok_or_else(|| {
             HarnessError::NotInstalled(
-                "Muse Code CLI: install it (curl -fsSL https://dev.meta.ai/install.sh | sh) or \
+                "Muse Code CLI: install it (curl -fsSL https://dev.meta.ai/install.sh | bash) or \
                  set MUSE_EXECUTABLE"
                     .into(),
             )
@@ -109,7 +109,9 @@ impl MuseHarness {
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         let cwd = std::env::current_dir()?;
-        let mut host = Host::spawn(&exe, &cwd, Mode::ReadOnly, &Default::default())?;
+        // (A Cloud machine's Meta key: crate::catalog_env.)
+        let env = crate::catalog_env::get(HarnessId::Muse);
+        let mut host = Host::spawn(&exe, &cwd, Mode::ReadOnly, &env)?;
         let grace = self.kill_grace;
         let result = tokio::time::timeout(Duration::from_secs(20), async {
             host.initialize(true).await?;
@@ -127,7 +129,7 @@ impl MuseHarness {
         let models = catalog::models(&result?);
         if models.is_empty() {
             return Err(HarnessError::Protocol(
-                "Muse returned no models; run `muse` and sign in with /login".into(),
+                account::explain_no_models(&exe, &env, account::NO_MODELS).await,
             ));
         }
         Ok(models)
@@ -139,7 +141,6 @@ impl MuseHarness {
         controls: RunControls,
         read_only: bool,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        crate::validate_inference_route(self.id(), controls.context.as_ref())?;
         let exe = self.resolve_executable()?;
         let mode = if read_only {
             Mode::ReadOnly
@@ -147,6 +148,7 @@ impl MuseHarness {
             Mode::Session {
                 sandbox: !full_access(&request)
                     && request.sandbox != zeron_proto::SandboxLevel::DangerFullAccess,
+                code_mode: request.code_mode,
             }
         };
         let host = Host::spawn(&exe, Path::new(&request.cwd), mode, &request.env)?;
@@ -163,10 +165,10 @@ impl MuseHarness {
                 mut steering,
                 interrupt,
                 turn,
-                context: _,
             } = controls;
             runner.input = Some(std::sync::Arc::from(request_input));
             runner.turn = turn;
+            runner.exe = Some(exe);
             let consumer = runner.tx.clone();
             let result = tokio::select! {
                 result = runner.run(&mut steering) => result,
@@ -174,7 +176,15 @@ impl MuseHarness {
                 _ = consumer.closed() => Ok(()),
             };
             if let Err(error) = result {
-                let status = runner.host.child.try_wait().ok().flatten();
+                // The first symptom of a crash is usually the pipe's ("Muse
+                // stdout closed"), racing the exit itself: give the exit and
+                // the stderr tail a moment so the message names the crash (as
+                // the Pi driver does).
+                let status =
+                    tokio::time::timeout(Duration::from_millis(250), runner.host.child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok);
                 runner.error = Some(if status.is_some() {
                     runner.host.tail.wait_closed().await;
                     crate::crash_message("Muse", status, &runner.host.tail)
@@ -196,6 +206,10 @@ impl MuseHarness {
 impl Harness for MuseHarness {
     fn id(&self) -> HarnessId {
         HarnessId::Muse
+    }
+    /// It starts a wake turn of its own when a background subagent ends.
+    fn wakes_on_background(&self) -> bool {
+        true
     }
     fn display_name(&self) -> &str {
         "Muse Code"
@@ -257,8 +271,10 @@ impl Harness for MuseHarness {
     }
     fn fallback_models(&self) -> Vec<Model> {
         vec![Model {
+            default: false,
             id: "muse-spark-1.2".into(),
             label: "Muse Spark 1.2".into(),
+            provider: None,
             description: Some("Muse Code's default coding model".into()),
             reasoning_levels: vec![
                 ReasoningLevel::Low,
@@ -297,6 +313,8 @@ fn launch_matches(live: &RunRequest, next: &RunRequest) -> bool {
     live.cwd == next.cwd
         && full_access(live) == full_access(next)
         && live.sandbox == next.sandbox
+        && live.code_mode == next.code_mode
         && live.env == next.env
         && live.mcp == next.mcp
+        && live.extra_mcp == next.extra_mcp
 }

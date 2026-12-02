@@ -27,6 +27,11 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
                     active.remove(&chat);
                 }
             }
+            // What's waiting is on disk, and goes on the way back.
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = zeron_sync::wake::until_awake() => {}
+            }
             let Some(inner) = weak.upgrade() else { return };
             let Some(live) = inner.live() else { return };
             // Preserve the scan cursor while full: wrapping here would let
@@ -98,18 +103,15 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
         // No registry wait: hosts durably admit a wake before CreateChat
         // arrives and default missing rows to chat2 (the born-chat race).
         let result = async {
-            let token = inner.tokens.access_token().await?;
+            let token = inner.tokens.bearer().await?;
             let response = crate::auth::http()
                 .post(super::urls::nudge(&live.edge, &row.device_id))
-                .bearer_auth(&token.value)
+                .bearer_auth(token)
                 .json(&serde_json::json!({ "chatId": chat }))
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .map_err(|err| crate::ClientError::Network(err.to_string()))?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                inner.tokens.invalidate(token.generation);
-            }
             // Another owner's device (403) or a chat id its room refuses
             // (400): no retry can change that, so the wake is settled. The
             // receipt still waits for the outgoing rows. Unclaimed (404:

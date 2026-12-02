@@ -14,36 +14,28 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zeron_doc::{
-    SessionCommandPayload, SessionMessageEntry, TranscriptFrame, apply_transcript_frame,
+    SessionCommandPayload, SessionMessageEntry, TranscriptFrame, TranscriptWindow,
+    TranscriptWindowInfo, apply_transcript_frame,
 };
 use zeron_proto::{
-    Chat, Device, DeviceEnvironment, HarnessId, Model, ReasoningLevel, Session, SessionStatus,
-    Space, SteeringMode,
+    Chat, Device, HarnessId, Model, ReasoningLevel, Session, SessionStatus, Space, SteeringMode,
 };
-use zeron_rpc::{RpcClient, RpcError, RpcSubscription, connect_ipc, methods};
-
-/// A failed engine call, shown as `{method}: {error}`. The typed error lets a
-/// caller tell a dial that never reached its host from any later failure.
-#[derive(Debug)]
-struct CallError {
-    method: String,
-    error: RpcError,
-}
-
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.method, self.error)
-    }
-}
-
-impl std::error::Error for CallError {}
+use zeron_rpc::{RpcClient, RpcError, RpcSubscription, connect_ipc_as_agent, methods};
 
 /// First-item wait for a watch snapshot. Localhost; the engine answers
 /// watch attaches in milliseconds unless it is still assembling stores.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a read waits on a chat's host before settling for this engine's
+/// replica. A sleeping Cloud machine is never woken by a read (only sends
+/// wake one), so a dark host must cost a read seconds, not the call.
+const HOST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Gap between resubscribes when a watch stream ends at a lifecycle
 /// boundary (chat2 cutover etc.) — the same contract the UI follows.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_millis(300);
+
+/// How long a transcript read may take. A full read of a long chat crosses
+/// the relay at the uplink's speed.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which chat this server speaks for, when the engine injected it into a
 /// harness. Unset when a human runs `zeron mcp` from a terminal.
@@ -54,6 +46,13 @@ pub struct Origin {
     /// The host launched the agent without its own subagent tools
     /// ([`zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV`]).
     pub side_chats_only: bool,
+    /// The agent's runtime brings it back on its own as background work
+    /// ends, so it may say it waits on that work
+    /// ([`zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV`]).
+    pub waits_on_background: bool,
+    /// Crew: the engine leads Scaffold's Board for this chat, so its agent
+    /// is offered the board tools ([`zeron_proto::McpServer::BOARD_ENV`]).
+    pub board: bool,
 }
 
 impl Origin {
@@ -69,8 +68,17 @@ impl Origin {
             device_id: read("ZERON_DEVICE_ID"),
             side_chats_only: read(zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV).as_deref()
                 == Some("1"),
+            waits_on_background: read(zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV)
+                .as_deref()
+                == Some("1"),
+            board: read(zeron_proto::McpServer::BOARD_ENV).as_deref() == Some("1"),
         }
     }
+}
+
+/// A dial failure as an RPC error.
+fn transport(error: anyhow::Error) -> RpcError {
+    RpcError::Transport(format!("{error:#}"))
 }
 
 /// `ListHarnesses` row — the engine's `HarnessDescriptor`, re-declared here
@@ -156,7 +164,8 @@ pub struct Zeron {
 impl Zeron {
     /// Lazy dialer: nothing connects until the first tool call, so `zeron
     /// mcp` starts (and answers `initialize`) even before the engine is up.
-    /// Every (re)dial re-reads the engine's IPC token ([`connect_ipc`]).
+    /// Every (re)dial re-reads the engine's agent-scoped IPC token
+    /// ([`connect_ipc_as_agent`]).
     pub fn new(port: u16, data_dir: Option<std::path::PathBuf>, origin: Origin) -> Self {
         Self {
             port: Some(port),
@@ -188,11 +197,12 @@ impl Zeron {
         let Some(port) = self.port else {
             bail!("engine connection closed");
         };
-        let client = connect_ipc(port, self.data_dir.as_deref())
+        // The agent-scoped token only: this server speaks for an agent.
+        let client = connect_ipc_as_agent(port, self.data_dir.as_deref())
             .await
             .map_err(|e| {
                 anyhow!(
-                    "no Crew engine reachable at ws://127.0.0.1:{port} ({e}) — is Crew running?"
+                    "no Zeron engine reachable at ws://127.0.0.1:{port} ({e}) — is Zeron running?"
                 )
             })?;
         let client = Arc::new(client);
@@ -208,42 +218,17 @@ impl Zeron {
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let client = self.client().await?;
-        let failed = |error| anyhow::Error::new(CallError { method: method.to_owned(), error });
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {
                 self.forget_client().await;
                 let client = self.client().await?;
-                client.call(method, params).await.map_err(failed)
+                client
+                    .call(method, params)
+                    .await
+                    .map_err(|e| anyhow!("{method}: {e}"))
             }
-            other => other.map_err(failed),
+            other => other.map_err(|e| anyhow!("{method}: {e}")),
         }
-    }
-
-    /// Wake `device_id` when `error` is a dial to it that never reached the
-    /// host and the host is a registered Boat Devbox. Returns whether it woke.
-    /// Only an explicit send or new chat may call this; reads never wake.
-    pub async fn wake_unreached_boat(
-        &self,
-        error: &anyhow::Error,
-        device_id: &str,
-    ) -> anyhow::Result<bool> {
-        let unreached = error.downcast_ref::<CallError>().is_some_and(|call| {
-            zeron_rpc::never_reached_peer(&call.error.to_string(), device_id)
-        });
-        if !unreached
-            || !self.devices().await?.iter().any(|device| {
-                device.id == device_id
-                    && device
-                        .devbox_binding()
-                        .is_some_and(|(provider, _)| provider == DeviceEnvironment::Boat)
-            })
-        {
-            return Ok(false);
-        }
-        self.call(methods::WAKE_DEVICE, json!({ "deviceId": device_id }))
-            .await
-            .with_context(|| format!("waking Boat Devbox {device_id}"))?;
-        Ok(true)
     }
 
     /// Open a watch stream (reconnecting once if the socket is gone).
@@ -259,6 +244,40 @@ impl Zeron {
                     .map_err(|e| anyhow!("{method}: {e}"))
             }
             other => other.map_err(|e| anyhow!("{method}: {e}")),
+        }
+    }
+
+    /// [`Self::call`] keeping the engine's error as is, so a tool can show
+    /// a `Failed` message in its own words (no method prefix) and tell an
+    /// engine that lacks the method apart.
+    pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let client = self.client().await.map_err(transport)?;
+        match client.call(method, params.clone()).await {
+            Err(RpcError::Closed) => {
+                self.forget_client().await;
+                let client = self.client().await.map_err(transport)?;
+                client.call(method, params).await
+            }
+            other => other,
+        }
+    }
+
+    /// A watch stream acknowledged by the engine before it returns, so an
+    /// engine without the method answers `UnknownMethod` instead of a
+    /// silent stream (reconnecting once if the socket is gone).
+    pub async fn subscribe_checked(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<RpcSubscription, RpcError> {
+        let client = self.client().await.map_err(transport)?;
+        match client.subscribe_checked(method, params.clone()).await {
+            Err(RpcError::Closed) => {
+                self.forget_client().await;
+                let client = self.client().await.map_err(transport)?;
+                client.subscribe_checked(method, params).await
+            }
+            other => other,
         }
     }
 
@@ -309,17 +328,6 @@ impl Zeron {
 
     pub async fn chats(&self) -> anyhow::Result<Vec<Chat>> {
         self.snapshot_as(methods::WATCH_CHATS, json!({})).await
-    }
-
-    /// Without archived chats when `include_archived` is false — the engine
-    /// filters, sparing the bulk of the list. Engines that predate the filter
-    /// ignore it and send everything; callers filter again.
-    pub async fn chats_filtered(&self, include_archived: bool) -> anyhow::Result<Vec<Chat>> {
-        self.snapshot_as(
-            methods::WATCH_CHATS,
-            json!({ "includeArchived": include_archived }),
-        )
-        .await
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
@@ -396,42 +404,90 @@ impl Zeron {
         self.transcript_on(chat_id, None).await
     }
 
+    /// One window of a chat's transcript: from its host within
+    /// [`HOST_READ_TIMEOUT`] (freshest), else from this engine's replica of
+    /// the chat, as a sleeping or unreachable host can't answer.
+    pub async fn window_of(&self, chat: &Chat, window: TranscriptWindow) -> anyhow::Result<TranscriptView> {
+        if self.local_device_id().await.ok().as_deref() == Some(chat.device_id.as_str()) {
+            return self.transcript_window(&chat.id, None, window).await;
+        }
+        match tokio::time::timeout(
+            HOST_READ_TIMEOUT,
+            self.transcript_window(&chat.id, Some(&chat.device_id), window.clone()),
+        )
+        .await
+        {
+            Ok(Ok(view)) => Ok(view),
+            Ok(Err(err)) => {
+                tracing::debug!(chat = %chat.id, error = %err, "host transcript unavailable; reading the local replica");
+                self.transcript_window(&chat.id, None, window).await
+            }
+            Err(_) => {
+                tracing::debug!(chat = %chat.id, "host transcript slow; reading the local replica");
+                self.transcript_window(&chat.id, None, window).await
+            }
+        }
+    }
+
     pub async fn transcript_on(
         &self,
         chat_id: &str,
         device: Option<&str>,
     ) -> anyhow::Result<Vec<SessionMessageEntry>> {
+        let mut follow = self.open_transcript(chat_id, device, None).await?;
+        tokio::time::timeout(TRANSCRIPT_TIMEOUT, follow.next())
+            .await
+            .map_err(|_| no_transcript())??;
+        Ok(follow.entries)
+    }
+
+    /// One window of the transcript, read and released.
+    pub async fn transcript_window(
+        &self,
+        chat_id: &str,
+        device: Option<&str>,
+        window: TranscriptWindow,
+    ) -> anyhow::Result<TranscriptView> {
+        let mut follow = self.open_transcript(chat_id, device, Some(window)).await?;
+        tokio::time::timeout(TRANSCRIPT_TIMEOUT, follow.next())
+            .await
+            .map_err(|_| no_transcript())??;
+        Ok(follow.view())
+    }
+
+    /// A window kept up to date by the host's deltas: call
+    /// [`TranscriptFollow::next`] for each change, the first being the window
+    /// as it stands.
+    pub async fn follow_transcript(
+        &self,
+        chat_id: &str,
+        device: Option<&str>,
+        window: TranscriptWindow,
+    ) -> anyhow::Result<TranscriptFollow> {
+        self.open_transcript(chat_id, device, Some(window)).await
+    }
+
+    async fn open_transcript(
+        &self,
+        chat_id: &str,
+        device: Option<&str>,
+        window: Option<TranscriptWindow>,
+    ) -> anyhow::Result<TranscriptFollow> {
         let mut params = json!({ "chatId": chat_id });
         if let Some(device) = device {
             params["targetDeviceId"] = json!(device);
         }
-        let mut rx = self.subscribe(methods::WATCH_DOC_MESSAGES, params).await?;
-        let mut entries = Vec::new();
-        let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!(
-                    "WatchDocMessages: no transcript within {}s",
-                    SNAPSHOT_TIMEOUT.as_secs()
-                );
-            }
-            let item = match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Some(item)) => item,
-                Ok(None) => bail!("WatchDocMessages: stream ended before the transcript arrived"),
-                Err(_) => bail!(
-                    "WatchDocMessages: no transcript within {}s",
-                    SNAPSHOT_TIMEOUT.as_secs()
-                ),
-            };
-            let is_reset = item.get("reset").is_some();
-            let frame: TranscriptFrame =
-                serde_json::from_value(item).context("WatchDocMessages: bad frame")?;
-            apply_transcript_frame(&mut entries, frame).map_err(|e| anyhow!("transcript: {e}"))?;
-            if is_reset {
-                return Ok(entries);
-            }
+        if let Some(window) = &window {
+            params["window"] = json!(window);
         }
+        let rx = self.subscribe(methods::WATCH_DOC_MESSAGES, params).await?;
+        Ok(TranscriptFollow {
+            rx,
+            window,
+            entries: Vec::new(),
+            info: None,
+            opened: false,
+        })
     }
 
     // ---- writes ------------------------------------------------------------
@@ -479,28 +535,13 @@ impl Zeron {
     // ---- resolution --------------------------------------------------------
 
     /// Full id, unique id prefix, or exact (case-insensitive) title.
-    ///
-    /// Asks the engine for just the candidates (`FindChats`) rather than the
-    /// whole chat list; engines from before it (an app update restarts the
-    /// engine only once it is idle) still get the list.
     pub async fn resolve_chat(&self, key: &str) -> anyhow::Result<Chat> {
         let key = key.trim();
         if key.is_empty() {
             bail!("chat is required");
         }
-        let candidates: Vec<Chat> = match self.call(methods::FIND_CHATS, json!({ "key": key })).await {
-            Ok(value) => serde_json::from_value(value)
-                .with_context(|| format!("{}: unexpected shape", methods::FIND_CHATS))?,
-            Err(error)
-                if error.downcast_ref::<CallError>().is_some_and(|call| {
-                    matches!(call.error, RpcError::UnknownMethod(_))
-                }) =>
-            {
-                self.chats().await?
-            }
-            Err(error) => return Err(error),
-        };
-        resolve_chat_in(&candidates, key)
+        let chats = self.chats().await?;
+        resolve_chat_in(&chats, key)
     }
 
     /// Space id, exact path, display name, or unique path suffix.
@@ -658,6 +699,15 @@ impl Zeron {
                     SessionStatus::Errored if advanced || saw_working => {
                         return Ok((TurnOutcome::Errored, Some(session)));
                     }
+                    // Its turn ended into a wait on background work that will
+                    // wake its agent: it isn't done yet, and its finish is
+                    // marked when the wait is over.
+                    SessionStatus::Idle
+                        if zeron_proto::view::waiting(Some(&session), chrono::Utc::now()).is_some() =>
+                    {
+                        saw_working = true;
+                        last = Some(session);
+                    }
                     SessionStatus::Idle => {
                         if session
                             .last_turn_outcome
@@ -686,6 +736,86 @@ impl Zeron {
                     _ => {
                         last = Some(session);
                     }
+                }
+            }
+        }
+    }
+}
+
+fn no_transcript() -> anyhow::Error {
+    anyhow!(
+        "WatchDocMessages: no transcript within {}s",
+        TRANSCRIPT_TIMEOUT.as_secs()
+    )
+}
+
+/// A window of a transcript and the facts about the rest of it.
+#[derive(Debug, Clone)]
+pub struct TranscriptView {
+    pub entries: Vec<SessionMessageEntry>,
+    pub info: TranscriptWindowInfo,
+}
+
+/// A live `WatchDocMessages` subscription. Dropping it cancels on the host.
+pub struct TranscriptFollow {
+    rx: RpcSubscription,
+    window: Option<TranscriptWindow>,
+    /// The slice from a host that applied the window, else everything.
+    entries: Vec<SessionMessageEntry>,
+    info: Option<TranscriptWindowInfo>,
+    opened: bool,
+}
+
+impl TranscriptFollow {
+    /// Wait for the next change. Before the opening `reset` nothing else
+    /// counts; an error means this subscription is over.
+    pub async fn next(&mut self) -> anyhow::Result<()> {
+        loop {
+            let Some(mut item) = self.rx.recv().await else {
+                bail!("WatchDocMessages: stream ended before the transcript arrived");
+            };
+            let is_reset = item.get("reset").is_some();
+            if let Some(info) = item.get_mut("window").map(Value::take) {
+                self.info =
+                    Some(serde_json::from_value(info).context("WatchDocMessages: bad window")?);
+            }
+            let frame: TranscriptFrame =
+                serde_json::from_value(item).context("WatchDocMessages: bad frame")?;
+            apply_transcript_frame(&mut self.entries, frame)
+                .map_err(|e| anyhow!("transcript: {e}"))?;
+            self.opened |= is_reset;
+            if self.opened {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether the opening `reset` arrived on this subscription.
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    /// The window as of the last [`Self::next`]. An older host ignored the
+    /// window and sent everything: the same slice is taken here.
+    pub fn view(&self) -> TranscriptView {
+        match (&self.info, &self.window) {
+            (Some(info), _) => TranscriptView {
+                entries: self.entries.clone(),
+                info: info.clone(),
+            },
+            (None, Some(window)) => {
+                let (slice, info) = window.apply(&self.entries);
+                TranscriptView {
+                    entries: slice.to_vec(),
+                    info,
+                }
+            }
+            (None, None) => {
+                let window = TranscriptWindow::tail(self.entries.len());
+                let (slice, info) = window.apply(&self.entries);
+                TranscriptView {
+                    entries: slice.to_vec(),
+                    info,
                 }
             }
         }
@@ -853,6 +983,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_ending_into_a_wait_is_not_its_finish() {
+        use futures::StreamExt;
+        struct Service(Vec<Session>);
+        #[async_trait::async_trait]
+        impl zeron_rpc::RpcService for Service {
+            async fn handle(&self, _: &str, _: Value) -> Result<zeron_rpc::RpcReply, RpcError> {
+                let frames: Vec<Value> = self.0.iter().map(|s| json!([s])).collect();
+                Ok(zeron_rpc::RpcReply::Stream(
+                    futures::stream::iter(frames).chain(futures::stream::pending()).boxed(),
+                ))
+            }
+        }
+        let now = Utc::now();
+        let row = |status: &str, completed: Option<&str>, waiting: bool| -> Session {
+            let mut v = json!({
+                "chatId": "chat", "deviceId": "dev", "status": status, "updatedAt": now,
+                "lastCompletedTurn": completed,
+            });
+            if waiting {
+                v["waiting"] = json!({ "since": now, "on": [{ "id": "bn1", "kind": "process", "label": "cargo test" }] });
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let baseline = row("idle", Some("t0"), false);
+        // Working, then its turn ends into a wait: still going.
+        let rpc = zeron_rpc::memory_client(Arc::new(Service(vec![
+            row("working", Some("t0"), false),
+            row("idle", Some("t0"), true),
+        ])));
+        let client = Zeron::with_client(rpc, Origin::default());
+        let (outcome, _) = client
+            .wait_for_turn(&chat("chat", None), Some(&baseline), true, Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert_eq!(outcome, TurnOutcome::TimedOut);
+        // The wait over, its finish marked: completed.
+        let rpc = zeron_rpc::memory_client(Arc::new(Service(vec![
+            row("working", Some("t0"), false),
+            row("idle", Some("t0"), true),
+            row("idle", Some("t1"), false),
+        ])));
+        let client = Zeron::with_client(rpc, Origin::default());
+        let (outcome, _) = client
+            .wait_for_turn(&chat("chat", None), Some(&baseline), true, Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert_eq!(outcome, TurnOutcome::Completed);
+    }
+
+    #[tokio::test]
     async fn one_shot_reads_release_quiet_watches() {
         use futures::StreamExt;
         struct Service(tokio::sync::watch::Sender<()>);
@@ -908,7 +1088,6 @@ mod tests {
     fn chat(id: &str, title: Option<&str>) -> Chat {
         Chat {
             id: id.into(),
-            crew: None,
             device_id: "dev".into(),
             title: title.map(str::to_owned),
             archived: false,
@@ -924,62 +1103,12 @@ mod tests {
             harness_session_cwd: None,
             harness_session_harness: None,
             parent_chat_id: None,
+            child_kind: None,
             space_id: None,
             last_seen_at: None,
             room_gen: None,
+            sleep: None,
         }
-    }
-
-    #[tokio::test]
-    async fn chat_references_resolve_from_candidates_like_from_the_whole_list() {
-        struct Service {
-            find_chats: bool,
-            chats: Vec<Chat>,
-        }
-        #[async_trait::async_trait]
-        impl zeron_rpc::RpcService for Service {
-            async fn handle(
-                &self,
-                method: &str,
-                params: Value,
-            ) -> Result<zeron_rpc::RpcReply, RpcError> {
-                match method {
-                    methods::FIND_CHATS if self.find_chats => {
-                        let key = params["key"].as_str().unwrap();
-                        let found: Vec<&Chat> =
-                            self.chats.iter().filter(|c| c.matches_reference(key)).collect();
-                        zeron_rpc::RpcReply::value(&found)
-                    }
-                    methods::WATCH_CHATS if !self.find_chats => Ok(zeron_rpc::RpcReply::Stream(
-                        futures::stream::once(std::future::ready(json!(self.chats))).boxed(),
-                    )),
-                    other => Err(RpcError::UnknownMethod(other.into())),
-                }
-            }
-        }
-        use futures::StreamExt;
-        let chats = vec![
-            chat("aaaa1111-1", Some("Fix login")),
-            chat("aaaa2222-2", Some("Fix Login")),
-            chat("bbbb3333-3", Some(" Docs ")),
-            chat("cccc4444-4", Some("aaaa")),
-        ];
-        let resolve = |find_chats| {
-            let rpc = zeron_rpc::memory_client(Arc::new(Service { find_chats, chats: chats.clone() }));
-            Zeron::with_client(rpc, Origin::default())
-        };
-        let (current, legacy) = (resolve(true), resolve(false));
-        for key in [
-            "bbbb3333-3", "bbbb", " docs ", "aaaa", "aaaa1", "fix login", "cccc4444-4", "zzzz", "",
-        ] {
-            let outcome = |result: anyhow::Result<Chat>| result.map(|c| c.id).map_err(|e| e.to_string());
-            assert_eq!(
-                outcome(current.resolve_chat(key).await),
-                outcome(legacy.resolve_chat(key).await),
-                "{key:?}"
-            );
-        }
-        assert_eq!(current.resolve_chat("docs").await.unwrap().id, "bbbb3333-3");
     }
 
     #[test]
@@ -1015,6 +1144,7 @@ mod tests {
             checkout_id: None,
             repository_id: None,
             github_repo: None,
+            icon: None,
             created_at: Utc::now(),
         }
     }

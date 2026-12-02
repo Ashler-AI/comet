@@ -52,8 +52,7 @@ pub(crate) async fn pump<S, T>(
     in_tx: mpsc::Sender<T>,
     encode: fn(T) -> WsMessage,
     decode: fn(WsMessage) -> Option<T>,
-) -> bool
-where
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     pump_with_timing(
@@ -65,7 +64,7 @@ where
         PING_INTERVAL,
         SILENCE_LEASE,
     )
-    .await
+    .await;
 }
 
 /// Drive a session's ordered frames with independent reads and writes.
@@ -74,7 +73,6 @@ where
 /// consumer. Expiry closes the entire session: callers must recover using
 /// their protocol's cursor or fail pending RPCs, never resume a partial send.
 /// Dropping this future or the inbound receiver releases both socket halves.
-/// Returns true only when the peer explicitly rejects authentication (4401).
 pub async fn pump_with_timing<S, T>(
     ws: Connection<S>,
     mut out_rx: mpsc::Receiver<T>,
@@ -83,8 +81,7 @@ pub async fn pump_with_timing<S, T>(
     decode: fn(WsMessage) -> Option<T>,
     ping_interval: Duration,
     lease: Duration,
-) -> bool
-where
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let progress = ws.progress;
@@ -93,9 +90,9 @@ where
     // stop reads or silence detection; a full actor inbox must not stop the
     // writer's deadline. Neither future is detached from this session.
     let writer = async {
-        let mut ping = tokio::time::interval(ping_interval);
-        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ping.tick().await;
+        // On the process-wide beat grid: every socket's ping (and the
+        // presence beat) wakes this process at the same instants.
+        let mut ping = crate::wake::beat_interval(ping_interval);
         loop {
             let frame = tokio::select! {
                 frame = out_rx.recv() => match frame {
@@ -129,14 +126,15 @@ where
                 .while_progressing(lease, false, stream.next())
                 .await
             {
-                Ok(Some(Ok(WsMessage::Close(frame)))) => {
-                    return frame.is_some_and(|frame| u16::from(frame.code) == 4401);
-                }
-                Ok(None) => return false,
+                Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) => return,
                 Ok(Some(Ok(frame))) => frame,
-                _ => {
-                    tracing::warn!("socket read failed or silent past lease; reconnecting");
-                    return false;
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(%error, "socket read failed; reconnecting");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("socket silent past lease; reconnecting");
+                    return;
                 }
             };
             if let Some(value) = decode(frame) {
@@ -147,16 +145,15 @@ where
                     Ok(Ok(()))
                 ) {
                     tracing::warn!("socket consumer closed or stalled; reconnecting");
-                    return false;
+                    return;
                 }
             }
         }
     };
     tokio::select! {
-        biased;
-        rejected = reader => rejected,
-        _ = writer => false,
-        _ = in_tx.closed() => false,
+        _ = writer => {},
+        _ = reader => {},
+        _ = in_tx.closed() => {},
     }
 }
 
@@ -171,7 +168,7 @@ mod tests {
         server: WebSocketStream<DuplexStream>,
         tx: mpsc::Sender<WsMessage>,
         rx: mpsc::Receiver<WsMessage>,
-        task: JoinHandle<bool>,
+        task: JoinHandle<()>,
     }
 
     async fn harness() -> Harness {
@@ -211,11 +208,9 @@ mod tests {
         tokio::task::yield_now().await;
     }
 
-    async fn finishes(mut task: JoinHandle<bool>, within: Duration) {
+    async fn finishes(mut task: JoinHandle<()>, within: Duration) {
         match tokio::time::timeout(within, &mut task).await {
-            Ok(result) => {
-                result.expect("socket pump panicked");
-            }
+            Ok(result) => result.expect("socket pump panicked"),
             Err(_) => {
                 task.abort();
                 panic!("socket pump did not terminate within {within:?}");

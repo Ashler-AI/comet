@@ -13,15 +13,18 @@ async fn live_run(cancel: bool) {
     let cwd = tempfile::tempdir().unwrap();
     let (steer, steering) = mpsc::channel(8);
     let interrupt = CancellationToken::new();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: interrupt.clone(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Vec::new());
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: interrupt.clone(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Vec::new());
+            rx
+        }),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt: "Run the shell command `printf ACP-TOOL-OK` exactly once using bash. After seeing its result, reply exactly FIRST-DONE. Do not call any other tools.".into(),
@@ -29,8 +32,11 @@ async fn live_run(cancel: bool) {
         model_options: serde_json::Map::new(), cwd: cwd.path().display().to_string(),
         sandbox: SandboxLevel::WorkspaceWrite, auto_approve: true,
         access: Default::default(), plan: false,
+ code_mode: false,
+ zeron_mcp_only: false,
         attachments: Vec::new(), worktree: None, resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = zeron_harness::PiHarness::new()
         .run(request, controls)

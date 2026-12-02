@@ -175,10 +175,13 @@ async fn fork_is_frozen_durable_idempotent_and_has_an_independent_provider_sessi
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 resume: None,
                 attachments: vec![],
                 worktree: None,
                 env: Default::default(),
+                extra_mcp: Vec::new(),
             },
             Some("side-user".into()),
         )
@@ -433,6 +436,11 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         subagent_ref: Some(format!("main--sub--{id}")),
         subagent_status: Some(status),
         subagent_tail: None,
+        preview_paths: Vec::new(),
+        exit_code: None,
+        output_truncated: false,
+        output_lines: None,
+        review: None,
     };
     core.doc_host
         .open("main")
@@ -446,6 +454,7 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
                     id: "a1-input".into(),
                     request_id: "q-1".into(),
                     questions: vec![zeron_proto::UserInputQuestion {
+                        note: None,
                         id: "q1".into(),
                         header: "Pick".into(),
                         question: "Which one?".into(),
@@ -557,10 +566,13 @@ async fn side_turn(
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 resume,
                 attachments: vec![],
                 worktree: None,
                 env: Default::default(),
+                extra_mcp: Vec::new(),
             },
             Some(message_id.into()),
         )
@@ -768,10 +780,13 @@ async fn warm_side_chat_sends_owed_fork_history_once() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let settle = |count: usize| {
         let seen = seen.clone();
@@ -956,10 +971,13 @@ async fn orphaned_history_steer_still_owes_the_history() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     core.sessions
         .dispatch(
@@ -1080,10 +1098,13 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
                     auto_approve: true,
                     access: Default::default(),
                     plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
                     resume: None,
                     attachments: vec![],
                     worktree: None,
                     env: Default::default(),
+                    extra_mcp: Vec::new(),
                 },
                 Some(format!("{chat}-u1")),
             )

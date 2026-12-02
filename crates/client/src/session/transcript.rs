@@ -56,7 +56,7 @@ impl Dirty {
                     None => self.list = true,
                 },
                 "queue" => self.queue = true,
-                "commands" | "commandReceipts" => self.commands = true,
+                "commands" => self.commands = true,
                 "meta" => self.meta = true,
                 _ => {}
             }

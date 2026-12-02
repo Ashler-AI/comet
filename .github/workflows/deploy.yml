@@ -1,11 +1,11 @@
 name: deploy
 
-# Native Edge candidates. Staging replaces the canonical staging Worker in place,
-# retaining its legacy state, release-reader secrets and sealed rollback.
-# Production deploys the SEPARATE native Worker `ashler-crew-edge-production`
-# (crew.internal.ashler.com) behind the reviewer-gated comet-production
-# environment. The legacy production Worker (comet.internal.ashler.com) keeps
-# serving legacy Scaffold sessions and is never deployed by this workflow.
+# Crew 0.2's workflow, kept on main only so GitHub can dispatch it: GitHub runs
+# workflow_dispatch only for a workflow whose file is on the default branch, and
+# then runs the dispatched ref's own copy. main is Crew on zgx since 2026-12-02,
+# so this copy only refuses. Crew 0.2 ships from release/0.2 (skills/comet-work):
+#
+#   gh workflow run deploy.yml --repo Ashler-AI/comet --ref release/0.2 -f source_sha=<release/0.2 sha> -f target=…
 on:
   workflow_dispatch:
     inputs:
@@ -20,246 +20,15 @@ on:
         type: choice
         options: [candidate, staging, production]
 
+
 permissions:
   contents: read
 
-concurrency:
-  group: comet-edge-native
-  cancel-in-progress: false
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  # Refuse unknown targets before checkout, tooling or protected secrets.
-  target-scope:
-    if: github.repository_owner == 'Ashler-AI'
+  crew-0-2-ships-from-release-0-2:
     runs-on: ubuntu-24.04
     steps:
-      - id: target
-        name: Reject targets outside the reviewed native deployments
-        env:
-          REQUESTED_TARGET: ${{ inputs.target }}
+      - name: Refuse to run Crew 0.2's workflow on main
         run: |
-          case "$REQUESTED_TARGET" in
-            candidate|staging|production) ;;
-            *) echo "::error::Unsupported deployment target. Native candidates deploy only to staging or the separate native production Worker."; exit 1 ;;
-          esac
-
-  candidate:
-    if: github.repository_owner == 'Ashler-AI'
-    needs: target-scope
-    runs-on: ubuntu-24.04
-    outputs:
-      sha: ${{ steps.source.outputs.sha }}
-      digest: ${{ steps.candidate.outputs.digest }}
-      rollback_digest: ${{ steps.candidate.outputs.rollback_digest }}
-      production_digest: ${{ steps.candidate.outputs.production_digest }}
-    steps:
-      - id: source_request
-        name: Require reviewed immutable source and a supported target
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          TARGET: ${{ inputs.target }}
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::source_sha must be a full lowercase 40-character commit SHA'; exit 1; }
-          [[ "$SOURCE_SHA" = "$GITHUB_SHA" ]] || { echo '::error::source_sha must match the dispatched ref; select that reviewed source with --ref'; exit 1; }
-          case "$TARGET" in candidate|staging|production) ;; *) echo '::error::unsupported deployment target'; exit 1 ;; esac
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - id: source
-        name: Verify reviewed checkout
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: edge/package-lock.json
-      - name: Install locked edge dependencies
-        working-directory: edge
-        run: npm ci
-      - name: Generate Worker binding types
-        working-directory: edge
-        run: npm run types
-      - name: Build canonical candidate and forward-retained rollback once
-        run: node edge/scripts/staging-artifacts.mjs build "$RUNNER_TEMP/comet-edge-pair"
-      - name: Build the separate native production Worker once
-        working-directory: edge
-        run: npx wrangler deploy --env production --dry-run --outdir "$RUNNER_TEMP/comet-edge-production"
-      - id: candidate
-        name: Seal candidate, forward-retained rollback and production digests
-        env:
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
-        run: |
-          set -euo pipefail
-          for kind in candidate rollback; do
-            tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-              -czf "comet-edge-$kind.tar.gz" -C "$RUNNER_TEMP/comet-edge-pair/$kind" .
-            sha256sum "comet-edge-$kind.tar.gz" > "comet-edge-$kind.tar.gz.sha256"
-          done
-          test -f "$RUNNER_TEMP/comet-edge-production/production.js"
-          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-            -czf comet-edge-production.tar.gz -C "$RUNNER_TEMP/comet-edge-production" .
-          sha256sum comet-edge-production.tar.gz > comet-edge-production.tar.gz.sha256
-          digest="$(sha256sum comet-edge-candidate.tar.gz | cut -d' ' -f1)"
-          rollback_digest="$(sha256sum comet-edge-rollback.tar.gz | cut -d' ' -f1)"
-          production_digest="$(sha256sum comet-edge-production.tar.gz | cut -d' ' -f1)"
-          jq -n --arg digest "$digest" --arg rollbackDigest "$rollback_digest" --arg productionDigest "$production_digest" \
-            --arg commit "$SOURCE_SHA" \
-            --arg workflowRun "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{schemaVersion:2,sha256:$digest,rollbackSha256:$rollbackDigest,productionSha256:$productionDigest,sourceCommit:$commit,workflowRun:$workflowRun,proof:"staging-proof.json"}' \
-            > comet-edge-candidate.provenance.json
-          echo "rollback_digest=$rollback_digest" >> "$GITHUB_OUTPUT"
-          echo "production_digest=$production_digest" >> "$GITHUB_OUTPUT"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: comet-edge-candidate-${{ steps.source.outputs.sha }}
-          path: |
-            comet-edge-candidate.tar.gz
-            comet-edge-candidate.tar.gz.sha256
-            comet-edge-candidate.provenance.json
-            comet-edge-rollback.tar.gz
-            comet-edge-rollback.tar.gz.sha256
-            comet-edge-production.tar.gz
-            comet-edge-production.tar.gz.sha256
-          if-no-files-found: error
-
-  staging:
-    if: inputs.target == 'staging'
-    needs: candidate
-    runs-on: ubuntu-24.04
-    environment: comet-staging
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: edge/package-lock.json
-      - name: Install locked deploy tooling
-        working-directory: edge
-        run: npm ci
-      - uses: actions/download-artifact@v4
-        with:
-          name: comet-edge-candidate-${{ needs.candidate.outputs.sha }}
-      - id: verify
-        name: Verify both candidate bytes and retained rollback against reviewed source
-        env:
-          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
-          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
-          EXPECTED_ROLLBACK_DIGEST: ${{ needs.candidate.outputs.rollback_digest }}
-        run: |
-          set -euo pipefail
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sha256sum --check comet-edge-candidate.tar.gz.sha256 comet-edge-rollback.tar.gz.sha256
-          actual="$(sha256sum comet-edge-candidate.tar.gz | cut -d' ' -f1)"
-          rollback_actual="$(sha256sum comet-edge-rollback.tar.gz | cut -d' ' -f1)"
-          test "$actual" = "$EXPECTED_DIGEST"
-          test "$rollback_actual" = "$EXPECTED_ROLLBACK_DIGEST"
-          jq -e --arg digest "$actual" --arg rollbackDigest "$rollback_actual" --arg commit "$SOURCE_SHA" \
-            --arg workflowRun "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '.schemaVersion == 2 and .sha256 == $digest and .rollbackSha256 == $rollbackDigest and .sourceCommit == $commit and .workflowRun == $workflowRun and .proof == "staging-proof.json"' \
-            comet-edge-candidate.provenance.json > /dev/null
-          mkdir -p "$RUNNER_TEMP/verified-edge/candidate" "$RUNNER_TEMP/verified-edge/rollback"
-          tar -xzf comet-edge-candidate.tar.gz -C "$RUNNER_TEMP/verified-edge/candidate"
-          tar -xzf comet-edge-rollback.tar.gz -C "$RUNNER_TEMP/verified-edge/rollback"
-          node edge/scripts/staging-artifacts.mjs verify "$RUNNER_TEMP/verified-edge"
-          echo "entry=$RUNNER_TEMP/verified-edge/candidate/staging.js" >> "$GITHUB_OUTPUT"
-      - name: Verify retained canonical staging release-reader bindings
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: node scripts/verify-staging-release-feed-secrets.mjs
-      - name: Deploy exact candidate to native staging only
-        working-directory: edge
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CANDIDATE_ENTRY: ${{ steps.verify.outputs.entry }}
-        run: |
-          set -euo pipefail
-          test -n "$CLOUDFLARE_API_TOKEN"
-          test -n "$CLOUDFLARE_ACCOUNT_ID"
-          npx wrangler deploy "$CANDIDATE_ENTRY" --no-bundle --config wrangler.jsonc --env staging
-
-  # The separate native production Worker. comet-production requires reviewer
-  # approval; its Cloudflare credentials are environment secrets of their own.
-  production:
-    if: inputs.target == 'production'
-    needs: candidate
-    runs-on: ubuntu-24.04
-    environment: comet-production
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: edge/package-lock.json
-      - name: Install locked deploy tooling
-        working-directory: edge
-        run: npm ci
-      - uses: actions/download-artifact@v4
-        with:
-          name: comet-edge-candidate-${{ needs.candidate.outputs.sha }}
-      - id: verify
-        name: Verify the exact production candidate against reviewed source
-        env:
-          SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
-          EXPECTED_PRODUCTION_DIGEST: ${{ needs.candidate.outputs.production_digest }}
-        run: |
-          set -euo pipefail
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sha256sum --check comet-edge-production.tar.gz.sha256
-          actual="$(sha256sum comet-edge-production.tar.gz | cut -d' ' -f1)"
-          test "$actual" = "$EXPECTED_PRODUCTION_DIGEST"
-          jq -e --arg digest "$actual" --arg commit "$SOURCE_SHA" \
-            --arg workflowRun "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '.schemaVersion == 2 and .productionSha256 == $digest and .sourceCommit == $commit and .workflowRun == $workflowRun' \
-            comet-edge-candidate.provenance.json > /dev/null
-          mkdir -p "$RUNNER_TEMP/verified-edge/production"
-          tar -xzf comet-edge-production.tar.gz -C "$RUNNER_TEMP/verified-edge/production"
-          test -f "$RUNNER_TEMP/verified-edge/production/production.js"
-          echo "entry=$RUNNER_TEMP/verified-edge/production/production.js" >> "$GITHUB_OUTPUT"
-      - name: Deploy exact candidate to the separate native production Worker
-        working-directory: edge
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CANDIDATE_ENTRY: ${{ steps.verify.outputs.entry }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
-            echo "::error::comet-production needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID environment secrets"
-            exit 1
-          fi
-          npx wrangler deploy "$CANDIDATE_ENTRY" --no-bundle --config wrangler.jsonc --env production
-      - name: Verify the native production origin answers as production
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 30); do
-            if body="$(curl -fsS --max-time 10 https://crew.internal.ashler.com/health)" &&
-               jq -e '.ok == true and .auth == "scaffold" and .environment == "production"' <<<"$body" > /dev/null; then
-              echo "Native production Edge is serving: $body"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "::error::crew.internal.ashler.com did not report the native production Edge"
+          echo "::error::This is Crew 0.2's workflow. main is Crew on zgx; run it from release/0.2 (--ref release/0.2)."
           exit 1

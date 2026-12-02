@@ -173,6 +173,16 @@ pub(crate) struct MessageFrame {
     /// Terse assistant-level error code (`rate_limit`, `billing_error`, …).
     #[serde(default)]
     pub error: Option<String>,
+    /// Bookkeeping frame, not a person typing. Image scale notes ride this.
+    /// (`isMeta` in a saved transcript; the live stream spells its fields in
+    /// snake case.)
+    #[serde(default, rename = "isMeta", alias = "is_meta")]
+    pub is_meta: bool,
+    /// Structured tool outcome. An image result repeats its bytes here when
+    /// the content blocks do not. (`toolUseResult` in a saved transcript,
+    /// `tool_use_result` on the live stream.)
+    #[serde(default, rename = "toolUseResult", alias = "tool_use_result")]
+    pub tool_use_result: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -216,6 +226,9 @@ pub(crate) struct ContentBlock {
     pub tool_use_id: String,
     #[serde(default)]
     pub is_error: Option<bool>,
+    /// A `tool_result`'s content: a string, or an array of content blocks.
+    #[serde(default)]
+    pub content: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -634,6 +647,17 @@ pub(crate) fn stop_turn_request_line(request_id: &str) -> String {
         "type": "control_request",
         "request_id": request_id,
         "request": { "subtype": "interrupt", "cancel_queued": true },
+    })
+    .to_string()
+}
+
+/// Stop one background task (`stop_task`): the CLI kills it, then reports
+/// it `stopped` and the roster without it.
+pub(crate) fn stop_task_request_line(request_id: &str, task_id: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "stop_task", "task_id": task_id },
     })
     .to_string()
 }

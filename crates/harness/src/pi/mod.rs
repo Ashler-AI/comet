@@ -1,5 +1,8 @@
 //! Native Pi JSONL RPC driver. See PROTOCOL.md for the legacy ACK barrier.
 mod catalog;
+/// A provider's name as people say it (`openai-codex` → Codex), for every
+/// agent that reaches models through several providers.
+pub(crate) use catalog::provider_name;
 mod mcp;
 mod normalize;
 mod rpc;
@@ -59,6 +62,18 @@ impl Default for PiHarness {
         }
     }
 }
+/// The first Pi with `--no-mcp`: its built-in MCP (the user's `mcp.json`
+/// servers) off for the run, while Zeron's servers, which ride its own
+/// extension (`mcp.rs`), still load.
+const NO_MCP_SINCE: semver::Version = semver::Version::new(1, 0, 4);
+
+/// `--no-mcp` for a run with only Zeron's MCP servers, where a Pi of
+/// `version` knows it; an older one (or one whose version can't be read)
+/// keeps its own servers rather than refusing to start.
+fn no_mcp_arg(version: Option<semver::Version>) -> Option<String> {
+    (version? >= NO_MCP_SINCE).then(|| "--no-mcp".to_owned())
+}
+
 impl PiHarness {
     pub fn new() -> Self {
         Self::default()
@@ -113,7 +128,14 @@ impl PiHarness {
         })
     }
     async fn probe(&self, cwd: &Path, models: bool) -> Result<Value, HarnessError> {
-        let mut process = self.spawn(cwd, &["--no-session".into()], None, &Default::default())?;
+        // (A Cloud machine's credential keys for Pi: crate::catalog_env.)
+        let mut process = self.spawn(
+            cwd,
+            &["--no-session".into()],
+            None,
+            &[],
+            &crate::catalog_env::get(HarnessId::Pi),
+        )?;
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let grace = self.kill_grace;
         tokio::spawn(async move {
@@ -135,6 +157,7 @@ impl PiHarness {
         cwd: &Path,
         args: &[String],
         mcp: Option<&zeron_proto::McpServer>,
+        extra_mcp: &[zeron_proto::McpServer],
         run_env: &std::collections::BTreeMap<String, String>,
     ) -> Result<Process, HarnessError> {
         let exe = self.resolve_executable()?;
@@ -162,10 +185,8 @@ impl PiHarness {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let scratch = mcp
-            .map(|config| self::mcp::configure(&mut cmd, config))
-            .transpose()?;
-        let child = cmd.spawn().map_err(|e| {
+        let scratch = self::mcp::configure_all(&mut cmd, mcp, extra_mcp)?;
+        let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
             crate::executable::spawn_error(e, Some(cwd), || crate::executable::binary_hint(&exe))
         })?;
         let mut child = Child::new(child);
@@ -233,11 +254,20 @@ impl Process {
         command: Value,
         backlog: &mut Vec<Value>,
     ) -> Result<Value, HarnessError> {
+        self.try_query(command, backlog).await?
+    }
+    /// [`Self::query`], keeping Pi's own refusal (the inner `Err`) apart
+    /// from a broken process or pipe (the outer `Err`).
+    async fn try_query(
+        &mut self,
+        command: Value,
+        backlog: &mut Vec<Value>,
+    ) -> Result<Result<Value, HarnessError>, HarnessError> {
         let id = self.transport.client.request(command)?;
         loop {
             let frame = self.next().await?;
             if frame["type"] == "response" && frame["id"] == id {
-                return response_data(frame);
+                return Ok(response_data(frame));
             }
             if frame["type"] == "extension_ui_request" {
                 self.dialogs.request(self.transport.client.clone(), &frame);
@@ -354,8 +384,10 @@ impl Harness for PiHarness {
     }
     fn fallback_models(&self) -> Vec<Model> {
         vec![Model {
+            default: false,
             id: "default".into(),
             label: "Pi default".into(),
+            provider: None,
             description: Some("Model configured in Pi".into()),
             reasoning_levels: vec![],
             options: vec![],
@@ -366,7 +398,6 @@ impl Harness for PiHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        crate::validate_inference_route(self.id(), controls.context.as_ref())?;
         let mut request = request;
         let store = sessions::Store::new(self.session_store.clone(), self.agent_dir.clone());
         let mut lost_context = None;
@@ -388,10 +419,19 @@ impl Harness for PiHarness {
         if lost_context.is_some() {
             request.resume = None;
         }
+        let mut args = args;
+        if request.zeron_mcp_only {
+            let version = self
+                .resolve_executable()
+                .ok()
+                .and_then(|exe| crate::executable::binary_version(&exe));
+            args.extend(no_mcp_arg(version));
+        }
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,
             request.mcp.as_ref(),
+            &request.extra_mcp,
             &request.env,
         )?;
         let (tx, rx) = mpsc::channel(256);
@@ -432,7 +472,6 @@ impl Harness for PiHarness {
                 mut steering,
                 interrupt,
                 turn: _,
-                context: _,
             } = controls;
             runner.process.dialogs.input = Some(std::sync::Arc::from(request_input));
             let consumer = runner.tx.clone();
@@ -1249,5 +1288,21 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [8, 4]);
+    }
+}
+
+#[cfg(test)]
+mod zeron_mcp_only_tests {
+    use super::no_mcp_arg;
+
+    /// `--no-mcp` only for a Pi that knows it.
+    #[test]
+    fn no_mcp_only_where_pi_knows_it() {
+        let v = |s: &str| Some(semver::Version::parse(s).unwrap());
+        assert_eq!(no_mcp_arg(v("1.0.4")).as_deref(), Some("--no-mcp"));
+        assert_eq!(no_mcp_arg(v("1.2.0")).as_deref(), Some("--no-mcp"));
+        assert_eq!(no_mcp_arg(v("1.0.3")), None);
+        assert_eq!(no_mcp_arg(v("0.85.1")), None);
+        assert_eq!(no_mcp_arg(None), None);
     }
 }

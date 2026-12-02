@@ -1,11 +1,26 @@
-//! Managed auth regression: cold launch, transient outages, revocation, and scope denial.
-use std::sync::{Arc, atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering}};
-use parking_lot::Mutex;
+//! Crew: Scaffold sign-in in the engine (docs/crew/zgx-thin-port.md, slice 2).
+//! Cold launch, transient outages, revocation, scope denial, device grants,
+//! what the RPC surface answers in Scaffold mode, and no dev-auth fallthrough.
+//!
+//! Ported from Crew's `crates/engine/tests/scaffold_auth.rs`. Every authority
+//! is a loopback stub. Crew's cases that drive the rejection fence
+//! (`AccessToken { generation }`, `TokenSource::invalidate`) wait for it: here
+//! re-verification comes from a sign-out, a replacement or a restart instead.
+//! Crew's sandbox-runtime cases (`ScaffoldClient`, crew commands) are slice 6.
+
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use zeron_engine::{Auth, AuthConfig, AuthState, Engine, EngineConfig, EngineCore, HarnessId, WorkspaceScope, default_registry};
-use zeron_rpc::TokenError;
-use zeron_sync::scaffold_auth::{save_session, ScaffoldConfig, ScaffoldIdentity, ScaffoldSession, DEFAULT_OAUTH_SCOPES};
+use zeron_engine::{
+    Auth, AuthConfig, AuthState, Engine, EngineConfig, EngineCore, EngineProfile, HarnessId,
+    HarnessRegistry, WorkspaceScope,
+};
+use zeron_rpc::{RpcError, TokenError, TokenSource, methods};
+use zeron_sync::scaffold_auth::{
+    DEFAULT_OAUTH_SCOPES, ScaffoldConfig, ScaffoldIdentity, ScaffoldSession, save_session,
+};
 
 // Advance only between requests: paused Tokio auto-advance must not race real TCP.
 async fn elapse(duration: Duration) {
@@ -14,13 +29,31 @@ async fn elapse(duration: Duration) {
     tokio::time::resume();
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn engine_config(dir: &std::path::Path, edge: &str, scaffold: Option<ScaffoldConfig>) -> EngineConfig {
+    EngineConfig {
+        data_dir: dir.to_path_buf(),
+        edge_url: edge.into(),
+        edge_token: None,
+        ipc_port: 0,
+        default_harness: HarnessId::Mock,
+        org_id: None,
+        workos_client_id: None,
+        scaffold,
+        device: None,
+    }
+}
+
 #[tokio::test]
 async fn persisted_identity_is_revalidated_and_revocation_is_not_an_outage() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let status = Arc::new(AtomicU16::new(200));
     let server_status = status.clone();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
     let server_calls = calls.clone();
     let resource = origin.clone();
     let server = tokio::spawn(async move {
@@ -52,47 +85,35 @@ async fn persisted_identity_is_revalidated_and_revocation_is_not_an_outage() {
     assert_eq!(unverified.state(), AuthState::SignedOut);
     assert!(unverified.verified_profile_key().is_none());
     let unbound = unverified.for_profile_tokens();
-    assert_eq!(zeron_rpc::TokenSource::token(unbound.as_ref()).await, Err(TokenError::SignedOut), "an already-open local runtime cannot become a managed network profile");
+    assert_eq!(TokenSource::token(unbound.as_ref()).await, Err(TokenError::SignedOut), "an already-open local runtime cannot become a managed network profile");
     let auth = Auth::detect(config.clone()).await;
-    assert!(auth.state().is_signed_in());
+    assert!(matches!(auth.state(), AuthState::SignedIn { user, org_id: Some(org) }
+        if user.id == "user@example.com" && org == "canary"), "SignedIn {{ orgId = projectScope }}");
     let key = auth.verified_profile_key().unwrap();
-    assert_eq!(zeron_engine::EngineProfile::scaffold(dir.path(), &auth).unwrap().store_root(), dir.path().join("profiles/scaffold").join(&key));
+    assert_eq!(EngineProfile::scaffold(dir.path(), &auth).unwrap().store_root(), dir.path().join("profiles/scaffold").join(&key));
     // The unbound profile above verified through a separate cold Auth instance.
     let verified_calls = calls.load(Ordering::SeqCst);
     let bound = auth.for_profile_tokens();
-    let credential = zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap();
-    assert_eq!(credential.value, "sc_rc_test");
+    assert_eq!(TokenSource::token(bound.as_ref()).await.unwrap(), "sc_rc_test");
     let tokens = futures::future::join_all((0..16).map(|_| auth.access_token())).await;
     assert!(tokens.iter().all(|token| token.as_deref() == Ok("sc_rc_test")));
     assert_eq!(calls.load(Ordering::SeqCst), verified_calls, "warm engine token reads do not reverify");
     status.store(503, Ordering::SeqCst);
     assert_eq!(auth.access_token().await.unwrap(), "sc_rc_test", "fresh verification is reused during an outage");
-    zeron_rpc::TokenSource::invalidate(bound.as_ref(), credential.generation);
-    assert!(matches!(auth.access_token().await, Err(TokenError::TemporarilyUnavailable(_))));
-    assert_eq!(calls.load(Ordering::SeqCst), verified_calls + 1);
-    let client = zeron_engine::scaffold::ScaffoldClient::new(&origin, "canary", bound).unwrap();
-    let scope = zeron_proto::CollaborationScope {
-        project_id: "canary".into(), deployment_id: Some("deployment".into()), session_id: None, unknown: Default::default(),
-    };
-    let error = client.list(&scope, &tokio_util::sync::CancellationToken::new()).await.unwrap_err();
-    let zeron_engine::scaffold::ScaffoldError::AuthTemporarilyUnavailable(reason) = error else {
-        panic!("authority outage must remain retryable");
-    };
-    assert!(reason.contains("503"));
-    assert!(!reason.contains(&origin));
-    assert!(!reason.contains("sc_rc_test"));
-    assert!(!reason.contains("user@example.com"));
+    // A start during the outage keeps the credential, its verification pending.
+    let outage = Auth::detect(config.clone()).await;
+    assert_eq!(outage.state(), AuthState::SignedOut);
+    assert!(outage.pending_scaffold_verification());
+    assert!(matches!(outage.access_token().await, Err(TokenError::TemporarilyUnavailable(_))));
     assert!(path.exists());
-    assert_eq!(auth.verified_profile_key().as_deref(), Some(key.as_str()));
-    assert_eq!(calls.load(Ordering::SeqCst), verified_calls + 1, "the downstream retry reuses the shared outage");
+    // Revocation is not an outage: the next start signs out and forgets it.
     status.store(401, Ordering::SeqCst);
-    tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(6)).await;
-    tokio::time::resume();
-    assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
-    assert_eq!(auth.state(), AuthState::SignedOut);
+    let revoked = Auth::detect(config.clone()).await;
+    assert_eq!(revoked.access_token().await, Err(TokenError::SignedOut));
+    assert_eq!(revoked.state(), AuthState::SignedOut);
+    assert!(!revoked.pending_scaffold_verification());
     assert!(!path.exists());
-    assert!(auth.verified_profile_key().is_none());
+    assert!(revoked.verified_profile_key().is_none());
     status.store(200, Ordering::SeqCst);
     // Even without an operator deployment pin, an existing identity cannot
     // silently follow authority into a different deployment on revalidation.
@@ -127,6 +148,7 @@ async fn absent_or_invalid_managed_configuration_never_enables_development() {
     assert!(!auth.pending_scaffold_verification());
     assert!(!auth.dev_enabled());
     assert!(matches!(auth.access_token().await, Err(TokenError::TemporarilyUnavailable(_))));
+    assert!(auth.start_sign_in().await.is_err(), "no sign-in through an authority it can't trust");
 
     save_session(&dir.path().join("scaffold-session.json"), &ScaffoldSession {
         access_token: "sc_rc_retained".into(), resource: "https://control.example".into(),
@@ -135,12 +157,7 @@ async fn absent_or_invalid_managed_configuration_never_enables_development() {
             name: None, project_scope: "canary".into(), capabilities: vec![], deployment_id: None },
     }).unwrap();
     let credential = std::fs::read(dir.path().join("scaffold-session.json")).unwrap();
-    let engine_config = EngineConfig {
-        data_dir: dir.path().into(), edge_url: config.edge_url.clone(), edge_token: None,
-        ipc_port: 0, default_harness: HarnessId::Mock, org_id: None, workos_client_id: None,
-        scaffold: config.scaffold.clone(), device: None, managed_inference: false,
-        device_bootstrap_file: None,
-    };
+    let engine_config = engine_config(dir.path(), &config.edge_url, config.scaffold.clone());
     let retained = Auth::detect(config).await;
     let scope = Engine::initial_workspace_scope(&retained);
     assert_eq!(scope, WorkspaceScope::Synced);
@@ -151,6 +168,26 @@ async fn absent_or_invalid_managed_configuration_never_enables_development() {
     assert!(retained.verified_scaffold_session().is_none());
     assert_eq!(std::fs::read(dir.path().join("scaffold-session.json")).unwrap(), credential);
     assert!(!dir.path().join("local-profile.json").exists());
+}
+
+/// A development bearer (`ZERON_EDGE_TOKEN`) never stands in for, or next
+/// to, a Scaffold authority: the engine is in Scaffold mode, signed out.
+#[tokio::test]
+async fn a_development_bearer_never_signs_a_scaffold_engine_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = engine_config(
+        dir.path(),
+        "http://127.0.0.1:9",
+        Some(ScaffoldConfig::new("http://127.0.0.1:9", "http://127.0.0.1:9", "canary")),
+    );
+    config.edge_token = Some("dev-user@dev-org".into());
+    config.workos_client_id = Some("client_test".into());
+    let auth = Engine::build_auth(&config).await;
+    assert!(auth.scaffold_enabled() && !auth.dev_enabled() && !auth.workos_enabled());
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert_eq!(auth.user_id(), None);
+    assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
+    assert_eq!(Engine::initial_workspace_scope(&auth), WorkspaceScope::Local);
 }
 
 #[tokio::test]
@@ -201,6 +238,7 @@ async fn device_resume_enrolls_new_grant_and_restarts_preserve_its_authority() {
     assert!(auth.device_mode());
     assert_eq!(auth.device_grant_authority().unwrap().lifecycle_epoch, 9);
     assert_eq!(auth.access_token().await.unwrap(), format!("cs1.{id}.restored"));
+    assert!(auth.start_sign_in().await.is_err(), "device hosts never start a user's sign-in");
     auth.sign_out();
     config.scaffold = None;
     config.allow_dev_auth = true;
@@ -214,10 +252,11 @@ async fn device_resume_enrolls_new_grant_and_restarts_preserve_its_authority() {
     server.await.unwrap();
 }
 
+/// Crew's case keeps crew commands in the retained store; upstream's store
+/// has none, so a marker file stands in for that state here.
 #[tokio::test]
 async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
-    use zeron_engine::{Engine, EngineConfig, EngineProfile, HarnessId};
-    use zeron_sync::{DocsStore, scaffold_auth::{DeviceAuthority, DeviceConfig, profile_key}};
+    use zeron_sync::scaffold_auth::{DeviceAuthority, DeviceConfig, profile_key};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -228,7 +267,7 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
         identity: ScaffoldIdentity { user_id:"owner".into(), email:"owner@example.com".into(), name:None, project_scope:"canary".into(), deployment_id:Some("deployment".into()), capabilities:vec!["session.read".into()] },
         device: Some(DeviceAuthority { grant_id:grant_id.into(), expires_at:chrono::Utc::now().timestamp_millis() + 3_600_000, device_id:"device-e8".into(), session_id:"session".into(), deployment_id:"deployment".into(), sandbox_id:"sandbox".into(), lifecycle_epoch:8 }),
     };
-    let authority = Arc::new(std::sync::Mutex::new(first.clone()));
+    let authority = Arc::new(Mutex::new(first.clone()));
     let server_authority = authority.clone();
     let server = tokio::spawn(async move {
         loop {
@@ -236,7 +275,7 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
             let mut request = vec![0; 8192];
             let size = stream.read(&mut request).await.unwrap();
             assert!(String::from_utf8_lossy(&request[..size]).starts_with("POST /auth/device-token/refresh "));
-            let session = server_authority.lock().unwrap().clone();
+            let session = lock(&server_authority).clone();
             let device = session.device.unwrap();
             let body = serde_json::json!({
                 "accessToken":session.access_token, "expiresAt":device.expires_at,
@@ -251,18 +290,10 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
     });
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("profiles/scaffold").join(profile_key(&first));
-    let request = br#"{"principalId":"owner","control":{"type":"inspect"}}"#;
     let upload = legacy.join("uploads/retained.txt");
-    let outcome_bytes = serde_json::to_vec(&serde_json::json!({"commandId":"done", "status":"confirmed", "attachment":upload})).unwrap();
-    let outcome = outcome_bytes.as_slice();
-    {
-        let store = DocsStore::open(&legacy).unwrap();
-        assert!(store.claim_crew_command("done", request).unwrap());
-        store.finish_crew_command("done", outcome).unwrap();
-        assert!(store.claim_crew_command("pending", request).unwrap());
-    }
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
     std::fs::write(&upload, b"absolute upload path survives").unwrap();
+    std::fs::write(legacy.join("retained-state"), b"session state").unwrap();
     let mut original_profile = None;
     let mut isolated_roots = std::collections::HashSet::new();
     let mut resumed = first.clone();
@@ -283,7 +314,7 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
             "sandbox" => session.device.as_mut().unwrap().sandbox_id = "other-sandbox".into(),
             _ => {}
         }
-        *authority.lock().unwrap() = session.clone();
+        *lock(&authority) = session.clone();
         // A checkpoint credential alone is never trusted: the local authority
         // must refresh/verify it before profile resolution below can succeed.
         save_session(&dir.path().join("scaffold-device-session.json"), &session).unwrap();
@@ -299,19 +330,17 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
         let profile = EngineProfile::scaffold(dir.path(), &auth).unwrap();
         assert_eq!(profile.scaffold_profile_key(), Some(profile_key(&session).as_str()));
         assert_eq!(profile.device_id_override(), Some(device.device_id.as_str()));
+        assert_eq!(profile.org_id(), session.identity.project_scope);
         if field != "epoch" {
             assert!(isolated_roots.insert(profile.store_root().to_path_buf()), "{field}");
         }
-        let store = DocsStore::open(profile.store_root()).unwrap();
         if field == "first" || field == "epoch" {
             assert_eq!(profile.store_root(), legacy);
             assert_eq!(std::fs::read(&upload).unwrap(), b"absolute upload path survives");
-            assert_eq!(store.crew_command("done").unwrap(), Some((request.to_vec(), Some(outcome.to_vec()))));
-            assert_eq!(store.crew_command("pending").unwrap(), Some((request.to_vec(), None)));
-            assert!(!store.claim_crew_command("pending", request).unwrap(), "ambiguous commands cannot replay after resume");
+            assert_eq!(std::fs::read(profile.store_root().join("retained-state")).unwrap(), b"session state");
         } else {
             assert_ne!(profile.store_root(), legacy, "{field}");
-            assert!(store.crew_commands().unwrap().is_empty(), "{field}");
+            assert!(!profile.store_root().join("retained-state").exists(), "{field}");
             assert!(!profile.uploads_root().join("retained.txt").exists(), "{field}");
         }
         if field == "first" {
@@ -319,12 +348,8 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
         } else if field == "epoch" {
             let old = original_profile.as_ref().unwrap();
             assert_ne!(old.scaffold_profile_key(), profile.scaffold_profile_key());
-            let runtime_config = EngineConfig {
-                data_dir:dir.path().into(), edge_url:session.edge_origin.clone(), edge_token:None,
-                ipc_port:0, default_harness:HarnessId::Mock, org_id:None, workos_client_id:None,
-                scaffold:config.scaffold, device:config.device, managed_inference:false,
-                device_bootstrap_file:None,
-            };
+            let mut runtime_config = engine_config(dir.path(), &session.edge_origin, config.scaffold);
+            runtime_config.device = config.device.map(Into::into);
             assert!(Engine::assemble_runtime(&runtime_config, auth.clone(), old.clone()).await.is_err(), "old auth fingerprint must be rejected even with identical storage");
             let binding = std::fs::read_dir(legacy.parent().unwrap()).unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -349,7 +374,6 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
             }
             assert_eq!(EngineProfile::scaffold(dir.path(), &auth).unwrap().store_root(), legacy);
             assert_eq!(std::fs::read(&upload).unwrap(), b"absolute upload path survives");
-            assert_eq!(store.crew_command("done").unwrap(), Some((request.to_vec(), Some(outcome.to_vec()))));
             // A second epoch-keyed store must never be merged or hidden by the binding.
             let competing = dir.path().join("profiles/scaffold").join(profile_key(&session));
             std::fs::create_dir(&competing).unwrap();
@@ -361,12 +385,35 @@ async fn sandbox_storage_survives_epoch_change_without_reusing_authority() {
     server.abort();
 }
 
+#[test]
+fn sandbox_storage_directory_is_the_verified_storage_tuple() {
+    use sha2::{Digest, Sha256};
+    let data = std::path::Path::new("/isolated/crew-data");
+    let binding = serde_json::to_vec(&(
+        "scaffold-sandbox-storage-v1", "https://control", "https://edge", "owner", "project",
+        Some("deployment"), "deployment", "session", "sandbox",
+    )).unwrap();
+    let expected = data.join("profiles/scaffold").join(format!("{:x}", Sha256::digest(binding)));
+    let actual = zeron_engine::profile::scaffold_profile_directory(data, "https://control", "https://edge", "owner", "project",
+        Some("deployment"), "deployment", "session", "sandbox");
+    assert_eq!(actual, expected);
+    for (owner, session, sandbox) in [("other", "session", "sandbox"), ("owner", "other", "sandbox"), ("owner", "session", "other")] {
+        assert_ne!(actual, zeron_engine::profile::scaffold_profile_directory(data, "https://control", "https://edge", owner, "project",
+            Some("deployment"), "deployment", session, sandbox));
+    }
+    // Upstream's profiles carry none of a Scaffold profile's bindings.
+    let dir = tempfile::tempdir().unwrap();
+    for profile in [EngineProfile::local(dir.path()).unwrap(), EngineProfile::synced(dir.path(), "org", "user")] {
+        assert!(!profile.managed_scaffold());
+        assert!(profile.scaffold_profile_key().is_none() && profile.device_id_override().is_none());
+    }
+}
+
 #[cfg(unix)]
 mod terminal_login {
     use super::*;
     use std::os::fd::FromRawFd;
     use std::process::Stdio;
-    use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
 
     #[tokio::test]
@@ -519,6 +566,8 @@ struct Authority {
     hold: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    /// Every path asked, in order (no bearer or body).
+    paths: Mutex<Vec<String>>,
 }
 
 struct ManagedServer {
@@ -543,6 +592,7 @@ impl ManagedServer {
             device_bearers: Mutex::new(Vec::new()),
             retry_after: Mutex::new(String::new()), replacement_user: Mutex::new("replacement"),
             hold: AtomicBool::new(false), entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
+            paths: Mutex::new(Vec::new()),
         });
         let server_state = state.clone();
         let resource = origin.clone();
@@ -564,12 +614,13 @@ impl ManagedServer {
                     let mut parts = request.split_whitespace();
                     let method = parts.next().unwrap();
                     let path = parts.next().unwrap();
+                    lock(&state.paths).push(path.split('?').next().unwrap_or_default().to_owned());
                     if method == "HEAD" && path == "/" {
                         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                         return;
                     }
                     let user = if request.contains("Bearer sc_rc_new") {
-                        *state.replacement_user.lock()
+                        *lock(&state.replacement_user)
                     } else { "original" };
                     let scopes: Vec<_> = DEFAULT_OAUTH_SCOPES.split_whitespace().collect();
                     let mut code = 200;
@@ -582,7 +633,7 @@ impl ManagedServer {
                                 state.entered.notify_one();
                                 state.release.notified().await;
                             }
-                            serde_json::json!({"ok":true,"resource":resource,"actor":{"sub":user,"auth":"iap"},"scopes":scopes})
+                            serde_json::json!({"ok":true,"resource":resource,"actor":{"sub":user,"auth":"iap","displayName":"Original User"},"scopes":scopes})
                         }
                         "/auth/session" => {
                             state.edge_calls.fetch_add(1, Ordering::SeqCst);
@@ -594,7 +645,7 @@ impl ManagedServer {
                             if path.ends_with("/refresh") {
                                 let bearer = request.split_whitespace().find(|part| part.starts_with("cs1.")).unwrap();
                                 assert!(bearer.starts_with("cs1.0123456789abcdef0123456789abcdef."));
-                                state.device_bearers.lock().push(bearer.to_owned());
+                                lock(&state.device_bearers).push(bearer.to_owned());
                             }
                             let call = state.device_calls.fetch_add(1, Ordering::SeqCst) + 1;
                             code = state.control_status.load(Ordering::SeqCst);
@@ -602,7 +653,7 @@ impl ManagedServer {
                                 state.entered.notify_one();
                                 state.release.notified().await;
                             }
-                            let fixed_expiry = *state.fixed_device_expiry.lock();
+                            let fixed_expiry = *lock(&state.fixed_device_expiry);
                             let rotation = if fixed_expiry.is_some() { 1 } else { call };
                             let expires_at = fixed_expiry.unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + state.device_ttl_ms.load(Ordering::SeqCst) as i64);
                             serde_json::json!({"accessToken":format!("cs1.0123456789abcdef0123456789abcdef.rotation-{rotation}"),"expiresAt":expires_at,"userId":"original","email":"original@example.com","projectId":"canary","deploymentId":"deployment","sandboxId":"sandbox","targetDeviceId":"device","sessionId":"session","lifecycleEpoch":9,"capabilities":["session.read"]})
@@ -611,9 +662,13 @@ impl ManagedServer {
                         "/.well-known/oauth-authorization-server" => serde_json::json!({"issuer":resource,"authorization_endpoint":format!("{resource}/authorize"),"token_endpoint":format!("{resource}/token"),"registration_endpoint":format!("{resource}/register"),"code_challenge_methods_supported":["S256"]}),
                         "/register" => serde_json::json!({"client_id":"test-client"}),
                         "/token" => serde_json::json!({"access_token":"sc_rc_new","token_type":"Bearer","scope":DEFAULT_OAUTH_SCOPES,"resource":resource}),
-                        _ => panic!("unexpected auth path: {path}"),
+                        // Nothing else is this authority's: whatever asks gets nothing.
+                        _ => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
                     }.to_string();
-                    let retry = state.retry_after.lock().clone();
+                    let retry = lock(&state.retry_after).clone();
                     let header = if retry.is_empty() { String::new() } else { format!("Retry-After: {retry}\r\n") };
                     // Timeout regressions deliberately close the client before release.
                     let _ = stream.write_all(format!("HTTP/1.1 {code} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
@@ -623,19 +678,23 @@ impl ManagedServer {
         Self { origin, state, task }
     }
 
+    fn scaffold(&self) -> ScaffoldConfig {
+        ScaffoldConfig::new(&self.origin, &self.origin, "canary")
+    }
+
     fn auth(&self, dir: &std::path::Path) -> Auth {
         save_session(&dir.join("scaffold-session.json"), &ScaffoldSession {
             access_token: "sc_rc_old".into(), resource: self.origin.clone(), edge_origin: self.origin.clone(), device: None,
             identity: ScaffoldIdentity { user_id: "original".into(), email: "original@example.com".into(), name: None, project_scope: "canary".into(), capabilities: vec!["session.read".into()], deployment_id: None },
         }).unwrap();
         let mut config = AuthConfig::new(&self.origin, dir);
-        config.scaffold = Some(ScaffoldConfig::new(&self.origin, &self.origin, "canary"));
+        config.scaffold = Some(self.scaffold());
         Auth::new(config)
     }
 
     async fn device_auth(&self, dir: &std::path::Path) -> Auth {
         let mut config = AuthConfig::new(&self.origin, dir);
-        config.scaffold = Some(ScaffoldConfig::new(&self.origin, &self.origin, "canary"));
+        config.scaffold = Some(self.scaffold());
         config.device = Some(zeron_sync::scaffold_auth::DeviceConfig {
             join_grant: "cg1.0123456789abcdef0123456789abcdef.grant".into(),
             device_id: "device".into(), session_id: "session".into(), deployment_id: "deployment".into(),
@@ -647,22 +706,211 @@ impl ManagedServer {
     fn calls(&self) -> (usize, usize) {
         (self.state.control_calls.load(Ordering::SeqCst), self.state.edge_calls.load(Ordering::SeqCst))
     }
+
+    fn device_calls(&self) -> usize {
+        self.state.device_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// zgx's flow, at the engine's RPC surface: signed out and local at start,
+/// `SignIn` gives Scaffold's page with a redirect to this engine's loopback
+/// on a port of the moment, the browser lands there, and `AuthStatus` says
+/// `signedIn` with the project scope as the organization. The next start
+/// opens that verified identity's own profile.
+#[tokio::test]
+async fn the_engine_signs_in_with_scaffold_and_reports_the_project_as_its_organization() {
+    let server = ManagedServer::start().await;
+    *lock(&server.state.replacement_user) = "user-1";
+    let dir = tempfile::tempdir().unwrap();
+    let config = engine_config(dir.path(), &server.origin, Some(server.scaffold()));
+    let auth = Engine::build_auth(&config).await;
+    assert!(auth.scaffold_enabled() && auth.is_authenticated_mode());
+    assert_eq!(Engine::initial_workspace_scope(&auth), WorkspaceScope::Local);
+    assert!(lock(&server.state.paths).is_empty(), "a clean start asks the authority nothing");
+    let rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(auth.clone())));
+    let mut status = rpc.subscribe(methods::AUTH_STATUS, serde_json::json!({})).await.unwrap();
+    assert_eq!(status.recv().await.unwrap(), serde_json::json!({"state": "signedOut"}));
+
+    // zgx asks as it does of WorkOS; Scaffold's page has no hints to take.
+    let answer = rpc.call(methods::SIGN_IN, serde_json::json!({"screenHint": "sign-in", "fresh": true})).await.unwrap();
+    let url = reqwest::Url::parse(answer["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.as_str().split('?').next(), Some(format!("{}/authorize", server.origin).as_str()));
+    let params = url.query_pairs().into_owned().collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(params["resource"], server.origin);
+    assert_eq!(params["code_challenge_method"], "S256");
+    let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+    assert_eq!((redirect.host_str(), redirect.path()), (Some("127.0.0.1"), "/callback"));
+    let port = redirect.port().unwrap();
+    assert!(port != 27641 && port != 0, "an ephemeral callback port, not WorkOS's 27641");
+    // A callback that isn't Scaffold's answer changes nothing.
+    let forged = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/callback?state=forged&code=forged"))
+        .send().await.unwrap();
+    assert_eq!(forged.status().as_u16(), 400);
+    assert_eq!(auth.state(), AuthState::SignedOut);
+
+    let mut callback = redirect.clone();
+    callback.query_pairs_mut().append_pair("state", &params["state"]).append_pair("code", "browser-code");
+    let landed = reqwest::Client::new().get(callback).send().await.unwrap();
+    assert!(landed.status().is_success());
+    let signed_in = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let item = status.recv().await.unwrap();
+            if item["state"] == "signedIn" {
+                break item;
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(signed_in, serde_json::json!({
+        "state": "signedIn",
+        "user": {"id": "user-1", "email": "user-1@example.com", "name": "Original User"},
+        "orgId": "canary",
+    }));
+    let saved = dir.path().join("scaffold-session.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let file = std::fs::read_to_string(&saved).unwrap();
+    assert!(file.contains("sc_rc_new") && file.contains("canary"));
+    assert_eq!(rpc.call(methods::LIST_ORGS, serde_json::json!({})).await.unwrap(), serde_json::json!({"orgs": []}));
+
+    // The next start: the retained credential verified, its own profile.
+    drop(rpc);
+    let restarted = Engine::build_auth(&config).await;
+    assert!(matches!(restarted.state(), AuthState::SignedIn { org_id: Some(org), .. } if org == "canary"));
+    let scope = Engine::initial_workspace_scope(&restarted);
+    assert_eq!(scope, WorkspaceScope::Synced);
+    let profile = Engine::resolve_profile(&config, &restarted, scope).unwrap().unwrap();
+    assert!(profile.managed_scaffold());
+    assert_eq!((profile.org_id(), profile.user_id()), ("canary", "user-1"));
+    assert_eq!(profile.scaffold_profile_key(), restarted.verified_profile_key().as_deref());
+    assert!(profile.store_root().starts_with(dir.path().join("profiles/scaffold")));
+    // Signing out forgets it, and the start after that is local again.
+    restarted.sign_out();
+    assert!(!saved.exists());
+    assert_eq!(Engine::initial_workspace_scope(&Engine::build_auth(&config).await), WorkspaceScope::Local);
+}
+
+/// The `sc_rc_` bearer never leaves the engine, whatever is signed in, and
+/// what upstream's account has but Scaffold's doesn't is refused, not tried.
+#[tokio::test]
+async fn scaffold_mode_refuses_the_access_token_and_upstream_account_calls() {
+    let server = ManagedServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth = server.auth(dir.path());
+    let rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(auth.clone())));
+    let refused = [
+        (methods::ACCESS_TOKEN, serde_json::json!({})),
+        (methods::STEP_UP, serde_json::json!({})),
+        (methods::DELETE_ACCOUNT, serde_json::json!({"confirm": "original@example.com"})),
+        (methods::CREATE_ORG, serde_json::json!({"name": "Elsewhere"})),
+        (methods::SELECT_ORG, serde_json::json!({"organizationId": "elsewhere"})),
+    ];
+    let refuses_all = || async {
+        for (method, params) in &refused {
+            match rpc.call(method, params.clone()).await {
+                Err(RpcError::Capability(code)) => assert_eq!(code, zeron_engine::auth::SCAFFOLD_UNSUPPORTED, "{method}"),
+                other => panic!("{method}: {other:?}"),
+            }
+        }
+    };
+    // Signed out (its retained credential not yet verified)…
+    refuses_all().await;
+    assert_eq!(server.calls(), (0, 0), "a refusal asks nobody anything");
+    // …and signed in.
+    assert_eq!(auth.access_token().await.unwrap(), "sc_rc_old");
+    assert!(auth.state().is_signed_in());
+    refuses_all().await;
+    assert!(auth.create_org("Elsewhere").await.is_err() && auth.select_org("elsewhere").await.is_err());
+    assert_eq!(rpc.call(methods::LIST_ORGS, serde_json::json!({})).await.unwrap(), serde_json::json!({"orgs": []}));
+    assert_eq!(server.calls(), (1, 1));
+    assert!(lock(&server.state.paths).iter().all(|path| path.ends_with("/auth/session")), "nothing but verification");
+    assert!(auth.state().is_signed_in(), "a refusal signs nobody out");
+
+    // Upstream's modes answer `AccessToken` as they always have.
+    let other = tempfile::tempdir().unwrap();
+    let mut dev = AuthConfig::new("http://127.0.0.1:9", other.path());
+    dev.allow_dev_auth = true;
+    dev.dev_user_id = "dev-user".into();
+    let dev_rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(Auth::new(dev))));
+    assert_eq!(dev_rpc.call(methods::ACCESS_TOKEN, serde_json::json!({})).await.unwrap()["token"], "dev-user");
+}
+
+/// Crew's release feed is private (crates/update `crew`): the app on this
+/// computer borrows the sign-in for its update checks (`UpdateAccessToken`),
+/// only for the Edge this engine syncs with, never a sandbox host's grant,
+/// and never over the relay or to an agent.
+#[tokio::test]
+async fn the_sign_in_is_lent_for_update_checks_against_its_own_edge_alone() {
+    use zeron_sync::scaffold_auth::DeviceConfig;
+    let server = ManagedServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth = server.auth(dir.path());
+    let rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(auth.clone())));
+    let ask = |edge: String| rpc.call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({ "edgeUrl": edge }));
+    for elsewhere in ["https://edge.example", "http://127.0.0.1:9", ""] {
+        assert!(matches!(ask(elsewhere.into()).await, Err(RpcError::Failed(_))), "{elsewhere}");
+    }
+    assert_eq!(server.calls(), (0, 0), "a refusal asks nobody anything");
+    assert_eq!(ask(server.origin.clone()).await.unwrap(), "sc_rc_old");
+    assert_eq!(ask(format!("{}/", server.origin)).await.unwrap(), "sc_rc_old");
+    // (Over a transport only a capability error keeps its kind.)
+    let missing = rpc.call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({})).await.unwrap_err();
+    assert!(missing.to_string().contains("edgeUrl"), "{missing}");
+    assert!(zeron_rpc::local_only(methods::UPDATE_ACCESS_TOKEN));
+    assert!(!zeron_rpc::agent_allowed(methods::UPDATE_ACCESS_TOKEN));
+
+    // A sandbox host's grant isn't lent, for any Edge (and nothing is asked).
+    let host = tempfile::tempdir().unwrap();
+    let mut config = AuthConfig::new(&server.origin, host.path());
+    config.scaffold = Some(server.scaffold());
+    config.device = Some(DeviceConfig {
+        join_grant: format!("cg1.{}.grant", "0123456789abcdef0123456789abcdef"),
+        device_id: "device-e9".into(),
+        session_id: "session".into(),
+        deployment_id: "deployment".into(),
+        sandbox_id: "sandbox".into(),
+        lifecycle_epoch: 9,
+    });
+    let host_rpc = zeron_rpc::memory_client(Arc::new(zeron_engine::rpc::AuthRpc::new(Auth::new(config))));
+    let refused = host_rpc
+        .call(methods::UPDATE_ACCESS_TOKEN, serde_json::json!({ "edgeUrl": server.origin }))
+        .await;
+    assert!(matches!(refused, Err(RpcError::Failed(_))), "{refused:?}");
+    assert_eq!(server.device_calls(), 0);
+}
+
+async fn consumers(auth: &Auth) -> Vec<Result<String, TokenError>> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(20));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let auth = auth.clone();
+        let barrier = barrier.clone();
+        tasks.spawn(async move { barrier.wait().await; TokenSource::token(&auth).await });
+    }
+    let mut results = Vec::new();
+    while let Some(result) = tasks.join_next().await { results.push(result.unwrap()); }
+    results
+}
+
+async fn replace_credential(auth: &Auth) {
+    let authorize = reqwest::Url::parse(&auth.start_sign_in().await.unwrap()).unwrap();
+    let state = authorize.query_pairs().find(|(key, _)| key == "state").unwrap().1.into_owned();
+    auth.complete_sign_in(&format!("{state}.test-code")).await.unwrap();
 }
 
 #[tokio::test]
 async fn managed_startup_outage_defers_the_same_synced_profile_until_background_recovery() {
     let server = ManagedServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let config = EngineConfig {
-        data_dir: dir.path().to_path_buf(), edge_url: server.origin.clone(), edge_token: None,
-        ipc_port: 0, default_harness: HarnessId::Mock, org_id: None, workos_client_id: None,
-        scaffold: Some(ScaffoldConfig::new(&server.origin, &server.origin, "canary")),
-        device: None, managed_inference: false, device_bootstrap_file: None,
-    };
+    let config = engine_config(dir.path(), &server.origin, Some(server.scaffold()));
     let original = server.auth(dir.path());
     original.access_token().await.unwrap();
     let historical = Engine::resolve_profile(&config, &original, WorkspaceScope::Synced).unwrap().unwrap();
-    let core = EngineCore::assemble_with_profile(historical.clone(), Arc::new(default_registry()), HarnessId::Mock, None).unwrap();
+    // No harnesses: nothing here may reach beyond the loopback authority.
+    let core = EngineCore::assemble_with_profile(historical.clone(), Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
     core.workspace.create_chat("retained-chat", None, Some(&core.device_id), None, None).unwrap();
     core.doc_host.open("retained-chat").unwrap()
         .write_user_message("retained-message", "Existing synced history", 1).unwrap();
@@ -681,7 +929,7 @@ async fn managed_startup_outage_defers_the_same_synced_profile_until_background_
     assert!(auth.verified_scaffold_session().is_none());
     assert!(Engine::resolve_profile(&config, &auth, scope).unwrap().is_none());
     let unverified_tokens = auth.for_profile_tokens();
-    assert!(matches!(zeron_rpc::TokenSource::token(unverified_tokens.as_ref()).await, Err(TokenError::TemporarilyUnavailable(_))),
+    assert!(matches!(TokenSource::token(unverified_tokens.as_ref()).await, Err(TokenError::TemporarilyUnavailable(_))),
         "verification outages deny a bearer without claiming the retained credential was revoked");
     assert!(!dir.path().join("local-profile.json").exists());
     assert!(!dir.path().join("profiles/local").exists());
@@ -700,12 +948,12 @@ async fn managed_startup_outage_defers_the_same_synced_profile_until_background_
     }).await.expect("background verification activates the deferred workspace without restart");
     refresh_loop.abort();
     assert!(!auth.pending_scaffold_verification());
-    assert_eq!(zeron_rpc::TokenSource::token(unverified_tokens.as_ref()).await, Err(TokenError::SignedOut),
+    assert_eq!(TokenSource::token(unverified_tokens.as_ref()).await, Err(TokenError::SignedOut),
         "a token source captured without verified identity cannot adopt the recovered profile");
     let recovered = Engine::resolve_profile(&config, &auth, scope).unwrap().unwrap();
     assert_eq!(recovered, historical);
     assert_eq!(Engine::initial_workspace_scope(&auth), scope);
-    let core = EngineCore::assemble_with_profile(recovered, Arc::new(default_registry()), HarnessId::Mock, None).unwrap();
+    let core = EngineCore::assemble_with_profile(recovered, Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
     assert!(core.workspace.chat("retained-chat").unwrap().is_some());
     let entries = core.doc_host.open("retained-chat").unwrap().doc().read_entries().unwrap();
     assert_eq!(entries.len(), 1);
@@ -729,25 +977,6 @@ async fn managed_startup_outage_defers_the_same_synced_profile_until_background_
     assert!(Engine::resolve_profile(&config, &signed_out, WorkspaceScope::Local).unwrap().is_some());
 }
 
-async fn consumers(auth: &Auth) -> Vec<Result<zeron_proto::AccessToken, TokenError>> {
-    let barrier = Arc::new(tokio::sync::Barrier::new(20));
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..20 {
-        let auth = auth.clone();
-        let barrier = barrier.clone();
-        tasks.spawn(async move { barrier.wait().await; zeron_rpc::TokenSource::token(&auth).await });
-    }
-    let mut results = Vec::new();
-    while let Some(result) = tasks.join_next().await { results.push(result.unwrap()); }
-    results
-}
-
-async fn replace_credential(auth: &Auth) {
-    let authorize = reqwest::Url::parse(&auth.start_sign_in().await.unwrap()).unwrap();
-    let state = authorize.query_pairs().find(|(key, _)| key == "state").unwrap().1.into_owned();
-    auth.complete_sign_in(&format!("{state}.test-code")).await.unwrap();
-}
-
 #[tokio::test]
 async fn managed_consumers_idle_past_sixty_seconds_do_not_reverify_with_refresh_loop() {
     let server = ManagedServer::start().await;
@@ -755,13 +984,13 @@ async fn managed_consumers_idle_past_sixty_seconds_do_not_reverify_with_refresh_
     let auth = server.auth(dir.path());
     assert_eq!(auth.state(), AuthState::SignedOut);
     assert!(auth.verified_profile_key().is_none());
-    assert!(consumers(&auth).await.iter().all(|result| matches!(result, Ok(token) if token.value == "sc_rc_old")));
+    assert!(consumers(&auth).await.iter().all(|result| result.as_deref() == Ok("sc_rc_old")));
     let bound = auth.for_profile_tokens();
-    let credential = zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap();
-    for _ in 0..20 { assert_eq!(zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap(), credential); }
+    let credential = TokenSource::token(bound.as_ref()).await.unwrap();
+    for _ in 0..20 { assert_eq!(TokenSource::token(bound.as_ref()).await.unwrap(), credential); }
     assert_eq!(server.calls(), (1, 1));
     let state_changes = auth.watch_state();
-    let token_changes = zeron_rpc::TokenSource::subscribe(bound.as_ref()).unwrap();
+    let token_changes = TokenSource::subscribe(bound.as_ref()).unwrap();
     let identity = auth.state();
     let refresh_loop = auth.spawn_refresh_loop();
     tokio::task::yield_now().await;
@@ -778,119 +1007,44 @@ async fn managed_consumers_idle_past_sixty_seconds_do_not_reverify_with_refresh_
 }
 
 #[tokio::test]
-async fn managed_concurrent_rejections_revalidate_once_and_ignore_stale_generations() {
+async fn managed_429_shares_retry_after_and_resumes_after_cooldown() {
     let server = ManagedServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let auth = server.auth(dir.path());
-    let old = auth.credential().await.unwrap();
-    let bound = auth.for_profile_tokens();
-    let changes = zeron_rpc::TokenSource::subscribe(bound.as_ref()).unwrap();
-    zeron_rpc::TokenSource::invalidate(bound.as_ref(), old.generation);
-    assert_ne!(*changes.borrow(), old.generation, "rejection immediately fences the old lease");
-    let barrier = Arc::new(tokio::sync::Barrier::new(20));
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..20 {
-        let bound = bound.clone();
-        let barrier = barrier.clone();
-        let generation = old.generation;
-        tasks.spawn(async move {
-            barrier.wait().await;
-            zeron_rpc::TokenSource::invalidate(bound.as_ref(), generation);
-            zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap()
-        });
-    }
-    let mut leases = Vec::new();
-    while let Some(result) = tasks.join_next().await { leases.push(result.unwrap()); }
-    let fresh = auth.credential().await.unwrap();
-    assert_eq!(fresh.value, old.value);
-    assert_ne!(fresh.generation, old.generation);
-    assert!(leases.iter().all(|lease| lease == &fresh));
-    assert_eq!(server.calls(), (2, 2));
-    auth.invalidate(old.generation);
-    assert_eq!(auth.credential().await.unwrap(), fresh);
-    assert_eq!(server.calls(), (2, 2), "late rejection cannot invalidate the fresh lease");
-}
-
-#[tokio::test]
-async fn managed_verification_timeout_preserves_signed_identity_profile_and_session() {
-    let server = ManagedServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let auth = server.auth(dir.path());
-    let credential = auth.credential().await.unwrap();
-    let identity = auth.state();
-    let profile = auth.verified_profile_key().unwrap();
-    let session = std::fs::read(dir.path().join("scaffold-session.json")).unwrap();
-    let bound = auth.for_profile_tokens();
-    server.state.hold.store(true, Ordering::SeqCst);
-    auth.invalidate(credential.generation);
-    let pending = tokio::spawn({ let bound = bound.clone(); async move { zeron_rpc::TokenSource::token(bound.as_ref()).await } });
-    server.state.entered.notified().await;
-    elapse(Duration::from_secs(16)).await;
-    let error = pending.await.unwrap().unwrap_err();
-    assert!(matches!(&error, TokenError::TemporarilyUnavailable(reason) if reason.contains("timeout")));
-    assert_eq!(auth.state(), identity);
-    assert_eq!(auth.verified_profile_key().as_deref(), Some(profile.as_str()));
-    assert_eq!(std::fs::read(dir.path().join("scaffold-session.json")).unwrap(), session);
-    assert_eq!(zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap_err(), error);
+    server.state.control_status.store(429, Ordering::SeqCst);
+    *lock(&server.state.retry_after) = "30".into();
+    let results = consumers(&auth).await;
+    assert!(matches!(&results[0], Err(TokenError::TemporarilyUnavailable(_))));
+    assert!(results.iter().all(|result| result == &results[0]));
+    assert_eq!(server.calls(), (1, 0));
+    assert!(dir.path().join("scaffold-session.json").exists());
+    assert!(!auth.state().is_signed_in());
+    server.state.control_status.store(200, Ordering::SeqCst);
+    auth.retry_refresh(); // connectivity hints must not defeat Retry-After
+    elapse(Duration::from_secs(20)).await;
+    assert_eq!(TokenSource::token(&auth).await, results[0]);
+    assert_eq!(server.calls(), (1, 0));
+    elapse(Duration::from_secs(11)).await;
+    assert!(consumers(&auth).await.iter().all(Result::is_ok));
     assert_eq!(server.calls(), (2, 1));
-    server.state.release.notify_one();
-    elapse(Duration::from_secs(6)).await;
-    assert_eq!(zeron_rpc::TokenSource::token(bound.as_ref()).await.unwrap().value, credential.value);
-    assert_eq!(auth.verified_profile_key().as_deref(), Some(profile.as_str()));
-    assert_eq!(server.calls(), (3, 2));
+    assert!(auth.state().is_signed_in());
 }
 
-#[tokio::test]
-async fn managed_429_and_503_share_retry_after_and_resume_after_cooldown() {
-    for edge_failure in [false, true] {
-        let server = ManagedServer::start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let auth = server.auth(dir.path());
-        // One case starts unverified; the other explicitly rejects cached success.
-        if edge_failure {
-            let credential = auth.credential().await.unwrap();
-            auth.invalidate(credential.generation);
-            server.state.edge_status.store(503, Ordering::SeqCst);
-            *server.state.retry_after.lock() = (chrono::Utc::now() + chrono::TimeDelta::seconds(30)).to_rfc2822();
-        } else {
-            server.state.control_status.store(429, Ordering::SeqCst);
-            *server.state.retry_after.lock() = "30".into();
-        }
-        let results = consumers(&auth).await;
-        assert!(matches!(&results[0], Err(TokenError::TemporarilyUnavailable(_))));
-        assert!(results.iter().all(|result| result == &results[0]));
-        let calls = if edge_failure { (2, 2) } else { (1, 0) };
-        assert_eq!(server.calls(), calls);
-        assert!(dir.path().join("scaffold-session.json").exists());
-        assert_eq!(auth.state().is_signed_in(), edge_failure);
-        server.state.control_status.store(200, Ordering::SeqCst);
-        server.state.edge_status.store(200, Ordering::SeqCst);
-        auth.retry_refresh(); // connectivity hints must not defeat Retry-After
-        elapse(Duration::from_secs(20)).await;
-        assert_eq!(auth.credential().await, results[0]);
-        assert_eq!(server.calls(), calls);
-        elapse(Duration::from_secs(11)).await;
-        assert!(consumers(&auth).await.iter().all(Result::is_ok));
-        assert_eq!(server.calls(), (calls.0 + 1, calls.1 + 1));
-        assert!(auth.state().is_signed_in());
-    }
-}
-
+/// Crew's case first verifies, then rejects that lease (the deferred fence)
+/// to start a second verification; here the first one is held instead.
 #[tokio::test]
 async fn managed_signout_fences_inflight_success_and_failure() {
     for status in [200, 429, 503] {
         let server = ManagedServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let auth = server.auth(dir.path());
-        let credential = auth.credential().await.unwrap();
-        auth.invalidate(credential.generation);
         server.state.control_status.store(status, Ordering::SeqCst);
         server.state.hold.store(true, Ordering::SeqCst);
         let pending = tokio::spawn({ let auth = auth.clone(); async move { auth.access_token().await } });
         server.state.entered.notified().await;
         auth.sign_out();
         server.state.release.notify_one();
-        assert_eq!(pending.await.unwrap(), Err(TokenError::SignedOut));
+        assert_eq!(pending.await.unwrap(), Err(TokenError::SignedOut), "{status}");
         assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
         assert_eq!(auth.state(), AuthState::SignedOut);
         assert!(auth.loaded_scaffold_session());
@@ -904,17 +1058,16 @@ async fn managed_signout_fences_inflight_success_and_failure() {
     }
 }
 
+/// As Crew's, less the rejection fence: a held verification's late success,
+/// rejection or cooldown never lands on the credential that replaced it.
 #[tokio::test]
 async fn managed_replacement_fences_old_success_rejection_and_cooldown() {
     for status in [200, 401, 503] {
         for user in ["original", "replacement"] {
             let server = ManagedServer::start().await;
-            *server.state.replacement_user.lock() = user;
+            *lock(&server.state.replacement_user) = user;
             let dir = tempfile::tempdir().unwrap();
             let auth = server.auth(dir.path());
-            let credential = auth.credential().await.unwrap();
-            let bound = auth.for_profile_tokens();
-            auth.invalidate(credential.generation);
             server.state.control_status.store(status, Ordering::SeqCst);
             server.state.hold.store(true, Ordering::SeqCst);
             let pending = auth.access_token();
@@ -930,16 +1083,8 @@ async fn managed_replacement_fences_old_success_rejection_and_cooldown() {
             let _ = auth.access_token().await;
             server.state.control_status.store(200, Ordering::SeqCst);
             replace_credential(&auth).await;
-            assert!(matches!(pending.await, Err(TokenError::TemporarilyUnavailable(_))));
+            assert!(matches!(pending.await, Err(TokenError::TemporarilyUnavailable(_))), "{status} {user}");
             assert_eq!(auth.user_id().as_deref(), Some(user));
-            let fresh = auth.credential().await.unwrap();
-            let calls = server.calls();
-            zeron_rpc::TokenSource::invalidate(bound.as_ref(), credential.generation);
-            assert_eq!(auth.credential().await.unwrap(), fresh);
-            assert_eq!(server.calls(), calls, "the old profile's rejection cannot affect its replacement");
-            let result = zeron_rpc::TokenSource::token(bound.as_ref()).await;
-            if user == "original" { assert_eq!(result.unwrap().value, "sc_rc_new"); }
-            else { assert_eq!(result, Err(TokenError::SignedOut)); }
             elapse(Duration::from_secs(60)).await;
             assert_eq!(auth.access_token().await.unwrap(), "sc_rc_new");
             assert!(dir.path().join("scaffold-session.json").exists());
@@ -967,17 +1112,16 @@ async fn managed_explicit_rejection_clears_cached_authority() {
         let server = ManagedServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let auth = server.auth(dir.path());
-        let credential = auth.credential().await.unwrap();
-        let bound = auth.for_profile_tokens();
-        auth.invalidate(credential.generation);
         if edge_failure { server.state.edge_status.store(403, Ordering::SeqCst); }
         else { server.state.control_status.store(401, Ordering::SeqCst); }
         assert!(consumers(&auth).await.iter().all(|result| *result == Err(TokenError::SignedOut)));
         let calls = server.calls();
         server.state.control_status.store(200, Ordering::SeqCst);
         server.state.edge_status.store(200, Ordering::SeqCst);
-        assert_eq!(zeron_rpc::TokenSource::token(bound.as_ref()).await, Err(TokenError::SignedOut));
-        assert_eq!(server.calls(), calls);
+        let bound = auth.for_profile_tokens();
+        assert_eq!(TokenSource::token(bound.as_ref()).await, Err(TokenError::SignedOut));
+        assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
+        assert_eq!(server.calls(), calls, "a rejected credential is never asked about again");
         assert_eq!(auth.state(), AuthState::SignedOut);
         assert!(auth.verified_scope().is_none());
         assert!(!dir.path().join("scaffold-session.json").exists());
@@ -994,7 +1138,7 @@ async fn managed_headerless_failures_share_local_backoff() {
         let failures = consumers(&auth).await;
         assert!(matches!(&failures[0], Err(TokenError::TemporarilyUnavailable(_))));
         assert!(failures.iter().all(|failure| failure == &failures[0]));
-        assert_eq!(auth.credential().await, failures[0]);
+        assert_eq!(TokenSource::token(&auth).await, failures[0]);
         assert_eq!(server.calls(), (1, 0));
         server.state.control_status.store(200, Ordering::SeqCst);
         elapse(Duration::from_secs(6)).await;
@@ -1009,7 +1153,7 @@ async fn managed_replacement_clears_previous_retry_window() {
     let dir = tempfile::tempdir().unwrap();
     let auth = server.auth(dir.path());
     server.state.control_status.store(429, Ordering::SeqCst);
-    *server.state.retry_after.lock() = "600".into();
+    *lock(&server.state.retry_after) = "600".into();
     assert!(matches!(auth.access_token().await, Err(TokenError::TemporarilyUnavailable(_))));
     server.state.control_status.store(200, Ordering::SeqCst);
     replace_credential(&auth).await;
@@ -1026,40 +1170,37 @@ async fn device_expiry_slack_coalesces_concurrent_renewal() {
     server.state.device_ttl_ms.store(32_000, Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let auth = server.device_auth(dir.path()).await;
-    let initial = auth.credential().await.unwrap();
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 1, "do not renew before the thirty-second slack");
+    let initial = auth.access_token().await.unwrap();
+    assert_eq!(server.device_calls(), 1, "do not renew before the thirty-second slack");
     let renew_at = auth.device_grant_authority().unwrap().expires_at - 30_000;
     server.state.device_ttl_ms.store(3_600_000, Ordering::SeqCst);
     let remaining = renew_at.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(remaining.max(1_000) + 20)).await;
     let leases = consumers(&auth).await;
-    let renewed = auth.credential().await.unwrap();
-    assert_ne!(initial.value, renewed.value);
-    assert_ne!(initial.generation, renewed.generation);
+    let renewed = auth.access_token().await.unwrap();
+    assert_ne!(initial, renewed);
     assert!(leases.iter().all(|result| result.as_ref() == Ok(&renewed)));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
-    auth.invalidate(initial.generation);
-    assert_eq!(auth.credential().await.unwrap(), renewed);
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.device_calls(), 2);
 }
 
+/// As Crew's, less the rejection fence's part.
 #[tokio::test]
 async fn device_expired_token_is_not_served_after_failure_and_retry_after_prevents_amplification() {
     let server = ManagedServer::start().await;
     server.state.device_ttl_ms.store(2_000, Ordering::SeqCst);
     let dir = tempfile::tempdir().unwrap();
     let auth = server.device_auth(dir.path()).await;
-    let initial = auth.credential().await.unwrap();
+    auth.access_token().await.unwrap();
     let expires_at = auth.device_grant_authority().unwrap().expires_at;
     let identity = auth.state();
     let profile = auth.verified_profile_key().unwrap();
     let persisted = std::fs::read(dir.path().join("scaffold-device-session.json")).unwrap();
     server.state.control_status.store(503, Ordering::SeqCst);
-    *server.state.retry_after.lock() = "30".into();
+    *lock(&server.state.retry_after) = "30".into();
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let failures = consumers(&auth).await;
     assert!(failures.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.device_calls(), 2);
     let refresh_loop = auth.spawn_refresh_loop();
     let remaining = expires_at.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(remaining + 20)).await;
@@ -1067,7 +1208,7 @@ async fn device_expired_token_is_not_served_after_failure_and_retry_after_preven
     auth.retry_refresh();
     zeron_sync::wake::notify_online();
     assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2, "expired consumers and connectivity hints share Retry-After");
+    assert_eq!(server.device_calls(), 2, "expired consumers and connectivity hints share Retry-After");
     assert_eq!(auth.state(), identity);
     assert_eq!(auth.verified_profile_key().as_deref(), Some(profile.as_str()));
     assert_eq!(std::fs::read(dir.path().join("scaffold-device-session.json")).unwrap(), persisted);
@@ -1075,26 +1216,14 @@ async fn device_expired_token_is_not_served_after_failure_and_retry_after_preven
     server.state.device_ttl_ms.store(3_600_000, Ordering::SeqCst);
     elapse(Duration::from_secs(6)).await;
     assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2, "server Retry-After exceeds the five-second exponential-backoff cap");
-    // A late 401 for the still-current lease fences it but must not erase the
-    // server's authoritative retry window. Repeated feedback is then stale.
-    auth.invalidate(initial.generation);
-    for _ in 0..20 { auth.invalidate(initial.generation); }
-    auth.retry_refresh();
-    zeron_sync::wake::notify_online();
-    assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2, "current rejection, stale feedback, and online hints cannot bypass Retry-After");
+    assert_eq!(server.device_calls(), 2, "server Retry-After exceeds the five-second exponential-backoff cap");
     elapse(Duration::from_secs(14)).await;
     assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.device_calls(), 2);
     elapse(Duration::from_secs(11)).await;
     assert!(consumers(&auth).await.iter().all(Result::is_ok));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(server.device_calls(), 3);
     assert!(auth.device_grant_authority().is_some());
-    let fresh = auth.credential().await.unwrap();
-    auth.invalidate(initial.generation);
-    assert_eq!(auth.credential().await.unwrap(), fresh);
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 3);
     refresh_loop.abort();
 }
 
@@ -1109,82 +1238,63 @@ async fn device_headerless_failures_share_bounded_backoff() {
     for (attempt, delay) in [1, 2, 4, 5, 5].into_iter().enumerate() {
         assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
         let calls = attempt + 2;
-        assert_eq!(server.state.device_calls.load(Ordering::SeqCst), calls);
+        assert_eq!(server.device_calls(), calls);
         elapse(Duration::from_millis(delay * 1_000 - 100)).await;
         assert!(consumers(&auth).await.iter().all(|result| matches!(result, Err(TokenError::TemporarilyUnavailable(_)))));
-        assert_eq!(server.state.device_calls.load(Ordering::SeqCst), calls);
+        assert_eq!(server.device_calls(), calls);
         elapse(Duration::from_millis(400)).await; // Cross the deadline including up to 255ms jitter.
     }
     server.state.control_status.store(200, Ordering::SeqCst);
     server.state.device_ttl_ms.store(3_600_000, Ordering::SeqCst);
     assert!(consumers(&auth).await.iter().all(Result::is_ok));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 7);
+    assert_eq!(server.device_calls(), 7);
 }
 
 #[tokio::test]
 async fn device_short_unchanged_reply_does_not_spin_foreground_or_background_refresh() {
     let server = ManagedServer::start().await;
-    *server.state.fixed_device_expiry.lock() = Some(chrono::Utc::now().timestamp_millis() + 20_000);
+    *lock(&server.state.fixed_device_expiry) = Some(chrono::Utc::now().timestamp_millis() + 20_000);
     let dir = tempfile::tempdir().unwrap();
     let auth = server.device_auth(dir.path()).await;
-    let initial = auth.credential().await.unwrap();
+    let initial = auth.access_token().await.unwrap();
     let expiry = auth.device_grant_authority().unwrap().expires_at;
     let refresh_loop = auth.spawn_refresh_loop();
     assert!(consumers(&auth).await.iter().all(|result| result.as_ref() == Ok(&initial)));
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.device_calls(), 1);
     tokio::time::sleep(Duration::from_millis(1_000)).await;
-    assert!(consumers(&auth).await.iter().all(|result| matches!(result, Ok(token) if token.value == initial.value)));
+    assert!(consumers(&auth).await.iter().all(|result| result.as_ref() == Ok(&initial)));
     assert_eq!(auth.device_grant_authority().unwrap().expires_at, expiry);
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.device_calls(), 2);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(consumers(&auth).await.iter().all(Result::is_ok));
-    assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2, "unchanged near-expiry replies must not trigger an immediate retry loop");
+    assert_eq!(server.device_calls(), 2, "unchanged near-expiry replies must not trigger an immediate retry loop");
     refresh_loop.abort();
 }
 
+/// Crew's case also rejects the earlier lease mid-rotation (the deferred
+/// fence); the sign-out half stands as it is.
 #[tokio::test]
-async fn device_inflight_rotation_survives_rejection_but_never_signout() {
-    for sign_out in [false, true] {
-        let server = ManagedServer::start().await;
-        server.state.device_ttl_ms.store(20_000, Ordering::SeqCst);
-        let dir = tempfile::tempdir().unwrap();
-        let auth = server.device_auth(dir.path()).await;
-        let initial = auth.credential().await.unwrap();
-        let path = dir.path().join("scaffold-device-session.json");
-        server.state.device_ttl_ms.store(3_600_000, Ordering::SeqCst);
-        server.state.hold.store(true, Ordering::SeqCst);
-        // Reach ordinary near-expiry renewal without invalidating the first lease.
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
-        let pending = tokio::spawn({ let auth = auth.clone(); async move { auth.credential().await } });
-        tokio::time::timeout(Duration::from_secs(3), server.state.entered.notified()).await.unwrap();
-        assert_eq!(server.state.device_bearers.lock().as_slice(), &[initial.value.clone()]);
-        if sign_out { auth.sign_out(); }
-        else { auth.invalidate(initial.generation); }
-        server.state.release.notify_one();
-        let late = pending.await.unwrap();
-        if sign_out {
-            assert!(matches!(late, Err(TokenError::SignedOut)));
-            assert!(matches!(auth.credential().await, Err(TokenError::SignedOut)));
-            assert_eq!(auth.state(), AuthState::SignedOut);
-            assert!(auth.device_grant_authority().is_none());
-            assert!(!std::fs::read_to_string(&path).unwrap().contains("cs1."), "late rotation must not overwrite the signout tombstone");
-            assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 2);
-        } else {
-            assert!(matches!(late, Err(TokenError::TemporarilyUnavailable(_))));
-            let rotated = "cs1.0123456789abcdef0123456789abcdef.rotation-2";
-            let persisted = std::fs::read_to_string(&path).unwrap();
-            assert!(persisted.contains(rotated), "server-rotated credentials must survive rejection of the earlier lease");
-            assert!(!persisted.contains(&initial.value));
-            let fresh = auth.credential().await.unwrap();
-            assert_eq!(fresh.value, "cs1.0123456789abcdef0123456789abcdef.rotation-3");
-            assert_ne!(fresh.generation, initial.generation);
-            assert_eq!(server.state.device_bearers.lock().as_slice(), &[initial.value.clone(), rotated.to_owned()]);
-            assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 3);
-            auth.invalidate(initial.generation);
-            assert_eq!(auth.credential().await.unwrap(), fresh);
-            assert_eq!(server.state.device_calls.load(Ordering::SeqCst), 3);
-            assert!(std::fs::read_to_string(&path).unwrap().contains(&fresh.value));
-        }
-    }
+async fn device_inflight_rotation_never_survives_signout() {
+    let server = ManagedServer::start().await;
+    server.state.device_ttl_ms.store(20_000, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let auth = server.device_auth(dir.path()).await;
+    let initial = auth.access_token().await.unwrap();
+    let path = dir.path().join("scaffold-device-session.json");
+    server.state.device_ttl_ms.store(3_600_000, Ordering::SeqCst);
+    server.state.hold.store(true, Ordering::SeqCst);
+    // Reach ordinary near-expiry renewal without invalidating the first lease.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let pending = tokio::spawn({ let auth = auth.clone(); async move { auth.access_token().await } });
+    tokio::time::timeout(Duration::from_secs(3), server.state.entered.notified()).await.unwrap();
+    assert_eq!(lock(&server.state.device_bearers).as_slice(), std::slice::from_ref(&initial));
+    auth.sign_out();
+    server.state.release.notify_one();
+    assert!(matches!(pending.await.unwrap(), Err(TokenError::SignedOut)));
+    assert!(matches!(auth.access_token().await, Err(TokenError::SignedOut)));
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert!(auth.device_grant_authority().is_none());
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("cs1."), "late rotation must not overwrite the signout tombstone");
+    assert_eq!(server.device_calls(), 2);
 }

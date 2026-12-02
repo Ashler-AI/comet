@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Board</title>
+<style>
+/* Crew's look (apps/zgx/ui/ds/themes/zeron-dark.json; Paper "Crew Board — swarm panel"). */
+:root {
+  --bg: #121214; --base: #ffffff08; --raised: #ffffff0f; --hover: #ffffff0d; --field: #00000038;
+  --border: #ffffff12; --border-strong: #ffffff2e;
+  --text: #ededef; --text2: rgba(237,237,239,.6); --text3: rgba(237,237,239,.42);
+  --accent: #9277b0; --accent-light: #b29fc8; --accent-deep: #725c8a;
+  --done: #34d399; --ask: #818cf8; --failed: #f87171; --warn: #facc15;
+  --button: #ececee; --button-text: #0b0b0c;
+  --ui: -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f7f7f8; --base: #0000000a; --raised: #0000000f; --hover: #0000000a; --field: #ffffff;
+    --border: #00000014; --border-strong: #0000002e;
+    --text: #1b1b1f; --text2: rgba(27,27,31,.62); --text3: rgba(27,27,31,.45);
+    --button: #1b1b1f; --button-text: #ffffff;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 13px/20px var(--ui); -webkit-font-smoothing: antialiased; }
+main { display: flex; flex-direction: column; gap: 16px; padding: 18px 18px 14px; min-height: 100vh; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+a { color: inherit; }
+.eyebrow { font: 11px/16px var(--mono); letter-spacing: .02em; color: var(--text3); }
+.title { font-size: 17px; line-height: 24px; font-weight: 650; letter-spacing: -.01em; margin: 0; overflow-wrap: anywhere; }
+.big { font-size: 20px; line-height: 26px; }
+.head { display: flex; flex-direction: column; gap: 10px; }
+.progress { display: flex; gap: 3px; height: 6px; }
+.progress span { border-radius: 3px; min-width: 6px; }
+.p-done { background: var(--done); } .p-work { background: var(--accent); } .p-wait { background: #ffffff1f; } .p-fail { background: var(--failed); } .p-cancel { background: #ffffff10; }
+.counts { font-size: 12.5px; line-height: 18px; color: var(--text2); }
+.counts b { color: var(--text); font-weight: 590; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { height: 24px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); display: inline-flex; align-items: center; font-size: 11.5px; color: var(--text2); white-space: nowrap; }
+.chip.strong { background: var(--raised); border-color: var(--border-strong); color: var(--text); }
+.acts { display: flex; gap: 14px; flex-wrap: wrap; }
+.act { font-size: 12px; line-height: 16px; font-weight: 510; color: var(--text2); }
+.act:hover, .act.on { color: var(--text); }
+.act.danger { color: #fca5a5; }
+.compose { display: flex; flex-direction: column; gap: 8px; }
+textarea, input { width: 100%; min-width: 0; font: 12.5px/18px var(--ui); color: var(--text); background: var(--field); border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; resize: vertical; }
+textarea:focus, input:focus { outline: none; border-color: var(--border-strong); }
+.row-end { display: flex; gap: 6px; align-items: center; }
+.row-end .grow { flex: 1; min-width: 0; }
+.btn { height: 30px; padding: 0 12px; border-radius: 7px; background: var(--button); color: var(--button-text); font-size: 12.5px; font-weight: 590; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; text-decoration: none; }
+.btn.quiet { background: var(--raised); color: var(--text); font-weight: 510; }
+.btn:disabled { opacity: .5; cursor: default; }
+.err { font-size: 12px; color: #fca5a5; }
+.ask { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 10px; background: #818cf812; border: 1px solid #818cf84d; }
+.ask .who { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; font-weight: 590; color: #c7d2fe; }
+.ask .who .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ask .q { font-size: 13.5px; line-height: 20px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ask input { height: 30px; }
+.summary { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border-radius: 10px; background: var(--base); border: 1px solid var(--border); }
+.summary .t { font-size: 13.5px; line-height: 21px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.label { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 16px; font-weight: 590; color: var(--text2); }
+.label .grow { flex: 1; }
+.time { font: 11px/16px var(--mono); color: var(--text3); }
+.trouble { display: flex; gap: 10px; padding: 12px 14px; border-radius: 10px; background: #facc1512; border: 1px solid #facc1540; }
+.trouble .t { font-weight: 590; color: #fde68a; }
+.trouble .d { font-size: 12.5px; line-height: 19px; color: var(--text2); }
+.group { display: flex; align-items: baseline; gap: 6px; padding: 10px 8px 4px; font-size: 11.5px; line-height: 16px; font-weight: 590; color: var(--text2); }
+.group.failed { color: #fca5a5; }
+.tasks { display: flex; flex-direction: column; gap: 4px; }
+.task { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border-radius: 7px; text-align: left; width: 100%; }
+.task:hover { background: var(--hover); }
+.task.failed { background: #f871710f; }
+.task .g { width: 14px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; }
+.task .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; }
+.task .nm { font-weight: 510; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task .ln { font-size: 12px; line-height: 18px; color: var(--text2); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.task.muted .nm { color: var(--text2); }
+.task.muted .ln { color: var(--text3); }
+.task .meta { width: 52px; flex: none; text-align: right; font: 11px/20px var(--mono); color: var(--text3); }
+.task .open { width: 16px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; color: var(--text2); text-decoration: none; }
+.t code, .p code, .ln code { font: 12px/18px var(--mono); background: var(--base); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+.t b, .p b { font-weight: 650; }
+.pr { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 5px; background: #34d3991a; border: 1px solid #34d39940; font: 11px/16px var(--mono); color: #a7f3d0; text-decoration: none; }
+.dots { width: 8px; height: 12px; display: grid; grid-template-columns: 3px 3px; grid-auto-rows: 3px; gap: 1.5px; }
+.dots i { width: 3px; height: 3px; border-radius: 50%; display: block; animation: spin .75s linear infinite; }
+.dots i:nth-child(1), .dots i:nth-child(2) { background: var(--accent-light); }
+.dots i:nth-child(3), .dots i:nth-child(4) { background: var(--accent); }
+.dots i:nth-child(5), .dots i:nth-child(6) { background: var(--accent-deep); }
+.dots i:nth-child(1) { animation-delay: 0s; } .dots i:nth-child(2) { animation-delay: -.125s; } .dots i:nth-child(4) { animation-delay: -.25s; }
+.dots i:nth-child(6) { animation-delay: -.375s; } .dots i:nth-child(5) { animation-delay: -.5s; } .dots i:nth-child(3) { animation-delay: -.625s; }
+@keyframes spin { 0% { opacity: 1; } 45% { opacity: .1; } 92% { opacity: .1; } 100% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: block; }
+.dot.q { background: var(--ask); } .dot.failed { background: var(--failed); } .dot.waiting { border: 1.2px solid var(--text3); } .dot.cancelled { background: var(--text3); opacity: .5; }
+.back { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; font-size: 12px; color: var(--text2); }
+.back .grow { flex: 1; }
+.section { display: flex; flex-direction: column; gap: 6px; }
+.section .h { font-size: 11.5px; line-height: 16px; font-weight: 590; color: var(--text2); }
+.section .p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.section .p.quiet { color: var(--text2); }
+.thread { display: flex; gap: 10px; }
+.thread .bar { width: 2px; border-radius: 1px; background: var(--ask); flex: none; }
+.thread.you .bar { background: var(--border-strong); }
+.kv { display: flex; gap: 12px; font-size: 12px; line-height: 18px; }
+.kv .k { width: 72px; flex: none; color: var(--text3); }
+.kv .v { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.kv .v.mono { font: 11px/18px var(--mono); color: var(--text2); }
+.foot { margin-top: auto; display: flex; gap: 8px; align-items: center; padding: 10px 8px 0; border-top: 1px solid var(--border); font-size: 11px; line-height: 16px; color: var(--text3); }
+.foot .path { flex: 1; min-width: 0; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty { display: flex; flex-direction: column; gap: 12px; padding: 40px 18px; }
+.mark { display: flex; flex-direction: column; gap: 4px; width: 44px; padding-bottom: 6px; }
+.mark span { height: 5px; border-radius: 3px; display: block; }
+.quote { padding: 10px 12px; border-radius: 8px; background: var(--base); border: 1px solid var(--border); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main id="app"><div class="time">Loading the board…</div></main>
+<script>
+"use strict";
+(() => {
+  const app = document.getElementById("app");
+  let board = null;
+  let open = { note: false, add: false };
+  let busy = false;
+  let failure = "";
+  // What's typed, kept across redraws.
+  const drafts = { note: "", title: "", body: "", answers: {} };
+  const keep = (node, key, sub) => {
+    node.value = sub ? (drafts[key][sub] || "") : drafts[key];
+    node.addEventListener("input", () => { if (sub) drafts[key][sub] = node.value; else drafts[key] = node.value; });
+    return node;
+  };
+
+  // -- building blocks: every text an agent wrote goes in as text, never as markup.
+  function el(tag, attrs, ...kids) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? "" : String(value));
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid === undefined || kid === null || kid === false) continue;
+      node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return node;
+  }
+  const svg = (markup) => { const t = document.createElement("template"); t.innerHTML = markup; return t.content.firstChild; };
+  const CHECK = '<svg width="11" height="11" viewBox="0 0 11 11" fill="none"><path d="M2 5.8L4.4 8.2L9 3" stroke="#34D399" stroke-opacity=".9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const OUT = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3 7L7.5 2.5M4 2.5H7.5V6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const BACK = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M7.5 2.5L4 6L7.5 9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const WARN = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M6 1.5L11 10.5H1L6 1.5Z" stroke="#FACC15" stroke-width="1.2" stroke-linejoin="round"/><path d="M6 5V7.2" stroke="#FACC15" stroke-width="1.2" stroke-linecap="round"/><circle cx="6" cy="8.8" r=".7" fill="#FACC15"/></svg>';
+  const dots = () => el("span", { class: "dots" }, el("i"), el("i"), el("i"), el("i"), el("i"), el("i"));
+
+  // -- the board's words.
+  const isOpen = (t) => t.status === "blocked" || t.status === "ready" || t.status === "claimed";
+  const label = (t) => (t.shortTitle && t.shortTitle.trim()) || t.title || t.id;
+  const asked = (t) => (board.asks || []).some((a) => a.taskId === t.id);
+  function state(t) {
+    if (t.status === "claimed") return asked(t) ? "asking" : (t.worker && t.worker.status === "starting" ? "starting" : "working");
+    return { blocked: "waiting", ready: "queued", done: "done", failed: "failed", cancelled: "cancelled" }[t.status] || "unknown";
+  }
+  function glyph(t) {
+    const s = state(t);
+    if (s === "working" || s === "starting") return dots();
+    if (s === "done") return svg(CHECK);
+    if (s === "asking") return el("span", { class: "dot q" });
+    if (s === "failed") return el("span", { class: "dot failed" });
+    if (s === "cancelled") return el("span", { class: "dot cancelled" });
+    return el("span", { class: "dot waiting" });
+  }
+  const ms = (iso) => { const n = Date.parse(iso || ""); return Number.isFinite(n) ? n : null; };
+  const clock = (iso) => { const n = ms(iso); return n === null ? "" : new Date(n).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
+  function span(fromMs, toMs) {
+    if (fromMs === null) return "";
+    const minutes = Math.max(0, Math.round(((toMs ?? Date.now()) - fromMs) / 60000));
+    if (minutes < 60) return `${minutes}m`;
+    const hours = Math.floor(minutes / 60);
+    return hours < 48 ? `${hours}h ${minutes % 60}m` : `${Math.floor(hours / 24)}d`;
+  }
+  function taskTime(t) {
+    if (t.status === "blocked" || t.status === "ready") return "—";
+    const from = ms(t.worker && t.worker.startedAt) ?? ms(t.createdAt);
+    return span(from, ms(t.completedAt) ?? ms(t.worker && t.worker.finishedAt));
+  }
+  function chatLink(t) {
+    const crew = t.worker && t.worker.crew;
+    return crew && crew.sessionId && board.linkScheme ? `${board.linkScheme}://notification/${encodeURIComponent(crew.sessionId)}` : null;
+  }
+  const firstLine = (text) => (text || "").trim().split(/\n/)[0];
+  // A row's line in words alone (a row is a button: no links in it).
+  const plain = (text) => text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1").replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/`([^`\n]+)`/g, "$1");
+  function line(t) {
+    const s = state(t);
+    if (s === "asking") return "Waiting on an answer";
+    if (s === "waiting" && (t.dependsOn || []).length) return `After ${t.dependsOn.map((id) => { const d = byId(id); return d ? label(d) : id; }).join(", ")}`;
+    if (s === "queued") return "Waiting for a free agent";
+    if (s === "starting") return "Its session is starting";
+    if (t.status === "done" || t.status === "failed" || t.status === "cancelled") return firstLine(t.result) || (t.status === "cancelled" ? "Cancelled" : "");
+    return firstLine(t.progress) || "Working";
+  }
+  const byId = (id) => (board.tasks || []).find((t) => t.id === id);
+  const summary = () => [...(board.messages || [])].reverse().find((m) => m.kind === "summary");
+  function prettyModel(model) {
+    if (!model) return null;
+    const id = String(model).split("/").pop();
+    const named = id.match(/^claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)$/);
+    return named ? `${named[1][0].toUpperCase()}${named[1].slice(1)} ${named[2]}.${named[3]}` : id;
+  }
+  const harnessName = { "claude-code": "Claude Code", codex: "Codex", omp: "OMP", antigravity: "Antigravity" };
+
+  // Text as the Board writes it (Slack-flavoured markdown), built as nodes,
+  // never markup: **bold**, `code`, [words](link) and bare web links (http
+  // and https only); a pull request's link as a chip.
+  function anchor(url, words) {
+    const pr = url.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
+    return pr && !words ? el("a", { class: "pr", href: url, target: "_blank", rel: "noopener noreferrer" }, `#${pr[1]}`)
+                        : el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, words || url);
+  }
+  function linked(text) {
+    const out = [];
+    const re = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?:\/\/[^\s<>()\]]+)/g;
+    let at = 0, m;
+    const s = text || "";
+    while ((m = re.exec(s))) {
+      let end = m.index + m[0].length;
+      if (m.index > at) out.push(s.slice(at, m.index));
+      if (m[1] !== undefined) out.push(anchor(m[2], m[1]));
+      else if (m[3] !== undefined) out.push(el("b", {}, m[3]));
+      else if (m[4] !== undefined) out.push(el("code", {}, m[4]));
+      else {
+        const url = m[5].replace(/[.,;:]+$/, "");
+        end = m.index + url.length;
+        out.push(anchor(url));
+      }
+      at = end;
+      re.lastIndex = end;
+    }
+    if (at < s.length) out.push(s.slice(at));
+    return out;
+  }
+
+  // -- acts.
+  const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`).replace(/[^A-Za-z0-9_-]/g, "");
+  async function act(action, payload) {
+    if (busy) return false;
+    busy = true; failure = ""; render();
+    try {
+      const response = await fetch(action, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const answer = await response.json().catch(() => ({ ok: false, error: `${response.status}` }));
+      if (!answer.ok) { failure = answer.error || "That didn't go through."; return false; }
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      return true;
+    } catch (error) {
+      failure = "Crew didn't answer; is it still running?";
+      return false;
+    } finally {
+      busy = false; render(true);
+    }
+  }
+  async function say(text) {
+    const words = (text || "").trim();
+    if (!words) return false;
+    return act("say", { text: words, requestId: newId() });
+  }
+
+  // -- views.
+  function counts() {
+    const c = (board.thread && board.thread.counts) || {};
+    const k = (key) => Number(c[key] || 0);
+    const total = k("blocked") + k("ready") + k("claimed") + k("done") + k("failed") + k("cancelled");
+    return { blocked: k("blocked"), ready: k("ready"), claimed: k("claimed"), done: k("done"), failed: k("failed"), cancelled: k("cancelled"), total };
+  }
+  function header() {
+    const c = counts();
+    const going = c.blocked + c.ready + c.claimed > 0;
+    const started = ms(board.thread && board.thread.createdAt);
+    const finished = Math.max(0, ...(board.tasks || []).map((t) => ms(t.completedAt) || 0));
+    const eyebrow = going
+      ? `BOARD · ${clock(board.thread && board.thread.createdAt)} · ${span(started)}`
+      : `BOARD · DONE IN ${span(started, finished || null)}`;
+    const seg = (n, cls) => n > 0 ? el("span", { class: cls, style: `flex:${n}` }) : null;
+    const parts = [];
+    if (c.claimed) parts.push(`${c.claimed} working`);
+    if (c.ready) parts.push(`${c.ready} queued`);
+    if (c.blocked) parts.push(`${c.blocked} waiting`);
+    if (c.failed) parts.push(`${c.failed} failed`);
+    if (c.cancelled) parts.push(`${c.cancelled} cancelled`);
+    const latest = [...(board.tasks || [])].reverse().find((t) => t.settings && Object.keys(t.settings).length);
+    const s = (latest && latest.settings) || {};
+    const model = [prettyModel(s.model), s.effort ? s.effort[0].toUpperCase() + s.effort.slice(1) : null].filter(Boolean).join(" · ");
+    const chips = el("div", { class: "chips" },
+      el("span", { class: "chip strong" }, `${(board.thread && board.thread.agents) || 3} agents`),
+      model ? el("span", { class: "chip" }, model) : null,
+      s.harness ? el("span", { class: "chip" }, harnessName[s.harness] || s.harness) : null,
+      el("span", { class: "chip" }, Number(s.swarm || 0) > 0 ? `Splits up to ${s.swarm}` : "Works alone"));
+    const acts = el("div", { class: "acts" },
+      el("button", { class: `act${open.note ? " on" : ""}`, onclick: () => { open.note = !open.note; open.add = false; render(); } }, "Note to every agent"),
+      el("button", { class: `act${open.add ? " on" : ""}`, onclick: () => { open.add = !open.add; open.note = false; render(); } }, "Add a task"),
+      c.blocked + c.ready + c.claimed > 0
+        ? el("button", { class: "act danger", onclick: async () => { if (confirm("Cancel every open task on this board?")) await act("cancel", {}); } }, "Cancel round")
+        : null);
+    return el("div", { class: "head" },
+      el("div", { class: "eyebrow" }, eyebrow),
+      el("h1", { class: "title" }, (board.thread && board.thread.title) || "Board"),
+      el("div", { class: "progress" }, seg(c.done, "p-done"), seg(c.claimed, "p-work"), seg(c.ready + c.blocked, "p-wait"), seg(c.failed, "p-fail"), seg(c.cancelled, "p-cancel")),
+      el("div", { class: "counts" }, el("b", {}, `${c.done} of ${c.total} done`), parts.length ? ` · ${parts.join(" · ")}` : ""),
+      chips, acts, composers());
+  }
+  function composers() {
+    if (open.note) {
+      const box = keep(el("textarea", { rows: 3, placeholder: "A note every agent reads between steps…" }), "note");
+      setTimeout(() => box.focus(), 0);
+      return el("div", { class: "compose" }, box, el("div", { class: "row-end" }, el("span", { class: "grow" }),
+        el("button", { class: "btn", disabled: busy, onclick: async () => { if (await say(box.value)) { drafts.note = ""; open.note = false; render(true); } } }, "Send to every agent")));
+    }
+    if (open.add) {
+      const title = keep(el("input", { placeholder: "Two to five words" }), "title");
+      const body = keep(el("textarea", { rows: 4, placeholder: "What the agent should do, where to look, and what done means." }), "body");
+      setTimeout(() => title.focus(), 0);
+      return el("div", { class: "compose" }, title, body, el("div", { class: "row-end" }, el("span", { class: "grow" }),
+        el("button", { class: "btn", disabled: busy, onclick: async () => {
+          if (!title.value.trim()) return;
+          if (await act("add", { title: title.value.trim(), body: body.value, requestId: newId() })) { drafts.title = ""; drafts.body = ""; open.add = false; render(true); }
+        } }, "Add to the board")));
+    }
+    return null;
+  }
+  function asks() {
+    return (board.asks || []).map((a) => {
+      const t = a.taskId ? byId(a.taskId) : null;
+      const answer = keep(el("input", { placeholder: "Answer every agent…" }), "answers", a.messageId);
+      const send = async () => { if (await say(answer.value)) { drafts.answers = {}; answer.value = ""; render(true); } };
+      answer.addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
+      return el("div", { class: "ask" },
+        el("div", { class: "who" }, el("span", { class: "dot q" }), el("span", { class: "t" }, `${t ? label(t) : "An agent"} asks`), el("span", { class: "time" }, clock(a.createdAt))),
+        el("div", { class: "q" }, a.text),
+        el("div", { class: "row-end" }, el("div", { class: "grow" }, answer), el("button", { class: "btn", disabled: busy, onclick: send }, "Send")));
+    });
+  }
+  function row(t) {
+    const link = chatLink(t);
+    const s = state(t);
+    return el("div", { class: `task${t.status === "failed" ? " failed" : ""}${s === "waiting" || s === "queued" || s === "cancelled" ? " muted" : ""}` },
+      el("span", { class: "g" }, glyph(t)),
+      el("button", { class: "body", onclick: () => { location.hash = `#/task/${t.id}`; } },
+        el("span", { class: "nm" }, label(t)), el("span", { class: "ln" }, plain(line(t)))),
+      el("span", { class: "meta" }, t.attempts > 1 && isOpen(t) ? `try ${t.attempts}` : taskTime(t)),
+      link ? el("a", { class: "open", href: link, title: "Open its chat in Crew" }, svg(OUT)) : el("span", { class: "open" }));
+  }
+  function groups() {
+    const all = board.tasks || [];
+    const of = (pred) => all.filter(pred);
+    const sets = [
+      ["Working", of((t) => t.status === "claimed"), ""],
+      ["Queued", of((t) => t.status === "ready"), ""],
+      ["Waiting", of((t) => t.status === "blocked"), ""],
+      ["Failed", of((t) => t.status === "failed"), "failed"],
+      ["Done", of((t) => t.status === "done").reverse(), ""],
+      ["Cancelled", of((t) => t.status === "cancelled"), ""],
+    ];
+    return el("div", { class: "tasks" }, sets.filter(([, list]) => list.length).map(([name, list, cls]) => [
+      el("div", { class: `group ${cls}` }, name, el("span", { class: "time" }, String(list.length))), list.map(row)]));
+  }
+  function trouble() {
+    if (!board.error) return null;
+    const read = board.syncedAt ? ` at ${new Date(board.syncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+    return el("div", { class: "trouble" }, el("span", {}, svg(WARN)),
+      el("div", {}, el("div", { class: "t" }, "Crew can't reach the Board"),
+        el("div", { class: "d" }, `Its agents keep working on Scaffold. This page shows what it had${read} and catches up as soon as the Board answers.`),
+        el("div", { class: "time" }, board.error)));
+  }
+  function foot(file) {
+    // (How fresh the board is matters while it runs; a finished one is final.)
+    const c = counts();
+    const running = c.blocked + c.ready + c.claimed > 0 || (board.asks || []).length > 0;
+    const ago = running && board.syncedAt ? Math.max(0, Math.round((Date.now() - board.syncedAt) / 1000)) : null;
+    return el("div", { class: "foot" }, el("span", { class: "path" }, board.folder ? `${board.folder}/${file}` : file),
+      ago === null ? null : el("span", {}, ago < 60 ? `read ${ago} s ago` : `read ${Math.round(ago / 60)} min ago`));
+  }
+  function list() {
+    const c = counts();
+    const done = c.total > 0 && c.blocked + c.ready + c.claimed === 0;
+    const sum = summary();
+    return [trouble(), header(), failure ? el("div", { class: "err" }, failure) : null, asks(),
+      done && sum ? el("div", { class: "summary" }, el("div", { class: "label" }, el("span", { class: "grow" }, "Summary"), el("span", { class: "time" }, clock(sum.createdAt))), el("div", { class: "t" }, linked(sum.text))) : null,
+      groups(), foot("BOARD.md")];
+  }
+  function empty() {
+    return [trouble(), el("div", { class: "empty" },
+      el("div", { class: "mark" }, el("span", { style: "background:#34d39966;width:100%" }), el("span", { style: "background:#9277b099;width:70%" }), el("span", { style: "background:#ffffff1f;width:45%" })),
+      el("h1", { class: "title" }, "No board yet"),
+      el("div", { class: "counts" }, "Ask this chat to split work across agents, and the round shows up here as it runs. For example:"),
+      el("div", { class: "quote" }, "Use the Board: one agent per failing test in apps/web, Opus, four at a time."),
+      el("div", { class: "time" }, "Each agent runs in its own Scaffold session, as you. The board is kept in this chat's folder."))];
+  }
+  function detail(id) {
+    const t = byId(id);
+    if (!t) { location.hash = ""; return list(); }
+    const c = counts();
+    const link = chatLink(t);
+    const s = state(t);
+    const asksOf = (board.messages || []).filter((m) => m.kind === "ask" && m.taskId === t.id);
+    const firstAsk = asksOf.length ? asksOf[0].seq : null;
+    const answers = firstAsk === null ? [] : (board.messages || []).filter((m) => m.kind === "human" && m.seq > firstAsk);
+    const said = [...asksOf.map((m) => ["ask", m]), ...answers.map((m) => ["you", m])].sort((a, b) => a[1].seq - b[1].seq);
+    const settings = t.settings || {};
+    const runs = [harnessName[settings.harness] || settings.harness, prettyModel(settings.model), settings.effort ? settings.effort[0].toUpperCase() + settings.effort.slice(1) : null].filter(Boolean).join(" · ");
+    return [trouble(),
+      el("button", { class: "back", onclick: () => { location.hash = ""; } }, svg(BACK), el("span", { class: "grow" }, "Board"), el("span", { class: "time" }, `${c.done} of ${c.total} done`)),
+      el("div", { class: "head" },
+        el("h1", { class: "title big" }, label(t)),
+        el("div", { class: "counts", style: "display:flex;align-items:center;gap:8px" }, el("span", { class: "g", style: "display:flex" }, glyph(t)),
+          el("span", {}, el("b", {}, s[0].toUpperCase() + s.slice(1)), ` · attempt ${Math.max(1, t.attempts || 0)} of ${t.maxAttempts || 3}`, taskTime(t) !== "—" ? ` · ${taskTime(t)}` : "")),
+        el("div", { class: "row-end", style: "padding-top:6px" },
+          link ? el("a", { class: "btn", href: link }, "Open its chat", svg(OUT)) : null,
+          el("span", { class: "grow" }),
+          isOpen(t) ? el("button", { class: "act danger", onclick: async () => { if (confirm(`Cancel "${label(t)}"?`)) await act("cancel", { taskIds: [t.id] }); } }, "Cancel task") : null)),
+      failure ? el("div", { class: "err" }, failure) : null,
+      said.length ? el("div", { class: "section" }, el("div", { class: "h" }, "Its question"),
+        said.map(([who, m]) => el("div", { class: `thread${who === "you" ? " you" : ""}` }, el("span", { class: "bar" }),
+          el("div", { class: "section" }, el("div", { class: "p" }, m.text), el("div", { class: "time" }, who === "you" ? `you, to every agent · ${clock(m.createdAt)}` : clock(m.createdAt)))))) : null,
+      isOpen(t) && t.progress ? el("div", { class: "section" }, el("div", { class: "h" }, "Latest line"), el("div", { class: "p" }, t.progress)) : null,
+      !isOpen(t) && t.result ? el("div", { class: "section" }, el("div", { class: "h" }, t.status === "failed" ? "Why it failed" : "Result"), el("div", { class: "p" }, linked(t.result))) : null,
+      el("div", { class: "section" }, el("div", { class: "h" }, "Instructions"), el("div", { class: "p quiet" }, t.body || "(none)")),
+      el("div", { class: "section", style: "padding-top:12px;border-top:1px solid var(--border);gap:8px" }, el("div", { class: "h" }, "Agent"),
+        runs ? el("div", { class: "kv" }, el("span", { class: "k" }, "Runs on"), el("span", { class: "v" }, runs)) : null,
+        el("div", { class: "kv" }, el("span", { class: "k" }, "As"), el("span", { class: "v" }, "you: your accounts and GitHub")),
+        t.worker && t.worker.sessionId ? el("div", { class: "kv" }, el("span", { class: "k" }, "Session"),
+          t.worker.sessionUrl ? el("a", { class: "v mono", href: t.worker.sessionUrl, target: "_blank", rel: "noopener noreferrer" }, t.worker.sessionId) : el("span", { class: "v mono" }, t.worker.sessionId)) : null,
+        t.worker && t.worker.crew ? el("div", { class: "kv" }, el("span", { class: "k" }, "Chat"), el("span", { class: "v mono" }, t.worker.crew.sessionId)) : null),
+      foot(`tasks/${t.id}.md`)];
+  }
+  function render(force) {
+    if (!board) return;
+    const focused = document.activeElement;
+    const typing = focused && (focused.tagName === "TEXTAREA" || focused.tagName === "INPUT") && focused.value;
+    if (typing && !force) return; // never pull words out from under someone typing; leaving the field redraws
+    const route = location.hash.match(/^#\/task\/(bt_[A-Za-z0-9]+)$/);
+    const view = !(board.tasks || []).length ? empty() : route ? detail(route[1]) : list();
+    app.replaceChildren(...view.flat(3).filter(Boolean));
+    document.title = board.thread && board.thread.title ? `Board · ${board.thread.title}` : "Board";
+  }
+
+  // -- following the board: its events, else a read now and then.
+  let polling = null;
+  function follow() {
+    const source = new EventSource("events");
+    source.onmessage = (e) => { try { board = JSON.parse(e.data); render(); } catch (_) {} };
+    source.onerror = () => {
+      source.close();
+      if (!polling) polling = setInterval(read, 5000);
+      setTimeout(() => { clearInterval(polling); polling = null; follow(); }, 30000);
+    };
+  }
+  async function read() {
+    try { const r = await fetch("state", { cache: "no-store" }); if (r.ok) { board = await r.json(); render(); } } catch (_) {}
+  }
+  window.addEventListener("hashchange", () => render(true));
+  document.addEventListener("focusout", () => setTimeout(render, 0));
+  setInterval(render, 30000);
+  read().then(follow);
+})();
+</script>
+</body>
+</html>

@@ -158,10 +158,13 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     }
 }
 fn rich_text(label: &str) -> (String, String) {

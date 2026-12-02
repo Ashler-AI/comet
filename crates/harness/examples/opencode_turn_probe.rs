@@ -53,10 +53,13 @@ async fn main() {
         auto_approve: !answer_yes,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         resume: None,
         worktree: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut harness = OpencodeHarness::new();
     if let Some(exe) = exe {
@@ -65,29 +68,32 @@ async fn main() {
     let mut stream = harness
         .run(
             request,
-            RunControls { context: None, realtime: None, execution_lease: None,
-            request_input: Box::new(move |questions| {
-                assert!(
-                    answer_yes,
-                    "set OPENCODE_PROBE_ANSWER_YES to answer permission prompts"
-                );
-                let answers = questions
-                    .into_iter()
-                    .map(|question| {
-                        eprintln!("PERMISSION Yes (once): {}", question.question);
-                        zeron_proto::UserInputAnswer {
-                            question_id: question.id,
-                            labels: vec!["Yes".into()],
-                        }
-                    })
-                    .collect();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(answers);
-                rx
-            }),
-            steering,
-            interrupt: interrupt.clone(),
-            turn: Default::default(), },
+            RunControls {
+                realtime: None,
+                execution_lease: None,
+                request_input: Box::new(move |questions| {
+                    assert!(
+                        answer_yes,
+                        "set OPENCODE_PROBE_ANSWER_YES to answer permission prompts"
+                    );
+                    let answers = questions
+                        .into_iter()
+                        .map(|question| {
+                            eprintln!("PERMISSION Yes (once): {}", question.question);
+                            zeron_proto::UserInputAnswer {
+                                question_id: question.id,
+                                labels: vec!["Yes".into()],
+                            }
+                        })
+                        .collect();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(answers);
+                    rx
+                }),
+                steering,
+                interrupt: interrupt.clone(),
+                turn: Default::default(),
+            },
         )
         .await
         .expect("run starts");

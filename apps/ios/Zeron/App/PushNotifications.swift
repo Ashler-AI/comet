@@ -22,30 +22,16 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private var currentClient: () -> CoreClient?
-    private var accountGeneration: UInt64 = 0
-    private(set) var pendingRegistration: Task<Void, Never>?
+    private weak var app: AppModel?
     private var token: String?
-    private struct Target: Sendable {
-        let chatId: String
-        let userId: String
-        let projectScope: String
-        let deploymentId: String?
-    }
-    /// Retain identity with cold-start taps; never reinterpret a tap after account switch.
-    private var pendingTarget: Target?
+    /// A tapped notification's chat, until the app can show it.
+    private var pendingChat: String?
     /// Opens a chat once the shell is up (set by the scene).
     var openChat: ((String) -> Bool)?
 
-    private let defaults: UserDefaults
+    private let defaults = UserDefaults.standard
     private static let enabledKey = "notifications.enabled"
     private static let askedKey = "notifications.asked"
-
-    init(defaults: UserDefaults = .standard, currentClient: @escaping () -> CoreClient? = { nil }) {
-        self.defaults = defaults
-        self.currentClient = currentClient
-        super.init()
-    }
 
     // MARK: Choices
 
@@ -55,7 +41,7 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         get { defaults.object(forKey: Self.enabledKey) as? Bool ?? true }
         set {
             defaults.set(newValue, forKey: Self.enabledKey)
-            sync()
+            Task { await self.sync() }
         }
     }
 
@@ -63,7 +49,7 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func set(_ kind: Kind, _ on: Bool) {
         defaults.set(on, forKey: "notifications.\(kind.rawValue)")
-        sync()
+        Task { await self.sync() }
     }
 
     private var prefs: PushPrefs { PushPrefs(done: isOn(.done), input: isOn(.input), failed: isOn(.failed)) }
@@ -72,18 +58,15 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// At launch: route taps; once signed in, keep the edge's registration fresh.
     func install(app: AppModel) {
-        currentClient = { [weak app] in app?.client }
+        self.app = app
         UNUserNotificationCenter.current().delegate = self
     }
 
-    /// Refresh on sign-in, foreground and network recovery if already allowed.
+    /// Signed in (or launched signed in): re-register if already allowed.
     /// Tokens can change between launches; the edge keeps the latest.
     func signedIn() {
-        guard let client = currentClient(), !client.isDemo() else { return }
-        let generation = accountGeneration
         Task {
             let settings = await UNUserNotificationCenter.current().notificationSettings()
-            guard generation == accountGeneration, currentClient() === client else { return }
             if Self.allowed(settings.authorizationStatus) {
                 UIApplication.shared.registerForRemoteNotifications()
             }
@@ -93,30 +76,22 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// The first time a session is started from this phone: the moment the
     /// ask makes sense ("tell me when it's done").
     func askAfterFirstSession() {
-        guard let client = currentClient(), !client.isDemo(), enabled, !defaults.bool(forKey: Self.askedKey) else { return }
+        guard app?.isDemo == false, enabled, !defaults.bool(forKey: Self.askedKey) else { return }
         defaults.set(true, forKey: Self.askedKey)
-        let generation = accountGeneration
-        Task {
-            guard generation == accountGeneration, currentClient() === client else { return }
-            _ = await self.requestPermission()
-        }
+        Task { _ = await self.requestPermission() }
     }
 
     /// Ask the system (once; later it's the Settings app's call).
     @discardableResult
     func requestPermission() async -> Bool {
-        guard let client = currentClient() else { return false }
-        let generation = accountGeneration
         let center = UNUserNotificationCenter.current()
         let status = await center.notificationSettings().authorizationStatus
-        guard generation == accountGeneration, currentClient() === client else { return false }
         let granted: Bool
         if status == .notDetermined {
             granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         } else {
             granted = Self.allowed(status)
         }
-        guard generation == accountGeneration, currentClient() === client else { return false }
         if granted { UIApplication.shared.registerForRemoteNotifications() }
         return granted
     }
@@ -131,18 +106,8 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// Signing out: this phone stops getting the account's notifications.
     func signingOut(client: CoreClient?) {
-        accountGeneration &+= 1
         token = nil
-        pendingTarget = nil
-        if let client {
-            let previous = pendingRegistration
-            pendingRegistration = Task {
-                // An in-flight upsert must finish before this account's removal.
-                await previous?.value
-                do { try await client.unregisterPushTarget() }
-                catch { NSLog("push target removal failed: \(error)") }
-            }
-        }
+        if let client { Task.detached { try? await client.unregisterPushTarget() } }
         UIApplication.shared.unregisterForRemoteNotifications()
     }
 
@@ -150,7 +115,7 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     func didRegister(deviceToken: Data) {
         token = deviceToken.map { String(format: "%02x", $0) }.joined()
-        sync()
+        Task { await sync() }
     }
 
     func didFailToRegister(_ error: Error) {
@@ -158,24 +123,16 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Tell the edge what this phone wants now (or that it wants nothing).
-    private func sync() {
-        guard let client = currentClient(), !client.isDemo() else { return }
-        let generation = accountGeneration
-        let previous = pendingRegistration
-        pendingRegistration = Task {
-            await previous?.value
-            guard generation == accountGeneration, currentClient() === client else { return }
-            // Read choices after waiting: an older queued refresh cannot restore
-            // stale preferences, and sign-out invalidates every queued upsert.
-            do {
-                if enabled, let token {
-                    try await client.registerPushTarget(token: token, environment: Self.apnsEnvironment, prefs: prefs)
-                } else if !enabled {
-                    try await client.unregisterPushTarget()
-                }
-            } catch {
-                NSLog("push target sync failed: \(error)")
+    private func sync() async {
+        guard let client = app?.client, app?.isDemo == false else { return }
+        do {
+            if enabled, let token {
+                try await client.registerPushTarget(token: token, environment: Self.apnsEnvironment, prefs: prefs)
+            } else if !enabled {
+                try await client.unregisterPushTarget()
             }
+        } catch {
+            NSLog("push target sync failed: \(error)")
         }
     }
 
@@ -215,40 +172,23 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let info = response.notification.request.content.userInfo
-        let chatId = info["chatId"] as? String
-        let userId = info["userId"] as? String
-        let projectScope = info["projectScope"] as? String
-        let deploymentId = info["deploymentId"] as? String
-        let malformedDeployment = info["deploymentId"] != nil && deploymentId == nil
+        let chatId = response.notification.request.content.userInfo["chatId"] as? String
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                if let chatId, !chatId.isEmpty, let userId, let projectScope, !malformedDeployment {
-                    self.open(Target(chatId: chatId, userId: userId, projectScope: projectScope, deploymentId: deploymentId))
-                }
+                if let chatId { self.open(chatId) }
             }
             completionHandler()
         }
     }
 
-    nonisolated static func matchesScope(userId: String, projectScope: String, deploymentId: String?,
-                                         currentUser: String, currentProject: String, currentDeployment: String?) -> Bool {
-        !userId.isEmpty && !projectScope.isEmpty && userId == currentUser && projectScope == currentProject
-            && (deploymentId == nil || deploymentId == currentDeployment)
-    }
-
-    private func open(_ target: Target) {
-        guard let client = currentClient() else { pendingTarget = target; return }
-        guard Self.matchesScope(userId: target.userId, projectScope: target.projectScope, deploymentId: target.deploymentId,
-                                currentUser: client.userId(), currentProject: client.orgId(), currentDeployment: Endpoints.deploymentId)
-        else { pendingTarget = nil; return }
-        if openChat?(target.chatId) != true { pendingTarget = target }
+    private func open(_ chatId: String) {
+        if openChat?(chatId) != true { pendingChat = chatId }
     }
 
     /// The shell is up: open a chat tapped before it was.
     func shellReady() {
-        guard let target = pendingTarget else { return }
-        pendingTarget = nil
-        open(target)
+        guard let chat = pendingChat else { return }
+        pendingChat = nil
+        _ = openChat?(chat)
     }
 }

@@ -25,7 +25,6 @@ enum Pending {
 
 struct Shared {
     pending: Mutex<HashMap<u64, Pending>>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl Shared {
@@ -49,12 +48,8 @@ pub struct RpcClient {
 
 /// Owned stream receiver whose drop immediately cancels the server task.
 pub struct RpcSubscription {
-    _request: RequestLifetime,
-    items: mpsc::Receiver<serde_json::Value>,
-}
-
-struct RequestLifetime {
     id: u64,
+    items: mpsc::Receiver<serde_json::Value>,
     out: mpsc::Sender<String>,
     shared: Arc<Shared>,
 }
@@ -65,7 +60,7 @@ impl RpcSubscription {
     }
 }
 
-impl Drop for RequestLifetime {
+impl Drop for RpcSubscription {
     fn drop(&mut self) {
         if self.shared.lock().remove(&self.id).is_none() {
             return;
@@ -82,9 +77,11 @@ impl Drop for RequestLifetime {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
             Err(mpsc::error::TrySendError::Full(frame)) => {
                 let out = self.out.clone();
-                self.shared.runtime.spawn(async move {
-                    let _ = out.send(frame).await;
-                });
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _ = out.send(frame).await;
+                    });
+                }
             }
         }
     }
@@ -95,7 +92,6 @@ impl RpcClient {
     pub fn new(out: mpsc::Sender<String>, mut inbound: mpsc::Receiver<String>) -> Self {
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
-            runtime: tokio::runtime::Handle::current(),
         });
         let reader_shared = shared.clone();
         let reader_out = out.clone();
@@ -148,6 +144,11 @@ impl RpcClient {
         }
     }
 
+    /// Calls awaiting a reply and streams still open on this client.
+    pub fn outstanding(&self) -> usize {
+        self.shared.lock().len()
+    }
+
     /// Why the connection failed (an oversized frame, a reset socket), once
     /// [`Self::closed`] resolved; `None` for a clean close.
     pub fn close_reason(&self) -> Option<String> {
@@ -183,31 +184,6 @@ impl RpcClient {
         rx.await.map_err(|_| RpcError::Closed)?
     }
 
-    /// Unary request whose pending server task is cancelled when this future is dropped.
-    /// Unlike `call`, use this only when abandoning the operation should cancel its work.
-    pub async fn call_scoped(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, RpcError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.shared.lock().insert(id, Pending::Call(tx));
-        let _request = RequestLifetime {
-            id,
-            out: self.out.clone(),
-            shared: self.shared.clone(),
-        };
-        self.send(ClientFrame {
-            id,
-            method: Some(method.into()),
-            params,
-            cancel: false,
-        })
-        .await?;
-        rx.await.map_err(|_| RpcError::Closed)?
-    }
-
     /// Typed unary request.
     pub async fn call_as<T: serde::de::DeserializeOwned>(
         &self,
@@ -216,15 +192,6 @@ impl RpcClient {
     ) -> Result<T, RpcError> {
         let value = self.call(method, params).await?;
         serde_json::from_value(value).map_err(|e| RpcError::BadParams(e.to_string()))
-    }
-
-    /// Borrow the local engine's current authentication for its release origin.
-    pub async fn update_access_token(&self, edge_url: &str) -> Result<String, RpcError> {
-        self.call_as(
-            crate::methods::UPDATE_ACCESS_TOKEN,
-            serde_json::json!({ "edgeUrl": edge_url }),
-        )
-        .await
     }
 
     /// Legacy streaming request. Cancellation on receiver drop is only detected
@@ -263,12 +230,10 @@ impl RpcClient {
         // Own cancellation before the send, including cancellation while the
         // outbound channel is backpressured.
         let subscription = RpcSubscription {
+            id,
             items: rx,
-            _request: RequestLifetime {
-                id,
-                out: self.out.clone(),
-                shared: self.shared.clone(),
-            },
+            out: self.out.clone(),
+            shared: self.shared.clone(),
         };
         self.send(ClientFrame {
             id,
@@ -300,12 +265,10 @@ impl RpcClient {
             },
         );
         let subscription = RpcSubscription {
+            id,
             items: items_rx,
-            _request: RequestLifetime {
-                id,
-                out: self.out.clone(),
-                shared: self.shared.clone(),
-            },
+            out: self.out.clone(),
+            shared: self.shared.clone(),
         };
         self.send(ClientFrame {
             id,
@@ -437,8 +400,27 @@ pub async fn connect_ipc(
     port: u16,
     data_dir: Option<&std::path::Path>,
 ) -> Result<RpcClient, RpcError> {
+    connect_ipc_with(port, data_dir, crate::ipc_auth::client_tokens(data_dir)).await
+}
+
+/// [`connect_ipc`] for an agent's `zeron mcp` server: with the agent-scoped
+/// token only — `$ZERON_IPC_TOKEN_FILE` (what the engine hands it), else
+/// `{data_dir}/ipc-token-agent` (a `zeron mcp` someone configured by hand).
+/// Never the app's full token, so whatever runs the server reaches only
+/// what its tools need ([`crate::agent_allowed`]).
+pub async fn connect_ipc_as_agent(
+    port: u16,
+    data_dir: Option<&std::path::Path>,
+) -> Result<RpcClient, RpcError> {
+    connect_ipc_with(port, data_dir, crate::ipc_auth::agent_client_tokens(data_dir)).await
+}
+
+async fn connect_ipc_with(
+    port: u16,
+    data_dir: Option<&std::path::Path>,
+    tokens: Vec<String>,
+) -> Result<RpcClient, RpcError> {
     let url = format!("ws://127.0.0.1:{port}");
-    let tokens = crate::ipc_auth::client_tokens(data_dir);
     if tokens.is_empty() {
         return connect_ws(&url, None).await;
     }
@@ -491,6 +473,13 @@ async fn dial(url: &str, token: Option<&str>) -> Result<RpcClient, DialError> {
         let value =
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| DialError::Malformed)?;
         request.headers_mut().insert(header::AUTHORIZATION, value);
+    }
+    // An agent's MCP server says which chat it serves, for the engine's
+    // record of who asked (claimed, never an authority).
+    if let Some(chat) = std::env::var("ZERON_CHAT_ID").ok().filter(|c| !c.is_empty())
+        && let Ok(value) = HeaderValue::from_str(&chat)
+    {
+        request.headers_mut().insert(crate::ipc_auth::CHAT_HEADER, value);
     }
     let (ws, _) = tokio::time::timeout(
         CONNECT_TIMEOUT,

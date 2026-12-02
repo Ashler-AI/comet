@@ -117,6 +117,7 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
         HarnessId::Opencode => &[".claude/skills", ".agents/skills", ".opencode/skills"],
         HarnessId::Grok => &[".agents/skills", ".claude/skills", ".grok/skills"],
         HarnessId::Hermes => &[".agents/skills"],
+        HarnessId::Fx => &[".agents/skills", ".claude/skills", ".fx/skills"],
         HarnessId::Pi => &[".agents/skills", ".pi/skills"],
         HarnessId::Omp => &[".agents/skills", ".omp/skills"],
         HarnessId::Devin => &[".agents/skills"],
@@ -124,6 +125,9 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
         HarnessId::Codex => &[".agents/skills", ".codex/skills"],
         HarnessId::Muse => &[".agents/skills", ".codex/skills", ".claude/skills"],
         HarnessId::Mock => &[],
+        // The cross-agent convention: what a registry agent loads of its own
+        // isn't known to Zeron.
+        HarnessId::Registry(_) => &[".agents/skills"],
     }
 }
 
@@ -144,13 +148,6 @@ fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>
             std::env::var_os("PI_CODING_AGENT_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".pi/agent"))
-                .join("skills"),
-            String::new(),
-        )),
-        HarnessId::Omp => roots.push((
-            std::env::var_os("PI_CODING_AGENT_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".omp/agent"))
                 .join("skills"),
             String::new(),
         )),

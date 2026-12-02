@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>aps-environment</key>
-	<string>$(CREW_APS_ENVIRONMENT)</string>
+	<string>development</string>
 </dict>
 </plist>

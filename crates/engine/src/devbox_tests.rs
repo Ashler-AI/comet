@@ -2,6 +2,15 @@ use super::*;
 
 const BOX: &str = "bx_23456789";
 
+/// A synced device row for a Boat devbox, with its binding beside it.
+fn remote_devbox(workspace: &crate::WorkspaceHost) -> Device {
+    let device: Device = serde_json::from_value(serde_json::json!({"id": "remote", "name": "Boat", "platform": "linux"})).unwrap();
+    workspace.upsert_device_row(&device);
+    let binding = DevboxBinding { provider: DeviceEnvironment::Boat, id: BOX.into() };
+    workspace.crew_set_device_devbox(&device.id, Some(&binding)).unwrap();
+    device
+}
+
 // Failure modes: a snapshotted/forked identity can control the wrong VM, an
 // unknown provider state is treated as recoverable, or a peer's readiness is
 // accepted without proving the registered execution identity.
@@ -9,11 +18,11 @@ const BOX: &str = "bx_23456789";
 fn host_binding_requires_current_native_identity() {
     assert_eq!(
         resolve_host_binding(true, false, Some(BOX), Some("boat"), Some(BOX)),
-        Ok(Some((DeviceEnvironment::Boat, BOX.into())))
+        Ok(Some(DevboxBinding { provider: DeviceEnvironment::Boat, id: BOX.into() }))
     );
     assert_eq!(
         resolve_host_binding(true, true, None, Some("namespace"), Some("abcdefgh23456")),
-        Ok(Some((DeviceEnvironment::Namespace, "abcdefgh23456".into())))
+        Ok(Some(DevboxBinding { provider: DeviceEnvironment::Namespace, id: "abcdefgh23456".into() }))
     );
     assert_eq!(
         resolve_host_binding(false, false, None, None, None),
@@ -79,9 +88,10 @@ fn ready_peer_must_match_exact_provider_device_and_synced_scope() {
         (DeviceEnvironment::Boat, BOX),
         (DeviceEnvironment::Namespace, "abcdefgh23456"),
     ] {
+        let binding = DevboxBinding { provider, id: id.into() };
         let ready = serde_json::json!({"deviceId":"peer", "devboxProvider":provider, "devboxId":id,
             "workspaceScope":"synced", "capabilities":["native"]});
-        assert!(verify_peer(&ready, "peer", provider, id).is_ok());
+        assert_eq!(verify_peer(&ready, "peer", &binding), Ok(vec!["native"]));
         for (field, value) in [
             ("deviceId", serde_json::json!("other")),
             ("devboxProvider", serde_json::Value::Null),
@@ -91,35 +101,30 @@ fn ready_peer_must_match_exact_provider_device_and_synced_scope() {
         ] {
             let mut wrong = ready.clone();
             wrong[field] = value;
-            assert!(verify_peer(&wrong, "peer", provider, id).is_err());
+            assert!(verify_peer(&wrong, "peer", &binding).is_err());
         }
     }
 }
 
-// Failure modes: only a staging controller can wake, so Crew and Crew Canary
-// controllers are refused; or a controller in a deployment the devbox skill
-// does not configure starts another deployment's engine on the machine.
+// Failure mode: the woken engine's row never matches what it says of itself,
+// because each side lists capabilities the other never does, so every wake
+// waits out its whole budget.
 #[test]
-fn controller_deployment_selects_the_host_channel() {
-    let scope = |project: &str, deployment: Option<&str>| -> zeron_proto::CollaborationScope {
-        serde_json::from_value(serde_json::json!({"projectId": project, "deploymentId": deployment})).unwrap()
-    };
-    for (project, deployment, channel) in [
-        ("ashler-production", None, HostChannel::Production),
-        // Production leaves its deployment to device bootstrap.
-        ("ashler-production", Some("ashler-production"), HostChannel::Production),
-        ("ashler-staging", Some("ashler-staging"), HostChannel::Staging),
-        ("crew-upstream-canary", Some("crew-upstream-canary"), HostChannel::Canary),
-    ] {
-        assert_eq!(HostChannel::for_controller(&scope(project, deployment)), Ok(channel), "{project} {deployment:?}");
-    }
-    for (project, deployment) in [
-        ("ashler-staging", None),
-        ("ashler-staging", Some("preview-deployment")),
-        ("crew-upstream-canary", None),
-        ("local-development", None),
-    ] {
-        assert!(HostChannel::for_controller(&scope(project, deployment)).is_err(), "{project} {deployment:?}");
+fn a_woken_peer_matches_its_row_on_the_capabilities_both_sides_list() {
+    let row = ["b", zeron_proto::CLOUD_SESSION_CAPABILITY, "a", zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY];
+    let info = ["a", zeron_proto::capabilities::DESKTOP_NOTIFICATIONS_V1, "b"];
+    assert_eq!(shared_capabilities(row), shared_capabilities(info));
+    assert_ne!(shared_capabilities(["a", "b"]), shared_capabilities(["a"]));
+}
+
+// Failure mode: a controller wakes a machine into another app's channel (Crew
+// Staging's engine shares this build's deployment), so the woken engine isn't
+// the one this desktop syncs with; or a build without a devbox channel starts one.
+#[test]
+fn the_build_selects_the_host_channel() {
+    assert_eq!(HostChannel::for_flavor(Some("zgx-canary")), Ok(HostChannel::ZgxCanary));
+    for flavor in [None, Some("zgx-dev"), Some("staging"), Some("")] {
+        assert!(HostChannel::for_flavor(flavor).is_err(), "{flavor:?}");
     }
 }
 
@@ -130,11 +135,7 @@ fn controller_deployment_selects_the_host_channel() {
 #[tokio::test]
 async fn host_start_runs_the_controller_channel_helper() {
     use std::os::unix::fs::PermissionsExt;
-    for (channel, name) in [
-        (HostChannel::Production, "production"),
-        (HostChannel::Staging, "staging"),
-        (HostChannel::Canary, "canary"),
-    ] {
+    for (channel, name) in [(HostChannel::ZgxCanary, "zgx-canary")] {
         for (provider, id) in [(DeviceEnvironment::Boat, BOX), (DeviceEnvironment::Namespace, "abcdefgh23456")] {
             let temp = tempfile::tempdir().unwrap();
             let helper = temp.path().join(".local/bin/crew-devbox-autostart");
@@ -276,14 +277,10 @@ async fn wake_deadline_includes_waiting_for_another_wake() {
     let links = LinkCache::new(zeron_rpc::LinkCacheConfig::new(
         "https://unused.invalid", Arc::new(zeron_rpc::StaticToken("unused".into())),
     ));
-    let device: Device = serde_json::from_value(serde_json::json!({
-        "id": "remote", "name": "Boat", "platform": "linux",
-        "devboxProvider": "boat", "devboxId": BOX,
-    })).unwrap();
-    core.workspace.upsert_device_row(&device);
+    let device = remote_devbox(&core.workspace);
     let _gate = GATE.lock().await;
     let authorize = || Ok(());
-    let operation = wake(&core.workspace, &links, &device.id, HostChannel::Staging, &authorize);
+    let operation = wake(&core.workspace, &links, &device.id, HostChannel::ZgxCanary, &authorize);
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => panic!("wake escaped its occupied gate: {result:?}"),
@@ -313,126 +310,19 @@ async fn queued_wake_rejects_a_changed_binding_before_provider_operations() {
     let links = LinkCache::new(zeron_rpc::LinkCacheConfig::new(
         "https://unused.invalid", Arc::new(zeron_rpc::StaticToken("unused".into())),
     ));
-    let mut device: Device = serde_json::from_value(serde_json::json!({
-        "id": "remote", "name": "Boat", "platform": "linux",
-        "devboxProvider": "boat", "devboxId": BOX,
-    })).unwrap();
-    core.workspace.upsert_device_row(&device);
+    let device = remote_devbox(&core.workspace);
     let gate = GATE.lock().await;
     let authorize = || Ok(());
-    let operation = wake(&core.workspace, &links, &device.id, HostChannel::Staging, &authorize);
+    let operation = wake(&core.workspace, &links, &device.id, HostChannel::ZgxCanary, &authorize);
     tokio::pin!(operation);
     assert!(futures::poll!(operation.as_mut()).is_pending());
     // Removing the binding also keeps the unfixed path provider-free.
-    device.devbox_id = None;
-    core.workspace.upsert_device_row(&device);
+    core.workspace.crew_set_device_devbox(&device.id, None).unwrap();
     drop(gate);
     assert!(matches!(operation.await, Err(error) if error.contains("binding changed")));
     core.sessions.shutdown().await;
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn queued_wake_rpc_rejects_sign_out_revocation_and_scope_change() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use zeron_rpc::{RpcService, TokenSource, methods};
-    use zeron_sync::scaffold_auth::{save_session, ScaffoldConfig, ScaffoldIdentity, ScaffoldSession, DEFAULT_OAUTH_SCOPES};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // A Canary controller must reach the wake gate like a staging one; only
-    // staging controllers could wake before.
-    for (project, outcome) in ["ashler-staging", "crew-upstream-canary"].into_iter()
-        .flat_map(|project| ["signed-out", "revoked", "scope-changed"].map(|outcome| (project, outcome)))
-    {
-        let temp = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let moved = Arc::new(AtomicBool::new(false));
-        let server = tokio::spawn({
-            let resource = origin.clone();
-            let moved = moved.clone();
-            async move {
-                loop {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut bytes = [0_u8; 8192];
-                    let size = stream.read(&mut bytes).await.unwrap();
-                    let request = String::from_utf8_lossy(&bytes[..size]);
-                    let body = if request.starts_with("GET /auth/session ") {
-                        serde_json::json!({"userId":"owner", "email":"owner@example.com",
-                            "projectScope":project, "deploymentId": if moved.load(Ordering::SeqCst) { "other-deployment" } else { project },
-                            "credential":"scaffold", "capabilities":["session.read"]})
-                    } else {
-                        assert!(request.starts_with("GET /api/code-sandboxes/auth/session "), "unexpected request: {request}");
-                        serde_json::json!({"ok":true, "resource":resource, "actor":{"sub":"owner", "auth":"iap"},
-                            "scopes":DEFAULT_OAUTH_SCOPES.split_whitespace().collect::<Vec<_>>()})
-                    }.to_string();
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                }
-            }
-        });
-        let auth_dir = temp.path().join("auth");
-        std::fs::create_dir_all(&auth_dir).unwrap();
-        save_session(&auth_dir.join("scaffold-session.json"), &ScaffoldSession {
-            access_token: "sc_rc_test".into(), resource: origin.clone(), edge_origin: origin.clone(), device: None,
-            identity: ScaffoldIdentity { user_id: "owner".into(), email: "owner@example.com".into(), name: None,
-                project_scope: project.into(), deployment_id: Some(project.into()), capabilities: vec!["session.read".into()] },
-        }).unwrap();
-        let mut config = crate::AuthConfig::new(&origin, &auth_dir);
-        config.scaffold = Some(ScaffoldConfig::new(&origin, &origin, project));
-        let auth = crate::Auth::detect(config).await;
-        assert!(auth.state().is_signed_in());
-        let token = TokenSource::token(&auth).await.unwrap();
-        let runtime = crate::scaffold::ScaffoldRuntime::new(
-            crate::scaffold::ScaffoldClient::new(&origin, project, auth.for_profile_tokens()).unwrap(),
-            &origin, Arc::new(crate::scaffold::UnavailableDeviceJoinGrantProvider),
-        ).with_deployment_id(project.into());
-        let crew = crate::crew::CrewServices::new(auth.clone(), runtime,
-            Arc::new(zeron_sync::DocsStore::open(&temp.path().join("ledger")).unwrap())).unwrap();
-        let core = crate::EngineCore::assemble_with_profile(
-            crate::EngineProfile::scaffold(&temp.path().join("engine"), &auth).unwrap(),
-            Arc::new(crate::HarnessRegistry::new()), zeron_proto::HarnessId::Omp, None,
-        ).unwrap();
-        let links = LinkCache::new(zeron_rpc::LinkCacheConfig::new(
-            "https://unused.invalid", Arc::new(zeron_rpc::StaticToken("unused".into())),
-        ));
-        let rpc = core.build_rpc().with_auth(auth.clone()).with_crew(crew).with_links(links);
-        let mut device: Device = serde_json::from_value(serde_json::json!({
-            "id": "remote", "name": "Boat", "platform": "linux",
-            "devboxProvider": "boat", "devboxId": BOX,
-        })).unwrap();
-        core.workspace.upsert_device_row(&device);
-        let gate = GATE.lock().await;
-        let operation = rpc.handle(methods::WAKE_DEVICE, serde_json::json!({"deviceId": device.id}));
-        tokio::pin!(operation);
-        assert!(futures::poll!(operation.as_mut()).is_pending(), "{project} wake did not reach the gate");
-        match outcome {
-            "signed-out" => auth.sign_out(),
-            "revoked" => auth.invalidate(token.generation),
-            "scope-changed" => {
-                moved.store(true, Ordering::SeqCst);
-                auth.invalidate(token.generation);
-                assert!(auth.access_token().await.is_err());
-            }
-            _ => unreachable!(),
-        }
-        // Even a regressed authorization guard must not invoke a real CLI.
-        device.devbox_id = None;
-        core.workspace.upsert_device_row(&device);
-        drop(gate);
-        let error = match operation.await {
-            Err(error) => error,
-            Ok(_) => panic!("queued {project} {outcome} wake must be rejected"),
-        };
-        assert!(error.to_string().contains("Crew"), "{project} {outcome}: {error}");
-        core.sessions.shutdown().await;
-        server.abort();
-    }
-}
-
-// Failure modes: after a Boat agent restart its exec sessions lack BOAT_ID, so
-// the guarded start helper refuses the machine Boat just routed the exec to;
-// a fallback that overrides Boat's own value hides a copied binding; an ID
-// that is not a valid Boat ID reaches the remote shell.
 #[cfg(unix)]
 #[tokio::test]
 async fn boat_start_supplies_only_a_missing_native_identity() {
@@ -454,8 +344,8 @@ async fn boat_start_supplies_only_a_missing_native_identity() {
         )).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let stop = CancellationToken::new();
-        prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::Staging, &stop, &|| Ok(())).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("{expected} staging"));
+        prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("{expected} zgx-canary"));
     }
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("boat");
@@ -464,7 +354,7 @@ async fn boat_start_supplies_only_a_missing_native_identity() {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let stop = CancellationToken::new();
     let forged = format!("{BOX}\"; touch pwned; \"");
-    assert!(prepare_host(&executable, DeviceEnvironment::Boat, &forged, HostChannel::Staging, &stop, &|| Ok(())).await.is_err());
+    assert!(prepare_host(&executable, DeviceEnvironment::Boat, &forged, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.is_err());
     assert!(!invoked.exists(), "an invalid Boat ID must not reach the provider CLI");
 }
 
@@ -485,7 +375,7 @@ async fn provider_preparation_rechecks_authority_between_commands() {
         if inspected.exists() { Err("Controller scope changed".to_owned()) } else { Ok(()) }
     };
     let stop = CancellationToken::new();
-    let result = prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::Staging, &stop, &authorize).await;
+    let result = prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &authorize).await;
     assert!(matches!(result, Err(error) if error == "Controller scope changed"));
     assert!(inspected.exists());
     assert!(!mutated.exists(), "revoked authority must not resume or exec the machine");

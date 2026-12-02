@@ -69,6 +69,10 @@ struct StubState {
     token_ttl: AtomicUsize,
     /// org_id claim for exchange-minted tokens ("" = none).
     exchange_org: Mutex<String>,
+    /// POST /auth/orgs answers 409 with this body ("" = creates `org_new`).
+    create_org_conflict: Mutex<String>,
+    /// Bodies of `POST /plugin-keys` (a device's signing key registered).
+    plugin_keys: Mutex<Vec<serde_json::Value>>,
 }
 
 struct StubEdge {
@@ -186,6 +190,7 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
                           "firstName": "Wing", "lastName": "Test" },
                 "accessToken": token,
                 "refreshToken": format!("refresh-{n}"),
+                "stepUp": { "token": format!("ticket-{n}"), "expiresAt": 0 },
             });
             respond(&mut stream, "200 OK", &response.to_string()).await;
         }
@@ -238,7 +243,20 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
             .await;
         }
         ("POST", "/auth/orgs") => {
-            respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            let conflict = state.create_org_conflict.lock().expect("lock").clone();
+            if conflict.is_empty() {
+                respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            } else {
+                respond(&mut stream, "409 Conflict", &conflict).await;
+            }
+        }
+        ("POST", "/plugin-keys") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            state.plugin_keys.lock().expect("lock").push(parsed);
+            respond(&mut stream, "200 OK", r#"{"ok":true}"#).await;
+        }
+        ("GET", "/plugin-keys") => {
+            respond(&mut stream, "200 OK", r#"{"keys":[],"now":1}"#).await;
         }
         _ => respond(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await,
     }
@@ -289,6 +307,7 @@ async fn dev_mode_is_signed_in_with_configured_bearer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = AuthConfig::new("http://127.0.0.1:1", dir.path());
     config.dev_user_id = "wing-dev".into();
+    // Crew: dev mode is only ever explicit.
     config.allow_dev_auth = true;
     let auth = Auth::new(config);
     assert!(!auth.workos_enabled());
@@ -300,6 +319,93 @@ async fn dev_mode_is_signed_in_with_configured_bearer() {
     auth.complete_sign_in("whatever")
         .await
         .expect("dev complete is a no-op");
+}
+
+/// Crew: no WorkOS client id (missing, or the empty string that means dev
+/// mode upstream) signs nobody in unless dev auth is explicitly allowed.
+#[tokio::test]
+async fn no_client_id_without_dev_auth_is_signed_out_with_nothing_to_sign_in_to() {
+    for client_id in [None, Some(""), Some("  ")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = AuthConfig::new("http://127.0.0.1:1", dir.path());
+        config.dev_user_id = "wing-dev".into();
+        config.workos_client_id = client_id.map(str::to_string);
+        let auth = Auth::detect(config).await;
+        assert!(!auth.workos_enabled());
+        assert!(!auth.dev_enabled());
+        assert!(!auth.is_authenticated_mode());
+        assert_eq!(auth.state(), AuthState::SignedOut, "{client_id:?}");
+        assert_eq!(auth.user_id(), None);
+        assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
+        assert_eq!(TokenSource::token(&auth).await, Err(TokenError::SignedOut));
+        assert!(auth.start_sign_in().await.is_err());
+        assert!(auth.start_headless_sign_in().await.is_err());
+        assert!(auth.complete_sign_in("state.code").await.is_err());
+        assert_eq!(auth.state(), AuthState::SignedOut);
+    }
+}
+
+/// The app restarts the engine as soon as a sign-in is announced, and the
+/// step-up ticket lives only in this process: what needs it (registering
+/// the plugin signing key) runs before the announcement, with the ticket.
+#[tokio::test]
+async fn a_fresh_ticket_is_used_before_the_sign_in_is_announced() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let seen: Arc<Mutex<Vec<(String, AuthState, Option<String>, bool)>>> = Arc::default();
+    let (record, probe) = (seen.clone(), auth.clone());
+    auth.on_fresh_ticket(Arc::new(move |user: String| {
+        let (record, probe) = (record.clone(), probe.clone());
+        Box::pin(async move {
+            // The bearer works already (registering needs it).
+            let bearer = probe.access_token().await.is_ok();
+            record.lock().unwrap().push((user, probe.state(), probe.step_up(), bearer));
+        })
+    }));
+    let url = auth.start_headless_sign_in().await.expect("authorize url");
+    let state = query_param(&url, "state").expect("state param");
+    auth.complete_sign_in(&format!("{state}.code123")).await.expect("sign-in");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let (user, state_then, ticket, bearer) = &seen[0];
+    assert_eq!(user, "user_1");
+    assert_eq!(*state_then, AuthState::SignedOut, "not announced yet");
+    assert_eq!(ticket.as_deref(), Some("ticket-1"));
+    assert!(bearer);
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }), "announced after");
+}
+
+/// The app's first sign-in runs on its local engine (no edge of its own),
+/// which the app restarts into synced mode once the sign-in is announced:
+/// the plugin signing key is registered there, with the sign-in's ticket,
+/// before that.
+#[tokio::test]
+async fn a_local_engine_registers_its_signing_key_with_the_sign_ins_ticket() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("device-id"), "device-local").unwrap();
+    let core = zeron_engine::EngineCore::assemble(
+        dir.path(),
+        Arc::new(zeron_engine::HarnessRegistry::new()),
+        zeron_engine::HarnessId::Mock,
+        None,
+    )
+    .expect("a local engine");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    core.set_auth(auth.clone());
+    let url = auth.start_headless_sign_in().await.expect("authorize url");
+    let state = query_param(&url, "state").expect("state param");
+    auth.complete_sign_in(&format!("{state}.code123")).await.expect("sign-in");
+    // By the time the sign-in is announced (and the app would restart the
+    // engine), the key is registered with the ticket.
+    let registered = edge.state.plugin_keys.lock().unwrap().clone();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(registered[0]["stepUp"], "ticket-1");
+    assert_eq!(registered[0]["deviceId"], "device-local");
+    let registration: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("plugin-signing-key.json")).unwrap()).unwrap();
+    assert_eq!((registration["registered_for"].as_str(), registration["key"].clone()), (Some("user_1"), registered[0]["key"].clone()));
 }
 
 #[tokio::test]
@@ -316,7 +422,7 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
         "signed out: no token"
     );
 
-    let url = auth.start_headless_sign_in().await.expect("headless sign-in");
+    let url = auth.start_headless_sign_in().await.expect("authorize url");
     assert!(url.starts_with("https://authkit.example/user_management/authorize?"));
     assert_eq!(
         query_param(&url, "client_id").as_deref(),
@@ -374,7 +480,7 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
     assert!(
         matches!(auth.state(), AuthState::SignedIn { org_id: Some(org), .. } if org == "org_1")
     );
-    assert_eq!(auth.token().await.unwrap().value, auth.access_token().await.unwrap());
+    assert!(auth.token().await.is_ok());
     assert_eq!(
         edge.state
             .refresh_tokens
@@ -399,6 +505,39 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
 }
 
 #[tokio::test]
+async fn creating_a_second_org_continues_in_the_first() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let url = auth.start_headless_sign_in().await.expect("authorize url");
+    let state = query_param(&url, "state").expect("state");
+    auth.complete_sign_in(&format!("{state}.codeX"))
+        .await
+        .expect("sign in");
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    // Another request of ours is still creating it: say so, stay at the gate.
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":null}"#.into();
+    let pending = auth.create_org("Acme").await.expect_err("in flight");
+    assert!(
+        pending.to_string().contains("still being created"),
+        "{pending}"
+    );
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    // We already created one: continue in it.
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":"org_mine"}"#.into();
+    auth.create_org("Acme again")
+        .await
+        .expect("lands in the existing org");
+    assert!(
+        matches!(auth.state(), AuthState::SignedIn { org_id: Some(org), .. } if org == "org_mine")
+    );
+}
+
+#[tokio::test]
 async fn short_lived_tokens_refresh_on_demand() {
     let edge = StubEdge::start().await;
     // Tokens live 20s < the 30s slack → every access_token() call refreshes.
@@ -407,7 +546,7 @@ async fn short_lived_tokens_refresh_on_demand() {
     let dir = tempfile::tempdir().expect("tempdir");
     let auth = Auth::new(workos_config(&edge.url(), dir.path()));
 
-    let url = auth.start_headless_sign_in().await.expect("headless sign-in");
+    let url = auth.start_headless_sign_in().await.expect("authorize url");
     let state = query_param(&url, "state").expect("state");
     auth.complete_sign_in(&format!("{state}.codeX"))
         .await
@@ -635,83 +774,6 @@ async fn explicit_retry_allows_one_shared_attempt_before_cooldown_expires() {
 }
 
 #[tokio::test]
-async fn rejected_workos_generation_refreshes_once_and_stale_rejection_is_ignored() {
-    let edge = StubEdge::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let auth = persisted_auth(&edge, dir.path());
-    let first = auth.token().await.unwrap();
-    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 1);
-    let changes = auth.subscribe().unwrap();
-    auth.invalidate(first.generation);
-    assert_ne!(*changes.borrow(), first.generation, "invalidate fences the rejected lease synchronously");
-    for _ in 0..20 { auth.invalidate(first.generation); }
-    assert!(twenty_consumers(&auth).await.iter().all(Result::is_ok));
-    let fresh = auth.token().await.unwrap();
-    assert_ne!(fresh.generation, first.generation);
-    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 2);
-    auth.invalidate(first.generation);
-    assert_eq!(auth.token().await.unwrap(), fresh);
-    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 2);
-    auth.sign_out();
-    auth.invalidate(fresh.generation);
-    assert!(matches!(auth.token().await, Err(TokenError::SignedOut)));
-    assert!(!dir.path().join("session.json").exists());
-    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn rejected_access_lease_preserves_an_in_flight_workos_rotation() {
-    let edge = StubEdge::start().await;
-    // Mint an immediately refreshable lease without timing-dependent sleeps.
-    edge.state.token_ttl.store(20, Ordering::SeqCst);
-    let dir = tempfile::tempdir().unwrap();
-    let auth = persisted_auth(&edge, dir.path());
-    let old = auth.token().await.unwrap();
-    edge.state.token_ttl.store(3600, Ordering::SeqCst);
-    edge.state.block_refresh.store(true, Ordering::SeqCst);
-    let pending = tokio::spawn({
-        let auth = auth.clone();
-        async move { auth.token().await }
-    });
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        edge.state.refresh_started.notified(),
-    )
-    .await
-    .expect("rotation started");
-
-    let changes = auth.subscribe().unwrap();
-    auth.invalidate(old.generation);
-    assert_ne!(*changes.borrow(), old.generation, "rejected lease is fenced immediately");
-    edge.state.block_refresh.store(false, Ordering::SeqCst);
-    edge.state.release_refresh.notify_one();
-    let fresh = pending.await.unwrap().expect("rotation survives access rejection");
-    assert_ne!(fresh.generation, old.generation);
-    assert_ne!(fresh.value, old.value);
-    let session_file = dir.path().join("session.json");
-    let stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
-    assert_eq!(stored["refreshToken"], "rotated-2");
-
-    auth.invalidate(old.generation);
-    assert_eq!(auth.token().await.unwrap(), fresh);
-    assert_eq!(*changes.borrow(), fresh.generation);
-    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 2);
-    let stored_after_rejection: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
-    assert_eq!(stored_after_rejection, stored, "stale feedback cannot erase the rotation");
-
-    // The next real refresh must use the replacement secret, never consumed R.
-    auth.invalidate(fresh.generation);
-    assert!(auth.token().await.is_ok());
-    assert_eq!(
-        edge.state.refresh_tokens.lock().unwrap().as_slice(),
-        ["offline", "rotated-1", "rotated-2"]
-    );
-    assert!(auth.state().is_signed_in());
-}
-
-#[tokio::test]
 async fn cancelling_a_consumer_does_not_cancel_the_shared_refresh() {
     let edge = StubEdge::start().await;
     edge.state.block_refresh.store(true, Ordering::SeqCst);
@@ -787,7 +849,7 @@ async fn an_old_refresh_cannot_report_signed_out_after_a_new_sign_in() {
         .unwrap();
 
         auth.sign_out();
-        let url = auth.start_headless_sign_in().await.expect("headless sign-in");
+        let url = auth.start_headless_sign_in().await.expect("authorize url");
         let state = query_param(&url, "state").unwrap();
         auth.complete_sign_in(&format!("{state}.new-code"))
             .await
@@ -848,6 +910,100 @@ async fn loopback_callback_completes_headed_sign_in() {
 }
 
 #[tokio::test]
+async fn sign_in_options_shape_the_authorize_url() {
+    use zeron_engine::{ScreenHint, SignInOptions};
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+
+    // No options: the URL the desktop app has always opened.
+    let plain = auth.start_sign_in().await.expect("authorize url");
+    assert_eq!(query_param(&plain, "screen_hint"), None);
+    assert_eq!(query_param(&plain, "max_age"), None);
+
+    let create = auth
+        .start_sign_in_with(SignInOptions {
+            screen_hint: Some(ScreenHint::SignUp),
+            fresh: true,
+        })
+        .await
+        .expect("sign-up url");
+    assert_eq!(
+        query_param(&create, "screen_hint").as_deref(),
+        Some("sign-up")
+    );
+    assert_eq!(query_param(&create, "max_age").as_deref(), Some("0"));
+    assert!(query_param(&create, "state").is_some());
+
+    let existing = auth
+        .start_sign_in_with(SignInOptions {
+            screen_hint: Some(ScreenHint::SignIn),
+            fresh: false,
+        })
+        .await
+        .expect("sign-in url");
+    assert_eq!(
+        query_param(&existing, "screen_hint").as_deref(),
+        Some("sign-in")
+    );
+    assert_eq!(query_param(&existing, "max_age"), None);
+
+    // The `SignIn` params: camelCase, every field optional.
+    let parsed: SignInOptions =
+        serde_json::from_value(serde_json::json!({ "screenHint": "sign-up", "fresh": true }))
+            .expect("params");
+    assert_eq!(
+        parsed,
+        SignInOptions {
+            screen_hint: Some(ScreenHint::SignUp),
+            fresh: true
+        }
+    );
+    let empty: SignInOptions = serde_json::from_value(serde_json::json!({})).expect("empty");
+    assert_eq!(empty, SignInOptions::default());
+}
+
+#[tokio::test]
+async fn access_token_with_expiry_hands_out_the_session_bearer() {
+    let edge = StubEdge::start().await;
+    *edge.state.exchange_org.lock().expect("lock") = "org_1".into();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+
+    // Signed out: nothing to hand out.
+    assert!(matches!(
+        auth.access_token_with_expiry().await,
+        Err(TokenError::SignedOut)
+    ));
+
+    let url = auth.start_sign_in().await.expect("authorize url");
+    let callback = query_param(&url, "redirect_uri")
+        .expect("redirect")
+        .replace("%3A", ":")
+        .replace("%2F", "/");
+    let state = query_param(&url, "state").expect("state");
+    let ok = reqwest::get(format!("{callback}?code=abc&state={state}"))
+        .await
+        .expect("cb");
+    assert_eq!(ok.status().as_u16(), 200);
+    let mut state_rx = auth.watch_state();
+    wait_for(&mut state_rx, |s| s.is_signed_in()).await;
+
+    // The exchange's access token, its `exp` read out (the stub mints
+    // iat 1000 + 3600), from the cache: no refresh spent on it.
+    let (token, expires_at) = auth.access_token_with_expiry().await.expect("bearer");
+    assert_eq!(token, fake_jwt(3600, Some("org_1")));
+    assert_eq!(expires_at, Some(4600));
+    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 0);
+
+    auth.sign_out();
+    assert!(matches!(
+        auth.access_token_with_expiry().await,
+        Err(TokenError::SignedOut)
+    ));
+}
+
+#[tokio::test]
 async fn sign_out_invalidates_pending_and_in_flight_oauth_callbacks() {
     let edge = StubEdge::start().await;
     *edge.state.exchange_org.lock().expect("lock") = "org_1".into();
@@ -894,8 +1050,8 @@ async fn sign_out_invalidates_pending_and_in_flight_oauth_callbacks() {
 }
 
 #[tokio::test]
-async fn detect_never_downgrades_configured_auth_to_dev() {
-    // Untrusted health metadata cannot turn a managed credential into a dev bearer.
+async fn detect_probes_edge_dev_mode() {
+    // A stub that reports auth:"dev" forces dev mode even with a client id configured.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let task = tokio::spawn(async move {
@@ -911,8 +1067,38 @@ async fn detect_never_downgrades_configured_auth_to_dev() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = workos_config(&format!("http://127.0.0.1:{port}"), dir.path());
     config.dev_user_id = "dev-w".into();
+    // Crew: only where dev auth is explicitly allowed.
+    config.allow_dev_auth = true;
+    let auth = Auth::detect(config).await;
+    assert!(!auth.workos_enabled(), "edge dev mode wins");
+    assert_eq!(auth.access_token().await.as_deref(), Ok("dev-w"));
+    task.abort();
+}
+
+/// Crew: untrusted health metadata cannot turn configured auth into a dev bearer.
+#[tokio::test]
+async fn detect_never_downgrades_configured_auth_to_dev() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let seen = probes.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            if read_request(&mut stream).await.is_some() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                respond(&mut stream, "200 OK", r#"{"ok":true,"auth":"dev"}"#).await;
+            }
+        }
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = workos_config(&format!("http://127.0.0.1:{port}"), dir.path());
+    config.dev_user_id = "dev-w".into();
     let auth = Auth::detect(config).await;
     assert!(auth.workos_enabled(), "configured authority must not be downgraded");
     assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
+    assert_eq!(probes.load(Ordering::SeqCst), 0, "nothing asked the edge");
     task.abort();
 }

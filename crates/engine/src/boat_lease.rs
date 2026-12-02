@@ -1,7 +1,15 @@
-//! Finite Boat protection belongs to active turns, never parked harnesses.
-use parking_lot::Mutex;
+//! Crew: a Boat devbox's finite TTL protects its active turns, never parked
+//! harnesses (docs/crew/crew-devboxes.md), ported from Crew's
+//! `crates/engine/src/boat_lease.rs` (Ashler-AI/comet).
+//!
+//! Boat stops a box an hour after its TTL was last set. While any turn runs,
+//! the lease renews it every five minutes (`boat extend <id> --ttl 3600`), and
+//! once the last turn ends it resets the idle hour once. A renewal that fails,
+//! or a deadline that passes, interrupts the turns it protected: they stay
+//! recoverable, and never run on past their protection. Off a Boat devbox the
+//! lease does nothing.
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -47,6 +55,8 @@ struct Turn {
 }
 
 /// Also covers failed admission, task cancellation and startup-error returns.
+/// (Crew's; the port follows turns by status instead: sessions.rs.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BoatRun {
     shared: Arc<Shared>,
     run: String,
@@ -84,6 +94,7 @@ impl BoatLease {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run_guard(&self, run: &str, interrupt: &CancellationToken) -> Option<BoatRun> {
         self.shared.binding.as_ref().ok()?.as_ref()?;
         Some(BoatRun {
@@ -102,7 +113,7 @@ impl BoatLease {
             return Ok(());
         };
         {
-            let mut worker = self.worker.lock();
+            let mut worker = guard(&self.worker);
             if worker.is_none() {
                 *worker = Some(tokio::spawn(worker_loop(self.shared.clone())));
             }
@@ -131,7 +142,7 @@ impl BoatLease {
         let Some(_) = self.shared.binding.as_ref().map_err(Clone::clone)? else {
             return Ok(());
         };
-        let mut state = self.shared.state.lock();
+        let mut state = guard(&self.shared.state);
         if self.shared.stop.is_cancelled() {
             return Err("Crew is shutting down".into());
         }
@@ -173,10 +184,9 @@ impl BoatLease {
         finish_turn(&self.shared, run);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn failed(&self, run: &str) -> bool {
-        self.shared
-            .state
-            .lock()
+        guard(&self.shared.state)
             .turns
             .get(run)
             .is_some_and(|turn| turn.failed)
@@ -186,8 +196,9 @@ impl BoatLease {
         !matches!(&self.shared.binding, Ok(None))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active(&self, run: &str) -> bool {
-        let state = self.shared.state.lock();
+        let state = guard(&self.shared.state);
         !self.shared.stop.is_cancelled()
             && state
                 .deadline
@@ -201,7 +212,7 @@ impl BoatLease {
     pub(crate) fn shutdown_now(&self) {
         // No network I/O in Drop; the provider TTL is finite even after a crash.
         self.shared.stop.cancel();
-        for turn in self.shared.state.lock().turns.values() {
+        for turn in guard(&self.shared.state).turns.values() {
             let _ = turn.cancel.send(true);
             turn.interrupt.cancel();
         }
@@ -209,13 +220,13 @@ impl BoatLease {
 
     pub(crate) async fn shutdown(&self) {
         self.shutdown_now();
-        let worker = self.worker.lock().take();
+        let worker = guard(&self.worker).take();
         if let Some(worker) = worker {
             let _ = worker.await;
         }
         let _operation = self.shared.operation.lock().await;
         let reset = {
-            let mut state = self.shared.state.lock();
+            let mut state = guard(&self.shared.state);
             if !state.turns.is_empty() {
                 state.turns.clear();
                 state.refresh = None;
@@ -234,6 +245,10 @@ impl BoatLease {
     }
 }
 
+fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Drop for BoatLease {
     fn drop(&mut self) {
         self.shutdown_now();
@@ -241,7 +256,7 @@ impl Drop for BoatLease {
 }
 
 fn finish_turn(shared: &Shared, run: &str) {
-    let mut state = shared.state.lock();
+    let mut state = guard(&shared.state);
     if state.turns.remove(run).is_some() && state.turns.is_empty() {
         state.refresh = None;
         state.idle_reset = true;
@@ -272,7 +287,7 @@ async fn renew(shared: &Shared) -> Result<(), String> {
         .as_ref()
         .expect("Boat binding");
     let deadline = {
-        let mut state = shared.state.lock();
+        let mut state = guard(&shared.state);
         if !state.turns.is_empty()
             && state
                 .deadline
@@ -300,7 +315,7 @@ async fn renew(shared: &Shared) -> Result<(), String> {
             Err("Boat renewal exceeded its protection deadline".into())
         },
     };
-    let mut state = shared.state.lock();
+    let mut state = guard(&shared.state);
     if result.is_ok()
         && !shared.stop.is_cancelled()
         && Instant::now() + SAFETY < started + TTL - SAFETY
@@ -320,7 +335,7 @@ async fn renew(shared: &Shared) -> Result<(), String> {
 async fn worker_loop(shared: Arc<Shared>) {
     loop {
         let (reset, refresh) = {
-            let state = shared.state.lock();
+            let state = guard(&shared.state);
             (state.idle_reset, state.refresh)
         };
         if !reset {
@@ -335,7 +350,7 @@ async fn worker_loop(shared: Arc<Shared>) {
             _ = shared.stop.cancelled() => break,
         };
         let (reset, due) = {
-            let mut state = shared.state.lock();
+            let mut state = guard(&shared.state);
             let reset = std::mem::take(&mut state.idle_reset);
             (
                 reset,
@@ -345,7 +360,7 @@ async fn worker_loop(shared: Arc<Shared>) {
         let result = if due { renew(&shared).await } else { Ok(()) };
         if shared.stop.is_cancelled() {
             if reset && result.is_err() {
-                shared.state.lock().idle_reset = true;
+                guard(&shared.state).idle_reset = true;
             }
             break;
         }

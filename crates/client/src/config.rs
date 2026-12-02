@@ -22,6 +22,11 @@ pub struct ClientConfig {
     pub platform: String,
     /// App version string (diagnostics only).
     pub app_version: String,
+    /// Run the relay layer (docs/design/relay-mobile.md): say so to the rooms, and
+    /// take relayed chats. Off, every byte on the wire is what a shipped phone sends,
+    /// and this device holds its account's chats on stored rows. The room's answer
+    /// decides the rest, so a release can turn this on before any edge flag is.
+    pub relay_layer: bool,
 }
 
 impl ClientConfig {
@@ -33,6 +38,7 @@ impl ClientConfig {
             device_name: "iPhone".into(),
             platform: "ios".into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
+            relay_layer: false,
         }
     }
 
@@ -52,15 +58,8 @@ pub struct AuthTokens {
 }
 
 /// How this client authenticates against the edge.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credentials {
-    /// Resource-bound Crew user session. Never a sandbox/device grant.
-    Scaffold {
-        user_id: String,
-        org_id: String,
-        control_origin: String,
-        session_json: String,
-    },
     /// WorkOS session scoped to `org_id` (the token carries the `org_id`
     /// claim the registry room requires).
     WorkOs {
@@ -81,25 +80,16 @@ impl Credentials {
 
     pub fn org_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { org_id, .. } | Credentials::Dev { org_id, .. }
-            | Credentials::Scaffold { org_id, .. } => org_id,
+            Credentials::WorkOs { org_id, .. } | Credentials::Dev { org_id, .. } => org_id,
             Credentials::Demo(_) => "demo",
         }
     }
 
     pub fn user_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { user_id, .. } | Credentials::Dev { user_id, .. }
-            | Credentials::Scaffold { user_id, .. } => user_id,
+            Credentials::WorkOs { user_id, .. } | Credentials::Dev { user_id, .. } => user_id,
             Credentials::Demo(_) => "demo",
         }
-    }
-}
-
-impl std::fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials").field("user_id", &self.user_id())
-            .field("org_id", &self.org_id()).field("secrets", &"<redacted>").finish()
     }
 }
 

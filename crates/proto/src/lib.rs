@@ -5,27 +5,27 @@
 
 pub mod agent;
 pub mod agent_messages;
-pub mod annotation;
 pub mod attachment_mentions;
-pub mod change_request_assessment;
 pub mod chat_mentions;
+pub mod change_request_assessment;
 pub mod cloud;
-pub mod collaboration;
 pub mod device_paths;
+// Crew: a devbox's immutable identity (docs/crew/crew-devboxes.md).
+pub mod devbox;
 pub mod entities;
+pub mod annotation;
 pub mod file_mentions;
 pub mod invocation;
-pub mod list_delta;
-mod google_models;
-pub use google_models::{google_model_picker_rows, google_model_variant};
+pub mod mcp;
 pub mod motion;
 pub mod plan_usage;
 pub mod preview;
 pub mod program_status;
 pub mod projectless;
+pub mod redact;
+pub mod relay_gen;
 pub mod providers;
 pub mod run_errors;
-pub mod runtime;
 pub mod sidebar_pins;
 pub mod view;
 pub mod voice;
@@ -33,41 +33,13 @@ pub mod workspace;
 
 pub use agent::*;
 pub use cloud::*;
-pub use collaboration::*;
+pub use devbox::*;
 pub use entities::*;
+pub use mcp::*;
 pub use preview::*;
 pub use program_status::*;
-pub use runtime::*;
 pub use sidebar_pins::*;
 pub use workspace::*;
-
-/// A local credential lease. The generation fences rejection feedback from stale requests.
-#[derive(Clone, PartialEq, Eq)]
-pub struct AccessToken {
-    pub value: String,
-    pub generation: u64,
-}
-
-impl std::fmt::Debug for AccessToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AccessToken")
-            .field("value", &"<redacted>")
-            .field("generation", &self.generation)
-            .finish()
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn credential_debug_redacts_the_bearer() {
-    let token = AccessToken {
-        value: "private-credential".into(),
-        generation: 42,
-    };
-    let debug = format!("{token:?}");
-    assert!(!debug.contains(&token.value));
-    assert!(debug.contains("42"));
-}
 
 /// Parse "0.2.12" (tolerating a `-suffix`/`+build` tail on the last part)
 /// into a comparable triple — the fleet feature-gate primitive (device rows

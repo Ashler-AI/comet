@@ -7,23 +7,32 @@
 //! `Done` belongs to a run that died mid-stream — boot recovery stamps its doc entry
 //! `aborted` and closes the journal with a synthetic `Done`. A turn the engine's own
 //! shutdown cut off closes normally, so a `{chat_id}.shutdown` marker beside the
-//! journal flags it for the same pick-up on the next boot. A turn admitted but
-//! not yet journaled (waiting for its agent to start) leaves the previous
-//! turn's `Done` as the last event, so a `{chat_id}.pending` marker flags it
-//! until the run's first event lands.
+//! journal flags it for the same pick-up on the next boot.
 //!
 //! Bounded-window compaction is deferred (whole file kept for now, per M2 scope); a torn
 //! trailing line from a crash mid-write is tolerated everywhere.
+//!
+//! Lines are written in batches: a streaming agent sends tens of events a second, and
+//! a `write` each (under the one lock every chat's appends share) was a large part of
+//! a streaming engine's work. An event waits in memory for [`FLUSH_AFTER`] while
+//! appends keep coming (or until [`RunJournal::flush`], which a run calls with each doc
+//! commit), a turn's `Done` is written at once, and every read writes what's waiting
+//! first. What the last appends left waiting (a turn's usage after its `Done`) a
+//! flusher thread writes [`IDLE_FLUSH`] later: it sleeps while nothing waits.
+//!
+//! A write that fails keeps what didn't reach the file to retry with the next write,
+//! so a passing failure leaves no gap; only past [`MAX_PENDING`] is it dropped, and
+//! that is logged as an error.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::AgentEvent;
+use zeron_proto::{AgentEvent, ToolCall};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -39,38 +48,186 @@ struct JournalLine {
     event: AgentEvent,
 }
 
+/// A [`JournalLine`] to write, borrowing its event.
+#[derive(Serialize)]
+struct JournalLineRef<'a> {
+    seq: u64,
+    event: &'a AgentEvent,
+}
+
+/// The longest an appended line waits in memory before it's written.
+const FLUSH_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+/// Lines waiting past this many bytes are written at once.
+const FLUSH_BYTES: usize = 64 * 1024;
+/// The longest a line waits when no append follows it (the flusher thread).
+const IDLE_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
+/// What a chat's journal keeps to retry while its writes fail; past it, what waits is
+/// dropped (a gap in the journal, logged as an error).
+const MAX_PENDING: usize = 8 * 1024 * 1024;
+
 struct ChatJournal {
     file: File,
     next_seq: u64,
     /// True when the file ends without a newline (torn write) — the next append
     /// starts with one so the torn line stays isolated.
     needs_newline: bool,
+    /// Lines appended and not yet written, and since when (or since the last failed
+    /// write of them, which the flusher retries from).
+    pending: Vec<u8>,
+    pending_since: Option<std::time::Instant>,
+    /// The last write failed (logged once until one succeeds).
+    failing: bool,
+}
+
+impl ChatJournal {
+    /// Write what's waiting. A failure keeps the unwritten rest to retry (it
+    /// continues the line it stopped in, so nothing is torn or written twice) and
+    /// is `Ok`; `Err` only when lines were dropped, past [`MAX_PENDING`].
+    fn write_pending(&mut self, chat: &str) -> Result<(), JournalError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut written = 0;
+        let result = loop {
+            match self.file.write(&self.pending[written..]) {
+                Ok(0) => break Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                Ok(n) => {
+                    written += n;
+                    if written == self.pending.len() {
+                        break Ok(());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => break Err(err),
+            }
+        };
+        self.pending.drain(..written);
+        let Err(err) = result else {
+            self.pending_since = None;
+            if std::mem::take(&mut self.failing) {
+                tracing::info!(chat = %chat, "journal writes recovered");
+            }
+            return Ok(());
+        };
+        if self.pending.len() <= MAX_PENDING {
+            if !std::mem::replace(&mut self.failing, true) {
+                tracing::warn!(chat = %chat, error = %err, waiting = self.pending.len(), "journal write failed; retrying");
+            }
+            // Retried by the next append, or the flusher a while from now.
+            self.pending_since = Some(std::time::Instant::now());
+            return Ok(());
+        }
+        let lost = self.pending.iter().filter(|b| **b == b'\n').count();
+        self.pending.clear();
+        self.pending_since = None;
+        // What reached the file may end mid-line: the next append starts with a
+        // newline, so that torn line stays isolated.
+        self.needs_newline = true;
+        tracing::error!(chat = %chat, error = %err, lost, "journal write failed; events dropped");
+        Err(err.into())
+    }
 }
 
 /// Append-only JSONL journal store, one file per chat.
 pub struct RunJournal {
     dir: PathBuf,
+    shared: Arc<Shared>,
+    flusher: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What the journal shares with its flusher thread.
+struct Shared {
     open_files: Mutex<HashMap<String, ChatJournal>>,
-    /// Chats this process marked with [`Self::note_pending_start`]; the next
-    /// append for one clears its marker.
-    pending_starts: Mutex<HashSet<String>>,
+    /// Lines started waiting, or the journal closed.
+    wake: Condvar,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, ChatJournal>> {
+        self.open_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The flusher: writes what has waited [`IDLE_FLUSH`] with no append to take it
+    /// along; asleep while nothing waits.
+    fn flush_idle(&self) {
+        use std::sync::atomic::Ordering;
+        let mut files = self.lock();
+        while !self.closed.load(Ordering::SeqCst) {
+            let now = std::time::Instant::now();
+            let mut next: Option<std::time::Instant> = None;
+            for (chat, journal) in files.iter_mut() {
+                let Some(since) = journal.pending_since else {
+                    continue;
+                };
+                if since + IDLE_FLUSH <= now {
+                    // (A drop is logged where it happens.)
+                    let _ = journal.write_pending(chat);
+                }
+                if let Some(since) = journal.pending_since {
+                    let due = since + IDLE_FLUSH;
+                    next = Some(next.map_or(due, |next| next.min(due)));
+                }
+            }
+            files = match next {
+                Some(due) => {
+                    self.wake
+                        .wait_timeout(files, due.saturating_duration_since(now))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .wake
+                    .wait(files)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+    }
+}
+
+impl Drop for RunJournal {
+    fn drop(&mut self) {
+        self.shared
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            // (Under the lock: the flusher is waiting, or sees `closed` first.)
+            let _files = self.lock();
+            self.shared.wake.notify_all();
+        }
+        if let Some(flusher) = self.flusher.take() {
+            let _ = flusher.join();
+        }
+        self.flush_all();
+    }
 }
 
 impl RunJournal {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, JournalError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let shared = Arc::new(Shared {
+            open_files: Mutex::new(HashMap::new()),
+            wake: Condvar::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let flusher = {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("journal-flush".into())
+                .spawn(move || shared.flush_idle())?
+        };
         Ok(Self {
             dir,
-            open_files: Mutex::new(HashMap::new()),
-            pending_starts: Mutex::new(HashSet::new()),
+            shared,
+            flusher: Some(flusher),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, ChatJournal>> {
-        self.open_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.shared.lock()
     }
 
     fn path_for(&self, chat_id: &str) -> PathBuf {
@@ -87,10 +244,6 @@ impl RunJournal {
 
     fn stop_path(&self, chat_id: &str) -> PathBuf {
         self.dir.join(format!("{}.stopped", sanitize_id(chat_id)))
-    }
-
-    fn pending_path(&self, chat_id: &str) -> PathBuf {
-        self.dir.join(format!("{}.pending", sanitize_id(chat_id)))
     }
 
     /// Auto-resume revival budget (zeron `resumeAttempt`/`MAX_AUTO_RESUME`):
@@ -155,38 +308,6 @@ impl RunJournal {
         let _ = std::fs::remove_file(self.shutdown_path(chat_id));
     }
 
-    /// Mark a user turn admitted before it has journaled anything: until its
-    /// first event, an engine that dies leaves a journal ending in the last
-    /// turn's `Done`, which reads as idle and would strand the send.
-    pub fn note_pending_start(&self, chat_id: &str) {
-        if let Err(err) = std::fs::write(self.pending_path(chat_id), b"") {
-            tracing::warn!(chat = %chat_id, error = %err, "pending-start marker write failed");
-            return;
-        }
-        lock_set(&self.pending_starts).insert(chat_id.to_string());
-    }
-
-    /// Chats marked by [`Self::note_pending_start`] whose run never journaled.
-    pub fn pending_starts(&self) -> Result<Vec<String>, JournalError> {
-        let mut marked = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("pending") {
-                continue;
-            }
-            if let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()) {
-                marked.push(chat_id.to_string());
-            }
-        }
-        marked.sort();
-        Ok(marked)
-    }
-
-    pub fn clear_pending_start(&self, chat_id: &str) {
-        lock_set(&self.pending_starts).remove(chat_id);
-        let _ = std::fs::remove_file(self.pending_path(chat_id));
-    }
-
     /// Mark a chat whose turn the user stopped. Its journal closes only once
     /// the stopped run settles (seconds later, for a harness slow to let
     /// go): an engine that dies in between leaves a journal that reads as a
@@ -222,6 +343,14 @@ impl RunJournal {
             // comfortably exceeds concurrent runs, so eviction stays rare.
             const OPEN_FILE_CAP: usize = 16;
             if files.len() >= OPEN_FILE_CAP {
+                for (chat, journal) in files.iter_mut() {
+                    // (A failure is logged by the write; what still waits is lost
+                    // with the entry, as an error.)
+                    let _ = journal.write_pending(chat);
+                    if !journal.pending.is_empty() {
+                        tracing::error!(chat = %chat, bytes = journal.pending.len(), "journal closed with unwritten events");
+                    }
+                }
                 files.clear();
             }
             let path = self.path_for(chat_id);
@@ -233,6 +362,9 @@ impl RunJournal {
                     file,
                     next_seq,
                     needs_newline,
+                    pending: Vec::new(),
+                    pending_since: None,
+                    failing: false,
                 },
             );
         }
@@ -243,28 +375,43 @@ impl RunJournal {
             )));
         };
         let seq = journal.next_seq;
-        let line = serde_json::to_string(&JournalLine {
-            seq,
-            event: event.clone(),
-        })?;
-        let mut buf = Vec::with_capacity(line.len() + 2);
-        if journal.needs_newline {
-            buf.push(b'\n');
+        let line = serde_json::to_vec(&JournalLineRef { seq, event })?;
+        if journal.pending.is_empty() {
+            if std::mem::take(&mut journal.needs_newline) {
+                journal.pending.push(b'\n');
+            }
+            journal.pending_since = Some(std::time::Instant::now());
+            // The flusher writes it if no append comes to.
+            self.shared.wake.notify_one();
         }
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-        journal.file.write_all(&buf)?;
-        journal.file.flush()?;
-        journal.needs_newline = false;
+        journal.pending.extend_from_slice(&line);
+        journal.pending.push(b'\n');
         journal.next_seq = seq + 1;
-        drop(files);
-        // The run has journaled: the tail now speaks for it. Cleared after the
-        // write, so a crash in between still leaves a marker (boot prefers the
-        // journal's own tail when it has one).
-        if lock_set(&self.pending_starts).remove(chat_id) {
-            let _ = std::fs::remove_file(self.pending_path(chat_id));
+        let due = matches!(event, AgentEvent::Done { .. })
+            || journal.pending.len() >= FLUSH_BYTES
+            || journal
+                .pending_since
+                .is_some_and(|since| since.elapsed() >= FLUSH_AFTER);
+        if due {
+            journal.write_pending(chat_id)?;
         }
         Ok(seq)
+    }
+
+    /// Write what's waiting of a chat's journal (a run calls this with each
+    /// doc commit, so the journal is never behind its transcript).
+    pub fn flush(&self, chat_id: &str) {
+        if let Some(journal) = self.lock().get_mut(chat_id) {
+            // (A failure is logged by the write.)
+            let _ = journal.write_pending(chat_id);
+        }
+    }
+
+    /// Write what's waiting of every chat's journal.
+    pub fn flush_all(&self) {
+        for (chat, journal) in self.lock().iter_mut() {
+            let _ = journal.write_pending(chat);
+        }
     }
 
     /// Events with `seq > after_seq`, in order. A cursor ahead of the last issued seq is
@@ -274,6 +421,7 @@ impl RunJournal {
         chat_id: &str,
         after_seq: u64,
     ) -> Result<Vec<(u64, AgentEvent)>, JournalError> {
+        self.flush(chat_id);
         let path = self.path_for(chat_id);
         if !path.exists() {
             return Ok(Vec::new());
@@ -286,6 +434,7 @@ impl RunJournal {
 
     /// The last event in a chat's journal, if any (ignores a torn tail line).
     pub fn last_event(&self, chat_id: &str) -> Result<Option<(u64, AgentEvent)>, JournalError> {
+        self.flush(chat_id);
         last_valid_line(&self.path_for(chat_id))
     }
 
@@ -296,12 +445,71 @@ impl RunJournal {
         &self,
         chat_id: &str,
     ) -> Result<impl Iterator<Item = Result<(u64, AgentEvent), JournalError>>, JournalError> {
+        self.flush(chat_id);
         RevEvents::open(&self.path_for(chat_id))
+    }
+
+    /// One tool's call and (once it settled) its result, as the chat's
+    /// journal last recorded them — what `ReadToolOutput` serves the whole
+    /// output from. A subagent's tools are journaled under the chat that
+    /// started it, wrapped in [`AgentEvent::Subagent`]; they are found the
+    /// same way. Read newest-first, and only lines naming `tool_id` are
+    /// parsed, so a long journal costs a byte scan, not a parse.
+    /// `None` when the journal has no such call (an old chat whose journal
+    /// is gone, or a chat this device never ran).
+    pub fn tool_exchange(
+        &self,
+        chat_id: &str,
+        tool_id: &str,
+    ) -> Result<Option<ToolExchange>, JournalError> {
+        self.flush(chat_id);
+        let path = self.path_for(chat_id);
+        let Some(mut lines) = RevLines::open(&path)? else {
+            return Ok(None);
+        };
+        // The id as it is written in a line: a JSON string.
+        let needle = serde_json::to_string(tool_id)?;
+        let mut result: Option<ToolResultRecord> = None;
+        while let Some(raw) = lines.next_line()? {
+            if !contains(&raw, needle.as_bytes()) {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let Some((_, mut event)) = parse_line(&path, line) else {
+                continue;
+            };
+            while let AgentEvent::Subagent { event: inner, .. } = event {
+                event = *inner;
+            }
+            match event {
+                AgentEvent::ToolResult {
+                    id,
+                    output,
+                    exit_code,
+                    is_error,
+                    ..
+                } if id == tool_id && result.is_none() => {
+                    result = Some(ToolResultRecord {
+                        output,
+                        exit_code,
+                        is_error,
+                    });
+                }
+                AgentEvent::ToolCall { id, call } if id == tool_id => {
+                    return Ok(Some(ToolExchange { call, result }));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Crash-recovery scan: chat ids whose journal's last event is NOT a `Done` — their
     /// runs died mid-stream and need recovery (stamp `aborted`, close the journal).
     pub fn stale_sessions(&self) -> Result<Vec<String>, JournalError> {
+        self.flush_all();
         let mut stale = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -333,8 +541,25 @@ impl RunJournal {
     }
 }
 
-fn lock_set(set: &Mutex<HashSet<String>>) -> MutexGuard<'_, HashSet<String>> {
-    set.lock().unwrap_or_else(PoisonError::into_inner)
+/// A tool's call and its result, from the journal ([`RunJournal::tool_exchange`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolExchange {
+    /// The call as last recorded (a harness may refine it in place).
+    pub call: ToolCall,
+    /// `None` while the tool is still running.
+    pub result: Option<ToolResultRecord>,
+}
+
+/// What a tool's [`AgentEvent::ToolResult`] carried.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResultRecord {
+    pub output: Option<String>,
+    pub exit_code: Option<i32>,
+    pub is_error: bool,
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Parse every valid line; malformed lines (torn tail writes) are skipped.
@@ -573,6 +798,93 @@ mod tests {
         assert_eq!(journal.replay("chat-1", 99).unwrap().len(), 3);
     }
 
+    /// The lines on disk, read without the journal (whose reads write what
+    /// waits first).
+    fn on_disk(dir: &Path, chat: &str) -> Vec<u64> {
+        read_lines(&dir.join(format!("{chat}.jsonl")))
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect()
+    }
+
+    /// A turn's usage comes after its `Done`, and then nothing: it reaches
+    /// the file within a second or so, with no append or read to take it.
+    #[test]
+    fn an_event_left_waiting_is_written_without_another_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        journal.append("chat-1", &text("a")).unwrap();
+        journal.append("chat-1", &done()).unwrap();
+        journal.append("chat-1", &text("usage")).unwrap();
+        assert_eq!(on_disk(dir.path(), "chat-1"), vec![1, 2], "batched still");
+        let deadline = std::time::Instant::now() + IDLE_FLUSH * 5;
+        while on_disk(dir.path(), "chat-1") != vec![1, 2, 3] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiting event was never written"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Writes that fail keep what waits and retry it: once the file takes
+    /// writes again, every event is there, in order, with no gap.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_retried_not_left_as_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        journal.append("chat-1", &text("a")).unwrap();
+        journal.flush("chat-1");
+        let path = dir.path().join("chat-1.jsonl");
+        // A handle that can't write: every write fails (EBADF).
+        let writable = {
+            let mut files = journal.lock();
+            let entry = files.get_mut("chat-1").unwrap();
+            std::mem::replace(&mut entry.file, File::open(&path).unwrap())
+        };
+        assert_eq!(journal.append("chat-1", &text("b")).unwrap(), 2);
+        assert_eq!(
+            journal.append("chat-1", &done()).unwrap(),
+            3,
+            "kept to retry"
+        );
+        journal.flush("chat-1");
+        assert_eq!(on_disk(dir.path(), "chat-1"), vec![1]);
+        journal.lock().get_mut("chat-1").unwrap().file = writable;
+        assert_eq!(journal.append("chat-1", &text("c")).unwrap(), 4);
+        journal.flush("chat-1");
+        assert_eq!(on_disk(dir.path(), "chat-1"), vec![1, 2, 3, 4]);
+    }
+
+    /// Past [`MAX_PENDING`] what waits is dropped: reported as an error, and
+    /// the journal goes on from a fresh line.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_failing_past_the_cap_reports_the_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        journal.append("chat-1", &text("a")).unwrap();
+        journal.flush("chat-1");
+        let path = dir.path().join("chat-1.jsonl");
+        let writable = {
+            let mut files = journal.lock();
+            let entry = files.get_mut("chat-1").unwrap();
+            std::mem::replace(&mut entry.file, File::open(&path).unwrap())
+        };
+        let big = "x".repeat(1024 * 1024);
+        let mut failed = false;
+        for _ in 0..(MAX_PENDING / big.len() + 2) {
+            failed |= journal.append("chat-1", &text(&big)).is_err();
+        }
+        assert!(failed, "the drop was not reported");
+        journal.lock().get_mut("chat-1").unwrap().file = writable;
+        let next = journal.append("chat-1", &done()).unwrap();
+        journal.flush("chat-1");
+        assert_eq!(on_disk(dir.path(), "chat-1").last(), Some(&next));
+    }
+
     #[test]
     fn seq_continues_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -633,28 +945,6 @@ mod tests {
             journal.shutdown_interrupts().unwrap(),
             vec![("chat-b".to_string(), 42)]
         );
-    }
-
-    #[test]
-    fn pending_start_markers_survive_until_the_run_journals() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = RunJournal::open(dir.path()).unwrap();
-        journal.append("waiting", &done()).unwrap();
-        journal.append("started", &done()).unwrap();
-        journal.note_pending_start("waiting");
-        journal.note_pending_start("started");
-        journal.note_pending_start("cleared");
-        // The run's first event retires its marker; the waiting run's stays,
-        // even though its journal (the last turn's Done) reads as closed.
-        journal.append("started", &AgentEvent::TextDelta { text: "hi".into() }).unwrap();
-        journal.clear_pending_start("cleared");
-        assert_eq!(journal.pending_starts().unwrap(), vec!["waiting".to_string()]);
-        assert_eq!(journal.stale_sessions().unwrap(), vec!["started".to_string()]);
-        // A new process (engine restart) still sees the marker on disk.
-        let reopened = RunJournal::open(dir.path()).unwrap();
-        assert_eq!(reopened.pending_starts().unwrap(), vec!["waiting".to_string()]);
-        reopened.clear_pending_start("waiting");
-        assert!(reopened.pending_starts().unwrap().is_empty());
     }
 
     #[test]

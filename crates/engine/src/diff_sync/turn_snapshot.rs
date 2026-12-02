@@ -372,7 +372,6 @@ async fn snapshot_git(
         use std::os::windows::process::CommandExt;
         cmd.as_std_mut().creation_flags(0x08000000);
     }
-    cmd.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
     cmd.arg("-C").arg(root).args(args);
     cmd.env("GIT_INDEX_FILE", index);
     store.apply_to(&mut cmd);
@@ -647,11 +646,7 @@ mod tests {
     use crate::repos::Repos;
 
     async fn git(cwd: &Path, args: &[&str]) {
-        // Fixture commits must not leave detached maintenance mutating the
-        // object database while snapshot isolation is asserted. Scope this to
-        // setup commands so the snapshot itself keeps normal Git behavior.
         let output = tokio::process::Command::new("git")
-            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
             .args(args)
             .current_dir(cwd)
             .env("GIT_AUTHOR_NAME", "test")

@@ -1,638 +1,537 @@
-use anyhow::{Context, bail};
-use clap::Args;
-use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use zeron_engine::{EngineConfig, HarnessId};
-use zeron_sync::scaffold_auth::{DeviceConfig, ScaffoldConfig};
+//! Crew: a launch's Scaffold authority and device bootstrap, and the
+//! `scaffold-authority` probe (docs/crew/zgx-thin-port.md, "Scaffold
+//! sandboxes"), ported from Crew's `apps/zeron/src/crew_cli.rs`
+//! (Ashler-AI/comet). Scaffold's native runner starts a sandbox host with
+//!
+//! ```text
+//! comet --data-dir D --ipc-port 39400 headless --device-bootstrap-file F \
+//!   --edge-url E --scaffold-url S --project-scope P --deployment-id D
+//! ```
+//!
+//! (`COMET_DATA_DIR`, `COMET_EDGE_URL` and `COMET_SCAFFOLD_URL` set to the
+//! same), and restarts it the same way less the bootstrap. Here:
+//!
+//! - A command line that names an authority names all of it (the Edge, the
+//!   authority and the project; the deployment if it has one), as https
+//!   origins, never another Crew's Edge, and never with a development bearer
+//!   or a different `crew-runtime.json`. The runner's variables may only say
+//!   the same as the command line: they never name an authority or a data dir
+//!   themselves (isolation rule 1).
+//! - The bootstrap is Crew's file, read strictly: private, the owner's, a
+//!   bounded regular file (never a link), no field Crew doesn't write, and
+//!   bound to the authority. Its grant becomes the engine's device
+//!   (`zeron_engine::crew_sandbox`), which removes the file once the grant is
+//!   verified, and runs OMP by default as Crew's host does.
+//! - `scaffold-authority` prints the running host's verified grant as Crew's
+//!   does, byte for byte: the desktop's attach probe reads that line.
 
-#[derive(Debug, Default, Args)]
-pub struct RuntimeArgs {
-    #[arg(long, global = true)]
-    pub data_dir: Option<PathBuf>,
-    #[arg(long, global = true)]
-    pub ipc_port: Option<u16>,
-    #[arg(long, global = true)]
-    pub edge_url: Option<String>,
-    #[arg(long, global = true)]
-    pub scaffold_url: Option<String>,
-    #[arg(long, global = true)]
-    pub project_scope: Option<String>,
-    #[arg(long, global = true)]
-    pub deployment_id: Option<String>,
+use std::io::Read as _;
+use std::path::Path;
+
+use serde_json::Value;
+use zeron_cli::crew_args::Launch;
+use zeron_engine::crew_sandbox::{DEVICE_SESSION_FILE, DeviceLaunch, SCAFFOLD_HOST_AUTHORITY};
+use zeron_engine::scaffold_auth::{DeviceConfig, ScaffoldConfig, normalized_origin};
+use zeron_engine::{DeviceGrantAuthority, EngineConfig, HarnessId};
+
+use crate::crew_runtime;
+
+/// The largest bootstrap Crew reads (as Scaffold writes them).
+const MAX_BOOTSTRAP_BYTES: u64 = 16 * 1024;
+
+/// What a bootstrap may say: Crew's fields, `edgeUrl` optional.
+const BOOTSTRAP_FIELDS: [&str; 8] = [
+    "deviceJoinGrant",
+    "projectId",
+    "deploymentId",
+    "sessionId",
+    "deviceId",
+    "lifecycleEpoch",
+    "sandboxId",
+    "edgeUrl",
+];
+
+/// The command line's part of `config`: its authority, then its bootstrap.
+pub fn apply(config: &mut EngineConfig, launch: &Launch) -> Result<(), String> {
+    apply_with_env(config, launch, |name| std::env::var_os(name))
 }
 
-#[derive(Debug, Default, Args)]
-pub struct HeadlessArgs {
-    /// Private, one-use device bootstrap issued by Scaffold.
-    #[arg(long)]
-    pub device_bootstrap_file: Option<PathBuf>,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeSettings {
-    edge_url: Option<String>,
-    scaffold_url: Option<String>,
-    project_scope: Option<String>,
-    deployment_id: Option<String>,
-    ipc_port: Option<u16>,
-}
-
-impl RuntimeArgs {
-    pub fn config(&self, persist: bool, own_runtime: bool, headed: bool) -> anyhow::Result<EngineConfig> {
-        self.config_with_env(persist, own_runtime, headed && option_env!("COMET_PACKAGE_ENVIRONMENT").is_some(), |name| std::env::var_os(name))
-    }
-
-    fn config_with_env(
-        &self,
-        persist: bool,
-        own_runtime: bool,
-        pinned: bool,
-        mut env: impl FnMut(&str) -> Option<std::ffi::OsString>,
-    ) -> anyhow::Result<EngineConfig> {
-        let managed_child = env(zeron_engine::managed::MANAGED_ENV).is_some();
-        let isolated = !managed_child && !pinned && (persist || own_runtime)
-            && env("COMET_LOCAL_AGENT_RUNTIME").as_deref() == Some(std::ffi::OsStr::new("1"));
-        if isolated && (self.data_dir.as_ref().is_none_or(|dir| dir.as_os_str().is_empty()) || self.ipc_port.is_none()) {
-            bail!("Crew agent launches require explicit --data-dir and --ipc-port for an independent runtime");
+fn apply_with_env(
+    config: &mut EngineConfig,
+    launch: &Launch,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), String> {
+    let args = &launch.runtime;
+    if args.names_authority() {
+        let required = |value: &Option<String>, flag: &str| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{flag} is required with a Scaffold authority on the command line"))
+        };
+        let origin = |value: String, flag: &str| {
+            normalized_origin(&value).map_err(|_| {
+                format!("{flag} must be an https origin (or loopback http), with no path, query or credentials")
+            })
+        };
+        let edge = origin(required(&args.edge_url, "--edge-url")?, "--edge-url")?;
+        if crew_runtime::OTHER_EDGES.contains(&edge.as_str()) {
+            return Err(format!("{edge} is another Crew's Edge"));
         }
-        // A packaged desktop cannot inherit another environment's authority.
-        // Agent environments describe the parent engine, not an owned runtime.
-        let defaults = RuntimeArgs::default();
-        let args = if pinned { &defaults } else { self };
-        let data_dir = std::path::absolute(args.data_dir.clone().unwrap_or_else(|| crate::paths::resolve_data_dir(&mut env, pinned)))?;
-        // Only this local file can redirect a packaged desktop; never inherit a
-        // profile from its parent process or follow another profile's pointer.
-        let desktop_profile = if pinned {
-            let path = data_dir.join("desktop-profile.json");
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => {
-                    let target: PathBuf = serde_json::from_slice(&std::fs::read(&path)
-                        .context("cannot read desktop-profile.json")?)
-                        .context("desktop-profile.json must contain a JSON path string")?;
-                    if !target.is_absolute() || !target.is_dir() {
-                        bail!("desktop-profile.json must name an absolute existing profile directory");
-                    }
-                    Some(target)
+        let control = origin(required(&args.scaffold_url, "--scaffold-url")?, "--scaffold-url")?;
+        let project = required(&args.project_scope, "--project-scope")?;
+        let deployment = match &args.deployment_id {
+            None => None,
+            Some(_) => Some(required(&args.deployment_id, "--deployment-id")?),
+        };
+        if config.edge_token.as_deref().is_some_and(|token| !token.trim().is_empty()) {
+            return Err("a development bearer (ZERON_EDGE_TOKEN) and a Scaffold authority can't be used together".into());
+        }
+        if let Some(saved) = &config.scaffold
+            && (saved.control_origin != control
+                || saved.edge_origin != edge
+                || saved.project_scope != project
+                || saved.deployment_id != deployment)
+        {
+            return Err(format!("the command line names another authority than {}", crew_runtime::FILE));
+        }
+        // The runner's variables restate the command line, or nothing at all.
+        for (name, expected) in [("COMET_EDGE_URL", &edge), ("COMET_SCAFFOLD_URL", &control)] {
+            if let Some(value) = env(name).filter(|value| !value.is_empty()) {
+                let value = value.to_string_lossy();
+                if normalized_origin(&value).ok().as_ref() != Some(expected) {
+                    return Err(format!("{name} names another origin than the command line"));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            }
-        } else { None };
-        let selected_desktop_profile = desktop_profile.is_some();
-        let data_dir = desktop_profile.unwrap_or(data_dir);
-        let mut setting = |name: &str, upstream: &str| {
-            if pinned || isolated { return None; }
-            env(name).and_then(|value| value.into_string().ok()).filter(|value| !value.trim().is_empty())
-                .or_else(|| env(upstream).and_then(|value| value.into_string().ok()).filter(|value| !value.trim().is_empty()))
-        };
-        let explicit_profile = args.data_dir.is_some() || setting("COMET_DATA_DIR", "ZERON_DATA_DIR").is_some();
-        let settings_path = data_dir.join("crew-runtime.json");
-        let saved = if pinned && !selected_desktop_profile { RuntimeSettings::default() } else {
-            match std::fs::read(&settings_path) {
-                Ok(bytes) => serde_json::from_slice::<RuntimeSettings>(&bytes)
-                    .context("invalid Crew runtime configuration")?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !selected_desktop_profile => RuntimeSettings::default(),
-                Err(error) => return Err(error.into()),
-            }
-        };
-        if selected_desktop_profile && (
-            [&saved.edge_url, &saved.scaffold_url, &saved.project_scope]
-                .iter().any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
-            || saved.ipc_port.is_none_or(|port| port == 0)
-            || saved.deployment_id.as_deref().is_some_and(|value| value.trim().is_empty())
-        ) {
-            bail!("selected desktop profile requires saved Edge, Scaffold, project and nonzero IPC coordinates; deployment must be nonblank if supplied");
-        }
-        let harness_setting = setting("COMET_HARNESS", "ZERON_HARNESS");
-        let mock = harness_setting.as_deref() == Some("mock");
-        let edge_token = if mock { None } else { setting("COMET_EDGE_TOKEN", "ZERON_EDGE_TOKEN") };
-        let mut edge_url = args.edge_url.clone()
-            .or_else(|| setting("COMET_EDGE_URL", "ZERON_EDGE_URL"))
-            .or(saved.edge_url);
-        let mut scaffold_url = args.scaffold_url.clone()
-            .or_else(|| setting("COMET_SCAFFOLD_URL", "CREW_CONTROL_ORIGIN"))
-            .or(saved.scaffold_url);
-        let mut project_scope = args.project_scope.clone()
-            .or_else(|| setting("COMET_PROJECT_SCOPE", "CREW_PROJECT_SCOPE"))
-            .or(saved.project_scope);
-        let mut deployment_id = args.deployment_id.clone()
-            .or_else(|| setting("COMET_DEPLOYMENT_ID", "CREW_DEPLOYMENT_ID"))
-            .or(saved.deployment_id);
-        if mock {
-            edge_url = Some("http://127.0.0.1:27941".into());
-            scaffold_url = None;
-            project_scope = None;
-            deployment_id = None;
-        } else if edge_url.is_none() && scaffold_url.is_none() && project_scope.is_none()
-            && deployment_id.is_none() && edge_token.is_none()
-        {
-            if explicit_profile {
-                // Explicit source/dev profiles stay local without saved authority.
-                edge_url = Some("http://127.0.0.1:27941".into());
-            } else {
-                let defaults = &crate::environment::DEFAULTS;
-                edge_url = Some(defaults.edge_url.into());
-                scaffold_url = defaults.scaffold_url.map(Into::into);
-                project_scope = defaults.project_scope.map(Into::into);
-                deployment_id = defaults.deployment_id.map(Into::into);
             }
         }
-        // Canary's standalone development bearer historically uses local Edge.
-        if edge_url.is_none() && edge_token.is_some() && scaffold_url.is_none()
-            && crate::environment::DEFAULTS.scaffold_url.is_none()
+        if let Some(value) = env("COMET_DATA_DIR").filter(|value| !value.is_empty())
+            && std::path::absolute(&value).ok().as_deref() != Some(config.data_dir.as_path())
         {
-            edge_url = Some(crate::environment::DEFAULTS.edge_url.into());
+            return Err("COMET_DATA_DIR names another data dir than the command line".into());
         }
-        let edge_url = edge_url.context("custom Crew authority requires --edge-url")?;
-        if scaffold_url.is_none() && edge_token.is_none()
-            && (project_scope.is_some() || deployment_id.is_some())
-        {
-            bail!("custom Crew project or deployment requires --scaffold-url");
-        }
-        let environment_port = setting("COMET_IPC_PORT", "ZERON_IPC_PORT")
-            .map(|port| port.parse::<u16>().context("invalid Crew IPC port")).transpose()?;
-        let ipc_port = args.ipc_port.or(environment_port).or(saved.ipc_port)
-            .unwrap_or(crate::environment::DEFAULTS.ipc_port);
-        if ipc_port == 0 { bail!("Crew IPC port must be nonzero"); }
-        if edge_token.is_some() && scaffold_url.is_some() {
-            bail!("development bearer and Scaffold authority cannot be configured together");
-        }
-        let scaffold = scaffold_url.as_ref().map(|origin| {
-            let project = project_scope.as_ref().context("Scaffold login requires --project-scope")?;
-            let mut scaffold = ScaffoldConfig::new(origin, &edge_url, project);
-            scaffold.deployment_id = deployment_id.clone();
-            Ok::<_, anyhow::Error>(scaffold)
-        }).transpose()?;
-        let harness = match harness_setting.as_deref() {
-            Some("mock") => HarnessId::Mock,
-            Some("codex") => HarnessId::Codex,
-            Some("omp") => HarnessId::Omp,
-            Some("claude-code") => HarnessId::ClaudeCode,
-            Some(value) => serde_json::from_value(serde_json::Value::String(value.into()))
-                .context("unknown Crew harness")?,
-            None if scaffold.is_some() => HarnessId::Omp,
-            None => HarnessId::ClaudeCode,
-        };
-        let managed_inference = setting("COMET_INFERENCE_MODE", "ZERON_INFERENCE_MODE").as_deref() != Some("local")
-            && harness != HarnessId::Mock;
-        // These are non-secret launch coordinates, retained for Finder launches
-        // and device restarts. Credential storage belongs to the auth service.
-        // A selected profile belongs to its existing runtime; preserve even
-        // fields this binary does not understand, byte for byte.
-        if persist && scaffold.is_some() && !selected_desktop_profile {
-            std::fs::create_dir_all(&data_dir)?;
-            let settings = RuntimeSettings {
-                edge_url: Some(edge_url.clone()), scaffold_url, project_scope,
-                deployment_id, ipc_port: args.ipc_port.or(saved.ipc_port),
-            };
-            let bytes = serde_json::to_vec_pretty(&settings)?;
-            let mut file = tempfile::NamedTempFile::new_in(&data_dir)?;
-            use std::io::Write;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(&settings_path).map_err(|error| error.error)?;
-        }
-        Ok(EngineConfig {
-            data_dir, edge_url, edge_token, ipc_port, default_harness: harness,
-            org_id: None,
-            workos_client_id: None, scaffold, device: None, managed_inference,
-            device_bootstrap_file: None,
-        })
+        config.edge_url = edge.clone();
+        config.edge_token = None;
+        config.workos_client_id = None;
+        config.org_id = None;
+        let mut scaffold = ScaffoldConfig::new(control, &edge, project);
+        scaffold.deployment_id = deployment;
+        config.scaffold = Some(scaffold);
     }
+    match &launch.device_bootstrap_file {
+        Some(path) => configure_device(config, path)?,
+        // A host restarted from its durable credential runs as it was launched.
+        None if args.names_authority() && config.data_dir.join(DEVICE_SESSION_FILE).exists() => {
+            config.default_harness = HarnessId::Omp;
+        }
+        None => {}
+    }
+    Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Bootstrap {
-    device_join_grant: String,
-    project_id: String,
-    deployment_id: String,
-    session_id: String,
-    device_id: String,
-    lifecycle_epoch: u64,
-    sandbox_id: String,
-    #[serde(default)]
-    edge_url: Option<String>,
+/// Read `path`, Scaffold's device bootstrap, into `config`: the sandbox host
+/// its grant names, on the authority `config` already has.
+pub fn configure_device(config: &mut EngineConfig, path: &Path) -> Result<(), String> {
+    let bytes = read_private(path)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid device bootstrap".to_owned())?;
+    let fields = value.as_object().ok_or("invalid device bootstrap")?;
+    if let Some(unknown) = fields.keys().find(|key| !BOOTSTRAP_FIELDS.contains(&key.as_str())) {
+        return Err(format!("invalid device bootstrap: unknown field {unknown}"));
+    }
+    let text = |name: &str| -> Result<String, String> {
+        fields
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("invalid device bootstrap: {name}"))
+    };
+    let grant = text("deviceJoinGrant")?;
+    let project = text("projectId")?;
+    let deployment = text("deploymentId")?;
+    let session = text("sessionId")?;
+    let device = text("deviceId")?;
+    let sandbox = text("sandboxId")?;
+    let epoch = fields
+        .get("lifecycleEpoch")
+        .and_then(Value::as_u64)
+        .filter(|epoch| *epoch >= 1)
+        .ok_or("invalid device bootstrap: lifecycleEpoch")?;
+    let edge = match fields.get("edgeUrl") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(edge)) => Some(edge.clone()),
+        Some(_) => return Err("invalid device bootstrap: edgeUrl".into()),
+    };
+    // Scaffold's ids (its runtime profile's pattern), its device, and Crew's
+    // grant shape: `cg1.<32 hex>.<secret>`.
+    if let Some(name) = [("projectId", &project), ("deploymentId", &deployment), ("sessionId", &session),
+        ("sandboxId", &sandbox), ("deviceId", &device)]
+        .into_iter()
+        .find_map(|(name, id)| (!scaffold_id(id)).then_some(name))
+    {
+        return Err(format!("invalid device bootstrap: {name}"));
+    }
+    if device != format!("comet-scaffold-{sandbox}-e{epoch}") {
+        return Err("device bootstrap names another device than its sandbox's".into());
+    }
+    if !join_grant(&grant) {
+        return Err("invalid device bootstrap: deviceJoinGrant".into());
+    }
+    let authority = config
+        .scaffold
+        .as_ref()
+        .ok_or("device bootstrap requires a configured Scaffold authority")?;
+    if project != authority.project_scope
+        || authority.deployment_id.as_deref().is_some_and(|expected| expected != deployment)
+        || edge.is_some_and(|edge| normalized_origin(&edge).ok().as_deref() != Some(config.edge_url.as_str()))
+    {
+        return Err("device bootstrap does not match the configured authority".into());
+    }
+    config.device = Some(DeviceLaunch {
+        grant: DeviceConfig {
+            join_grant: grant,
+            device_id: device,
+            session_id: session,
+            deployment_id: deployment,
+            sandbox_id: sandbox,
+            lifecycle_epoch: epoch,
+        },
+        bootstrap_file: Some(path.to_owned()),
+    });
+    config.default_harness = HarnessId::Omp;
+    Ok(())
 }
 
-pub fn configure_device(config: &mut EngineConfig, path: &Path) -> anyhow::Result<()> {
+/// A bounded regular file that only its owner (this user) can read, opened
+/// without following a link. Nothing is read from anything else.
+fn read_private(path: &Path) -> Result<Vec<u8>, String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).context("device bootstrap unavailable")?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 16 * 1024 {
-        bail!("device bootstrap must be a bounded regular file");
+    let file = options.open(path).map_err(|_| "device bootstrap unavailable".to_owned())?;
+    let metadata = file.metadata().map_err(|_| "device bootstrap unavailable".to_owned())?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_BOOTSTRAP_BYTES {
+        return Err("device bootstrap must be a bounded regular file".into());
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid takes nothing and can't fail.
         if metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() } {
-            bail!("device bootstrap must be private and owned by the current user");
+            return Err("device bootstrap must be private and owned by the current user".into());
         }
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 16 * 1024 { bail!("device bootstrap exceeded its size limit"); }
-    let bootstrap: Bootstrap = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid device bootstrap"))?;
-    let authority = config.scaffold.as_ref().context("device bootstrap requires a configured Scaffold authority")?;
-    if bootstrap.project_id != authority.project_scope
-        || authority.deployment_id.as_deref().is_some_and(|deployment| deployment != bootstrap.deployment_id)
-        || bootstrap.edge_url.as_deref().is_some_and(|edge| edge.trim_end_matches('/') != config.edge_url.trim_end_matches('/'))
-    {
-        bail!("device bootstrap does not match the configured authority");
+    file.take(MAX_BOOTSTRAP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "device bootstrap unavailable".to_owned())?;
+    if bytes.len() as u64 > MAX_BOOTSTRAP_BYTES {
+        return Err("device bootstrap exceeded its size limit".into());
     }
-    config.device = Some(DeviceConfig {
-        join_grant: bootstrap.device_join_grant,
-        device_id: bootstrap.device_id,
-        session_id: bootstrap.session_id,
-        deployment_id: bootstrap.deployment_id,
-        sandbox_id: bootstrap.sandbox_id,
-        lifecycle_epoch: bootstrap.lifecycle_epoch,
-    });
-    config.device_bootstrap_file = Some(path.to_owned());
-    config.default_harness = HarnessId::Omp;
-    config.managed_inference = true;
-    Ok(())
+    Ok(bytes)
 }
 
+/// Scaffold's id pattern (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`).
+fn scaffold_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.bytes().enumerate().all(|(index, byte)| {
+            byte.is_ascii_alphanumeric() || (index > 0 && matches!(byte, b'.' | b'_' | b':' | b'-'))
+        })
+        && !id.is_empty()
+}
+
+/// Crew's join grant: `cg1.<32 hex>.<secret>`.
+fn join_grant(grant: &str) -> bool {
+    let mut parts = grant.split('.');
+    parts.next() == Some("cg1")
+        && parts.next().is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && parts.next().is_some_and(|secret| !secret.is_empty())
+        && parts.next().is_none()
+}
+
+/// `scaffold-authority`: the running host's verified grant, as one line.
 pub async fn scaffold_authority(ipc_port: u16, data_dir: &Path) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir)).await?;
-    let authority = client.call("ScaffoldHostAuthority", serde_json::json!({})).await?;
-    println!("{}", serde_json::to_string(&authority)?);
+    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
+        .await
+        .map_err(|error| anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({error})"))?;
+    let reply = client
+        .call(SCAFFOLD_HOST_AUTHORITY, serde_json::json!({}))
+        .await
+        .map_err(|error| anyhow::anyhow!("{SCAFFOLD_HOST_AUTHORITY}: {error}"))?;
+    println!("{}", authority_line(reply)?);
     Ok(())
 }
 
+/// The probe's line as Crew's prints it: the grant's fields in its own
+/// order (Crew's JSON keeps it; this build's maps would sort the keys).
+fn authority_line(reply: Value) -> anyhow::Result<String> {
+    let authority: DeviceGrantAuthority = serde_json::from_value(reply)?;
+    Ok(serde_json::to_string(&authority)?)
+}
 
 #[cfg(test)]
-mod runtime_tests {
+mod tests {
+    use std::io::Write as _;
+
+    use serde_json::json;
+    use zeron_cli::crew_args::RuntimeArgs;
+
     use super::*;
 
-    fn resolve(args: &RuntimeArgs, persist: bool, own_runtime: bool, vars: &[(&str, &str)]) -> anyhow::Result<EngineConfig> {
-        args.config_with_env(persist, own_runtime, false, |name| {
+    const GRANT: &str = "cg1.0123456789abcdef0123456789abcdef.enrollment-secret";
+
+    fn config(data_dir: &Path) -> EngineConfig {
+        EngineConfig {
+            data_dir: data_dir.to_path_buf(),
+            edge_url: "http://127.0.0.1:9".into(),
+            edge_token: None,
+            ipc_port: 39400,
+            default_harness: HarnessId::ClaudeCode,
+            org_id: Some("inherited".into()),
+            workos_client_id: Some("client_inherited".into()),
+            scaffold: None,
+            device: None,
+        }
+    }
+
+    /// The runner's launch, less the bootstrap.
+    fn runner(data_dir: &Path) -> Launch {
+        Launch {
+            runtime: RuntimeArgs {
+                data_dir: Some(data_dir.to_path_buf()),
+                ipc_port: Some(39400),
+                edge_url: Some("https://crew-zgx-edge-staging.cgoggins.workers.dev".into()),
+                scaffold_url: Some("https://scaffold-staging.internal.ashler.com/".into()),
+                project_scope: Some("ashler-staging".into()),
+                deployment_id: Some("ashler-staging".into()),
+            },
+            device_bootstrap_file: None,
+        }
+    }
+
+    fn resolve(launch: &Launch, vars: &[(&str, &str)]) -> Result<EngineConfig, String> {
+        let dir = launch.runtime.data_dir.clone().unwrap_or_default();
+        let mut resolved = config(&dir);
+        apply_with_env(&mut resolved, launch, |name| {
             vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).into())
+        })?;
+        Ok(resolved)
+    }
+
+    fn bootstrap() -> Value {
+        json!({
+            "deviceJoinGrant": GRANT, "projectId": "ashler-staging", "deploymentId": "ashler-staging",
+            "sessionId": "session-1", "deviceId": "comet-scaffold-sbx-1-e3", "lifecycleEpoch": 3,
+            "sandboxId": "sbx-1",
         })
     }
 
-    #[test]
-    fn custom_authority_is_not_completed_from_compiled_defaults() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("crew-runtime.json");
-        let mut args = RuntimeArgs {
-            data_dir: Some(dir.path().to_owned()), scaffold_url: Some("https://own-control.example.test".into()),
-            project_scope: Some("own-project".into()), ..Default::default()
-        };
-        assert!(resolve(&args, true, true, &[]).is_err());
-        assert!(!path.exists());
-        args.edge_url = Some("https://own-edge.example.test".into());
-        resolve(&args, true, true, &[]).unwrap();
-        let config = resolve(&RuntimeArgs { data_dir: args.data_dir.clone(), ..Default::default() }, true, true, &[]).unwrap();
-        assert_eq!(config.edge_url, "https://own-edge.example.test");
-        let authority = config.scaffold.unwrap();
-        assert_eq!(authority.control_origin, "https://own-control.example.test");
-        assert_eq!(authority.project_scope, "own-project");
-        assert!(authority.deployment_id.is_none());
-        let saved: RuntimeSettings = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert!(saved.deployment_id.is_none());
-        assert!(resolve(&args, true, true, &[("COMET_EDGE_TOKEN", "dev@own")]).is_err());
-        args.ipc_port = Some(0);
-        assert!(resolve(&args, true, true, &[]).is_err());
-    }
-
-    #[cfg(comet_default_environment = "canary")]
-    #[test]
-    fn canary_standalone_development_bearer_still_needs_no_authority_flags() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = RuntimeArgs { data_dir: Some(dir.path().to_owned()), ..Default::default() };
-        let config = resolve(&args, false, true, &[("ZERON_EDGE_TOKEN", "dev@own")]).unwrap();
-        assert_eq!(config.edge_token.as_deref(), Some("dev@own"));
-        assert!(config.scaffold.is_none());
-        assert!(!dir.path().join("crew-runtime.json").exists());
-    }
-
-    #[test]
-    fn standalone_environment_and_flags_keep_precedence() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("crew-runtime.json"), br#"{"edgeUrl":"http://saved.example.test","ipcPort":39011}"#).unwrap();
-        let mut args = RuntimeArgs { data_dir: Some(dir.path().to_owned()), ..Default::default() };
-        let vars = [("COMET_EDGE_URL", "http://native.example.test"), ("ZERON_EDGE_URL", "http://upstream.example.test"),
-            ("COMET_IPC_PORT", "39012"), ("ZERON_IPC_PORT", "39013"), ("ZERON_EDGE_TOKEN", "dev@own")];
-        let config = resolve(&args, false, true, &vars).unwrap();
-        assert_eq!(config.edge_url, "http://native.example.test");
-        assert_eq!(config.ipc_port, 39012);
-        assert_eq!(config.edge_token.as_deref(), Some("dev@own"));
-        assert!(config.scaffold.is_none());
-        assert_eq!(config.default_harness, HarnessId::ClaudeCode);
-        args.edge_url = Some("http://flag.example.test".into());
-        args.ipc_port = Some(39014);
-        let config = resolve(&args, false, true, &vars).unwrap();
-        assert_eq!(config.edge_url, "http://flag.example.test");
-        assert_eq!(config.ipc_port, 39014);
-    }
-
-    #[test]
-    fn agent_runtime_uses_own_profile_but_ipc_clients_keep_parent_port() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("parent");
-        let own = dir.path().join("own");
-        let vars = [("COMET_LOCAL_AGENT_RUNTIME", "1"), ("COMET_DATA_DIR", parent.to_str().unwrap()),
-            ("ZERON_DATA_DIR", parent.to_str().unwrap()), ("COMET_IPC_PORT", "39016"), ("ZERON_IPC_PORT", "39016"),
-            ("COMET_EDGE_URL", "https://parent-edge.example.test"), ("ZERON_EDGE_URL", "https://parent-edge.example.test"),
-            ("COMET_SCAFFOLD_URL", "https://parent-control.example.test"), ("CREW_CONTROL_ORIGIN", "https://parent-control.example.test"),
-            ("COMET_PROJECT_SCOPE", "parent-project"), ("CREW_PROJECT_SCOPE", "parent-project"),
-            ("COMET_DEPLOYMENT_ID", "parent-deployment"), ("CREW_DEPLOYMENT_ID", "parent-deployment"),
-            ("COMET_EDGE_TOKEN", "parent-secret"), ("ZERON_EDGE_TOKEN", "parent-secret"),
-            ("COMET_HARNESS", "mock"), ("ZERON_HARNESS", "mock"), ("COMET_INFERENCE_MODE", "local"),
-            ("ZERON_ORG_ID", "parent-org")];
-        for args in [RuntimeArgs::default(), RuntimeArgs { data_dir: Some(own.clone()), ..Default::default() },
-            RuntimeArgs { ipc_port: Some(39017), ..Default::default() }]
+    fn write_private(dir: &Path, value: &Value) -> std::path::PathBuf {
+        let path = dir.join("enrollment.json");
+        let mut file = tempfile::NamedTempFile::new_in(dir).unwrap();
+        file.write_all(value.to_string().as_bytes()).unwrap();
+        #[cfg(unix)]
         {
-            assert!(resolve(&args, true, true, &vars).is_err());
-            assert!(!own.exists());
-            assert!(!parent.exists());
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        std::fs::create_dir(&own).unwrap();
-        let path = own.join("crew-runtime.json");
-        let saved = br#"{"edgeUrl":"https://own-edge.example.test","scaffoldUrl":"https://own-control.example.test","projectScope":"own-project","ipcPort":39011}"#;
-        std::fs::write(&path, saved).unwrap();
-        let args = RuntimeArgs { data_dir: Some(own.clone()), ipc_port: Some(39017), ..Default::default() };
-        let config = resolve(&args, true, true, &vars).unwrap();
-        assert_eq!(config.data_dir, own);
-        assert_eq!(config.ipc_port, 39017);
-        assert_eq!(config.edge_url, "https://own-edge.example.test");
-        assert!(config.edge_token.is_none());
-        assert!(config.org_id.is_none());
-        assert_eq!(config.default_harness, HarnessId::Omp);
-        assert!(config.managed_inference);
-        let authority = config.scaffold.unwrap();
-        assert_eq!(authority.control_origin, "https://own-control.example.test");
-        assert_eq!(authority.project_scope, "own-project");
-        assert!(authority.deployment_id.is_none());
-        let persisted = std::fs::read(&path).unwrap();
-        let settings: RuntimeSettings = serde_json::from_slice(&persisted).unwrap();
-        assert_eq!(settings.ipc_port, Some(39017));
-        assert!(settings.deployment_id.is_none());
-        let client = RuntimeArgs { ipc_port: None, ..args };
-        assert_eq!(resolve(&client, false, false, &[("COMET_LOCAL_AGENT_RUNTIME", "1"), ("COMET_IPC_PORT", "39016")]).unwrap().ipc_port, 39016);
-        assert_eq!(std::fs::read(path).unwrap(), persisted);
-        assert!(!parent.exists());
+        file.persist(&path).unwrap();
+        path
     }
 
+    /// The native runner's coordinates are the engine's authority: Scaffold
+    /// mode on its Edge, no WorkOS, organization or bearer; and its
+    /// variables, saying the same, change nothing.
     #[test]
-    fn managed_engine_keeps_the_parent_injected_profile() {
+    fn the_runner_s_command_line_is_the_authority() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("managed-profile");
-        let profile_text = profile.to_str().unwrap();
+        let data = dir.path().join("crew-data");
         let vars = [
-            (zeron_engine::managed::MANAGED_ENV, "1"),
-            ("COMET_LOCAL_AGENT_RUNTIME", "1"),
-            ("COMET_DATA_DIR", profile_text),
-            ("COMET_IPC_PORT", "39018"),
-            ("COMET_EDGE_URL", "https://managed-edge.example.test"),
-            ("COMET_SCAFFOLD_URL", "https://managed-control.example.test"),
-            ("COMET_PROJECT_SCOPE", "managed-project"),
-            ("COMET_DEPLOYMENT_ID", "managed-deployment"),
-            ("COMET_HARNESS", "omp"),
+            ("COMET_DATA_DIR", data.to_str().unwrap()),
+            ("COMET_EDGE_URL", "https://crew-zgx-edge-staging.cgoggins.workers.dev"),
+            ("COMET_SCAFFOLD_URL", "https://scaffold-staging.internal.ashler.com"),
         ];
-
-        let config = resolve(&RuntimeArgs::default(), false, true, &vars).unwrap();
-
-        assert_eq!(config.data_dir, profile);
-        assert_eq!(config.ipc_port, 39018);
-        assert_eq!(config.edge_url, "https://managed-edge.example.test");
-        assert_eq!(config.default_harness, HarnessId::Omp);
-        let scaffold = config.scaffold.unwrap();
-        assert_eq!(scaffold.control_origin, "https://managed-control.example.test");
-        assert_eq!(scaffold.project_scope, "managed-project");
-        assert_eq!(scaffold.deployment_id.as_deref(), Some("managed-deployment"));
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn desktop_identity_cli_precedence_and_mock_isolation() {
-        let home = tempfile::tempdir().unwrap();
-        let profile = home.path().join("explicit-profile");
-        std::fs::create_dir(&profile).unwrap();
-        let saved = br#"{"edgeUrl":"https://saved.invalid","scaffoldUrl":"https://saved-control.invalid","projectScope":"saved","deploymentId":"saved-deployment","ipcPort":12345}"#;
-        std::fs::write(profile.join("crew-runtime.json"), saved).unwrap();
-        let env = |name: &str| -> Option<std::ffi::OsString> {
-            Some(match name {
-                "HOME" => home.path().as_os_str().to_owned(),
-                "COMET_DATA_DIR" | "ZERON_DATA_DIR" => profile.as_os_str().to_owned(),
-                "COMET_IPC_PORT" => "12346".into(),
-                "ZERON_IPC_PORT" => "12347".into(),
-                "COMET_EDGE_URL" | "ZERON_EDGE_URL" => "https://wrong.invalid".into(),
-                "COMET_SCAFFOLD_URL" | "CREW_CONTROL_ORIGIN" => "https://wrong-control.invalid".into(),
-                "COMET_PROJECT_SCOPE" | "CREW_PROJECT_SCOPE" => "wrong".into(),
-                "COMET_DEPLOYMENT_ID" | "CREW_DEPLOYMENT_ID" => "wrong-deployment".into(),
-                "COMET_EDGE_TOKEN" | "ZERON_EDGE_TOKEN" => "development-only".into(),
-                "COMET_INFERENCE_MODE" => "local".into(),
-                "COMET_HARNESS" | "ZERON_HARNESS" => "mock".into(),
-                _ => return None,
-            })
-        };
-        let args = RuntimeArgs {
-            data_dir: Some(profile.clone()), ipc_port: Some(12348),
-            edge_url: Some("https://argument.invalid".into()),
-            scaffold_url: Some("https://argument-control.invalid".into()),
-            project_scope: Some("argument".into()), deployment_id: Some("argument".into()),
-        };
-        let headed = args.config_with_env(false, true, true, env).unwrap();
-        let defaults = &crate::environment::DEFAULTS;
-        assert_eq!(headed.data_dir, crate::paths::resolve_data_dir(env, true));
-        assert_ne!(headed.data_dir, profile);
-        assert_eq!(headed.ipc_port, defaults.ipc_port);
-        assert_eq!(headed.edge_url, defaults.edge_url);
-        assert_eq!(headed.scaffold.as_ref().map(|authority| authority.control_origin.as_str()), defaults.scaffold_url);
-        assert_eq!(headed.scaffold.as_ref().map(|authority| authority.project_scope.as_str()), defaults.project_scope);
-        assert_eq!(headed.scaffold.as_ref().and_then(|authority| authority.deployment_id.as_deref()), defaults.deployment_id);
-        assert!(headed.edge_token.is_none() && headed.managed_inference);
-
-        let cli = RuntimeArgs::default().config_with_env(false, false, false, env).unwrap();
-        assert_eq!(cli.ipc_port, 12346);
-        assert_eq!(cli.data_dir, profile);
-        assert!(cli.scaffold.is_none() && cli.edge_token.is_none() && !cli.managed_inference);
-        assert_eq!(cli.default_harness, HarnessId::Mock);
-        assert_eq!(std::fs::read(profile.join("crew-runtime.json")).unwrap(), saved);
-
-        let source_env = |name: &str| match name {
-            "COMET_IPC_PORT" => Some("12346".into()), _ => None,
-        };
-        let source = RuntimeArgs { data_dir: Some(profile.clone()), ..Default::default() }
-            .config_with_env(true, true, false, source_env).unwrap();
-        assert_eq!(source.edge_url, "https://saved.invalid");
-        assert_eq!(source.scaffold.unwrap().project_scope, "saved");
-        assert_eq!(source.ipc_port, 12346);
-        let persisted: RuntimeSettings = serde_json::from_slice(&std::fs::read(profile.join("crew-runtime.json")).unwrap()).unwrap();
-        assert_eq!(persisted.ipc_port, Some(12345));
-        assert_eq!(args.config_with_env(false, false, false, env).unwrap().ipc_port, 12348);
+        let resolved = resolve(&runner(&data), &vars).unwrap();
+        assert_eq!(resolved.edge_url, "https://crew-zgx-edge-staging.cgoggins.workers.dev");
+        let scaffold = resolved.scaffold.unwrap();
+        assert_eq!(scaffold.control_origin, "https://scaffold-staging.internal.ashler.com");
+        assert_eq!(scaffold.edge_origin, "https://crew-zgx-edge-staging.cgoggins.workers.dev");
+        assert_eq!(scaffold.project_scope, "ashler-staging");
+        assert_eq!(scaffold.deployment_id.as_deref(), Some("ashler-staging"));
+        assert!(resolved.workos_client_id.is_none() && resolved.org_id.is_none() && resolved.edge_token.is_none());
+        assert!(resolved.device.is_none());
+        assert_eq!(resolved.default_harness, HarnessId::ClaudeCode, "no host yet");
+        // A host restarted from its credential runs OMP, as it was launched.
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(DEVICE_SESSION_FILE), b"{}").unwrap();
+        assert_eq!(resolve(&runner(&data), &[]).unwrap().default_harness, HarnessId::Omp);
+        // Nothing named: nothing changes, whatever the variables say.
+        let plain = resolve(&Launch::default(), &vars).unwrap();
+        assert!(plain.scaffold.is_none());
+        assert_eq!(plain.edge_url, "http://127.0.0.1:9");
     }
 
     #[test]
-    fn desktop_profile_reuses_exact_authority_without_writing_or_falling_back() {
-        let home = tempfile::tempdir().unwrap();
-        let profile = home.path().join("existing-native-profile");
-        let parent = home.path().join("hostile-parent");
-        let argument = home.path().join("hostile-argument");
-        let env = |name: &str| -> Option<std::ffi::OsString> {
-            Some(match name {
-                "HOME" => home.path().as_os_str().to_owned(),
-                "COMET_LOCAL_AGENT_RUNTIME" => "1".into(),
-                "COMET_DATA_DIR" | "ZERON_DATA_DIR" => parent.as_os_str().to_owned(),
-                "COMET_IPC_PORT" | "ZERON_IPC_PORT" => "invalid-parent-port".into(),
-                "COMET_EDGE_URL" | "ZERON_EDGE_URL" => "https://parent-edge.invalid".into(),
-                "COMET_SCAFFOLD_URL" | "CREW_CONTROL_ORIGIN" => "https://parent-control.invalid".into(),
-                "COMET_PROJECT_SCOPE" | "CREW_PROJECT_SCOPE" => "parent-project".into(),
-                "COMET_DEPLOYMENT_ID" | "CREW_DEPLOYMENT_ID" => "parent-deployment".into(),
-                "COMET_EDGE_TOKEN" | "ZERON_EDGE_TOKEN" => "parent-secret".into(),
-                "COMET_INFERENCE_MODE" | "ZERON_INFERENCE_MODE" => "local".into(),
-                "COMET_HARNESS" | "ZERON_HARNESS" => "mock".into(),
-                "ZERON_ORG_ID" => "parent-org".into(),
-                _ => return None,
-            })
-        };
-        let args = RuntimeArgs {
-            data_dir: Some(argument.clone()), ipc_port: Some(0),
-            edge_url: Some("https://argument-edge.invalid".into()),
-            scaffold_url: Some("https://argument-control.invalid".into()),
-            project_scope: Some("argument-project".into()), deployment_id: Some("argument-deployment".into()),
-        };
-        let root = crate::paths::resolve_data_dir(env, true);
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(&profile).unwrap();
-        let pointer_path = root.join("desktop-profile.json");
-        let pointer = serde_json::to_vec(&profile).unwrap();
-        let runtime_path = profile.join("crew-runtime.json");
-        let saved = br#"{ "edgeUrl":"https://native-edge.invalid", "scaffoldUrl":"https://native-control.invalid", "projectScope":"native-project", "deploymentId":"native-deployment", "ipcPort":39019, "scaffoldRuntimeArtifact":{"unknown":"preserve-exactly"} }
-"#;
-        std::fs::write(&pointer_path, &pointer).unwrap();
-        std::fs::write(root.join("crew-runtime.json"), b"untouched-default-config").unwrap();
-        std::fs::write(&runtime_path, saved).unwrap();
-        std::fs::write(profile.join("desktop-profile.json"), b"not-followed").unwrap();
-        let assert_untouched = |expected_pointer: &[u8], expected_runtime: Option<&[u8]>| {
-            assert_eq!(std::fs::read(&pointer_path).unwrap(), expected_pointer);
-            assert_eq!(std::fs::read(root.join("crew-runtime.json")).unwrap(), b"untouched-default-config");
-            assert_eq!(std::fs::read(profile.join("desktop-profile.json")).unwrap(), b"not-followed");
-            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
-            assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1 + usize::from(expected_runtime.is_some()));
-            if let Some(bytes) = expected_runtime {
-                assert_eq!(std::fs::read(&runtime_path).unwrap(), bytes);
-            } else {
-                assert!(!runtime_path.exists());
-            }
-            assert!(!parent.exists() && !argument.exists());
-        };
-        let config = args.config_with_env(true, true, true, env).unwrap();
-        assert_eq!(config.data_dir, profile);
-        assert_eq!(config.ipc_port, 39019);
-        assert_eq!(config.edge_url, "https://native-edge.invalid");
-        assert!(config.edge_token.is_none() && config.org_id.is_none() && config.workos_client_id.is_none());
-        assert_eq!(config.default_harness, HarnessId::Omp);
-        assert!(config.managed_inference);
-        let authority = config.scaffold.unwrap();
-        assert_eq!(authority.control_origin, "https://native-control.invalid");
-        assert_eq!(authority.project_scope, "native-project");
-        assert_eq!(authority.deployment_id.as_deref(), Some("native-deployment"));
-        assert_untouched(&pointer, Some(saved));
-        for deployment in [None, Some(serde_json::Value::Null), Some(serde_json::json!(" "))] {
-            let mut optional: serde_json::Value = serde_json::from_slice(saved).unwrap();
-            optional.as_object_mut().unwrap().remove("deploymentId");
-            if let Some(value) = &deployment {
-                optional["deploymentId"] = value.clone();
-            }
-            let bytes = serde_json::to_vec(&optional).unwrap();
-            std::fs::write(&runtime_path, &bytes).unwrap();
-            let result = args.config_with_env(true, true, true, env);
-            if deployment.as_ref().is_some_and(|value| value.is_string()) {
-                assert!(result.is_err());
-            } else {
-                let config = result.unwrap();
-                assert_eq!(config.data_dir, profile);
-                assert_eq!(config.ipc_port, 39019);
-                assert!(config.scaffold.unwrap().deployment_id.is_none());
-            }
-            assert_untouched(&pointer, Some(&bytes));
-        }
-        std::fs::write(&runtime_path, saved).unwrap();
-
-        let missing = home.path().join("missing-profile");
-        for invalid_pointer in [b"{".to_vec(), b"{}".to_vec(), b"null".to_vec(),
-            serde_json::to_vec("relative-profile").unwrap(), serde_json::to_vec(&missing).unwrap(),
-            serde_json::to_vec(&runtime_path).unwrap()]
-        {
-            std::fs::write(&pointer_path, &invalid_pointer).unwrap();
-            assert!(args.config_with_env(true, true, true, env).is_err());
-            assert_untouched(&invalid_pointer, Some(saved));
-            assert!(!missing.exists());
-        }
-        std::fs::write(&pointer_path, &pointer).unwrap();
-        std::fs::remove_file(&runtime_path).unwrap();
-        assert!(args.config_with_env(true, true, true, env).is_err());
-        assert_untouched(&pointer, None);
-        std::fs::write(&runtime_path, b"{").unwrap();
-        assert!(args.config_with_env(true, true, true, env).is_err());
-        assert_untouched(&pointer, Some(b"{"));
-        for field in ["edgeUrl", "scaffoldUrl", "projectScope", "ipcPort"] {
-            for invalid in [serde_json::Value::Null, if field == "ipcPort" { serde_json::json!(0) } else { serde_json::json!(" ") }] {
-                let mut incomplete: serde_json::Value = serde_json::from_slice(saved).unwrap();
-                incomplete[field] = invalid;
-                let bytes = serde_json::to_vec(&incomplete).unwrap();
-                std::fs::write(&runtime_path, &bytes).unwrap();
-                assert!(args.config_with_env(true, true, true, env).is_err(), "accepted incomplete {field}");
-                assert_untouched(&pointer, Some(&bytes));
-            }
-        }
-    }
-
-    #[test]
-    fn bootstrap_rejects_symlinks_without_consuming_credentials() {
+    fn an_authority_it_can_t_use_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        std::fs::write(&source, b"private-bootstrap").unwrap();
-        let link = dir.path().join("link");
-        symlink(&source, &link).unwrap();
-        let mut config = RuntimeArgs { data_dir: Some(dir.path().join("profile")), ..Default::default() }.config_with_env(false, false, false, |_| None).unwrap();
-        assert!(configure_device(&mut config, &link).is_err());
-        assert_eq!(std::fs::read(source).unwrap(), b"private-bootstrap");
+        let data = dir.path().join("crew-data");
+        let mut cases: Vec<(Launch, Vec<(&str, &str)>)> = Vec::new();
+        for (field, value) in [
+            ("edge", None),
+            ("scaffold", None),
+            ("project", None),
+            ("project", Some(" ")),
+            ("deployment", Some("")),
+            ("edge", Some("http://edge.example")),
+            ("edge", Some("https://edge.example/path")),
+            ("scaffold", Some("https://user@scaffold.example")),
+            // Never another Crew's Edge.
+            ("edge", Some("https://comet-staging.internal.ashler.com")),
+            ("edge", Some("http://127.0.0.1:27941")),
+        ] {
+            let mut launch = runner(&data);
+            let slot = match field {
+                "edge" => &mut launch.runtime.edge_url,
+                "scaffold" => &mut launch.runtime.scaffold_url,
+                "project" => &mut launch.runtime.project_scope,
+                _ => &mut launch.runtime.deployment_id,
+            };
+            *slot = value.map(str::to_owned);
+            cases.push((launch, Vec::new()));
+        }
+        // The runner's variables naming anything else.
+        for var in [
+            ("COMET_EDGE_URL", "https://comet-staging.internal.ashler.com"),
+            ("COMET_SCAFFOLD_URL", "https://scaffold.example"),
+            ("COMET_DATA_DIR", "/elsewhere"),
+        ] {
+            cases.push((runner(&data), vec![var]));
+        }
+        for (launch, vars) in &cases {
+            assert!(resolve(launch, vars).is_err(), "{launch:?} {vars:?}");
+        }
+        // Not beside a development bearer, nor another crew-runtime.json's.
+        let mut with_bearer = config(&data);
+        with_bearer.edge_token = Some("dev@org".into());
+        assert!(apply_with_env(&mut with_bearer, &runner(&data), |_| None).is_err());
+        let mut with_file = config(&data);
+        with_file.scaffold = Some(ScaffoldConfig::new("https://other.example", "https://edge.example", "p"));
+        assert!(apply_with_env(&mut with_file, &runner(&data), |_| None).is_err());
     }
 
+    /// The bootstrap Platform's runner hands over: the host it names, with
+    /// OMP by default, and the file kept for the engine to remove.
     #[test]
-    fn bootstrap_requires_the_configured_deployment() {
+    fn a_bootstrap_names_the_host() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = RuntimeArgs {
-            data_dir: Some(dir.path().join("profile")),
-            edge_url: Some("https://edge.invalid".into()),
-            scaffold_url: Some("https://control.invalid".into()),
-            project_scope: Some("project".into()),
-            deployment_id: Some("expected".into()),
-            ..Default::default()
-        }.config_with_env(false, false, false, |_| None).unwrap();
-        let mut bootstrap = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        let mut value = serde_json::json!({
-            "deviceJoinGrant":"private", "projectId":"project", "deploymentId":"other",
-            "sessionId":"session", "deviceId":"device", "lifecycleEpoch":1,
-            "sandboxId":"sandbox", "edgeUrl":"https://edge.invalid"
+        let path = write_private(dir.path(), &bootstrap());
+        let mut launch = runner(&dir.path().join("crew-data"));
+        launch.device_bootstrap_file = Some(path.clone());
+        let resolved = resolve(&launch, &[]).unwrap();
+        let device = resolved.device.expect("a host");
+        assert_eq!(device.grant.join_grant, GRANT);
+        assert_eq!(device.grant.device_id, "comet-scaffold-sbx-1-e3");
+        assert_eq!(device.grant.session_id, "session-1");
+        assert_eq!(device.grant.sandbox_id, "sbx-1");
+        assert_eq!(device.grant.deployment_id, "ashler-staging");
+        assert_eq!(device.grant.lifecycle_epoch, 3);
+        assert_eq!(device.bootstrap_file.as_deref(), Some(path.as_path()));
+        assert_eq!(resolved.default_harness, HarnessId::Omp);
+        assert!(path.exists(), "the engine removes it, once its grant is verified");
+        // The Edge Scaffold names, when it does, is the command line's.
+        let mut with_edge = bootstrap();
+        with_edge["edgeUrl"] = json!("https://crew-zgx-edge-staging.cgoggins.workers.dev");
+        write_private(dir.path(), &with_edge);
+        assert!(resolve(&launch, &[]).is_ok());
+    }
+
+    /// Crew's `bootstrap_requires_the_configured_deployment`, and what else
+    /// binds it: the project, the Edge, the device, the grant, and Crew's
+    /// fields alone.
+    #[test]
+    fn a_bootstrap_bound_elsewhere_or_unknown_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = runner(&dir.path().join("crew-data"));
+        launch.device_bootstrap_file = Some(dir.path().join("enrollment.json"));
+        for (field, patch) in [
+            ("deploymentId", json!("other")),
+            ("projectId", json!("other")),
+            ("edgeUrl", json!("https://other-edge.example")),
+            ("edgeUrl", json!(7)),
+            ("deviceId", json!("comet-scaffold-sbx-1-e4")),
+            ("deviceId", json!("device")),
+            ("sandboxId", json!("sbx 1")),
+            ("lifecycleEpoch", json!(0)),
+            ("lifecycleEpoch", json!("3")),
+            ("deviceJoinGrant", json!("cs1.0123456789abcdef0123456789abcdef.secret")),
+            ("deviceJoinGrant", json!("cg1.short.secret")),
+            ("deviceJoinGrant", json!("cg1.0123456789abcdef0123456789abcdef.")),
+            ("sessionId", json!(null)),
+            ("unexpected", json!("field")),
+        ] {
+            let mut value = bootstrap();
+            value[field] = patch;
+            write_private(dir.path(), &value);
+            let refused = resolve(&launch, &[]);
+            assert!(refused.is_err(), "{field}: {value}");
+        }
+        // Without an authority there's nothing to bind it to.
+        write_private(dir.path(), &bootstrap());
+        let mut bare = config(&dir.path().join("crew-data"));
+        assert!(configure_device(&mut bare, launch.device_bootstrap_file.as_deref().unwrap()).is_err());
+        assert!(bare.device.is_none());
+    }
+
+    /// Crew's `bootstrap_rejects_symlinks_without_consuming_credentials`, and
+    /// what else a bootstrap file must be.
+    #[cfg(unix)]
+    #[test]
+    fn a_bootstrap_is_a_private_regular_file_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = runner(&dir.path().join("crew-data"));
+        let source = write_private(dir.path(), &bootstrap());
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        launch.device_bootstrap_file = Some(link);
+        assert!(resolve(&launch, &[]).is_err(), "a link is never followed");
+        assert!(source.exists(), "and nothing is consumed");
+        launch.device_bootstrap_file = Some(source.clone());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(resolve(&launch, &[]).is_err(), "readable by others");
+        std::fs::write(&source, vec![b' '; MAX_BOOTSTRAP_BYTES as usize + 1]).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(resolve(&launch, &[]).is_err(), "too large");
+        std::fs::write(&source, b"").unwrap();
+        assert!(resolve(&launch, &[]).is_err(), "empty");
+        std::fs::write(&source, b"[]").unwrap();
+        assert!(resolve(&launch, &[]).is_err(), "not an object");
+        launch.device_bootstrap_file = Some(dir.path().to_path_buf());
+        assert!(resolve(&launch, &[]).is_err(), "a folder");
+        launch.device_bootstrap_file = Some(dir.path().join("missing.json"));
+        assert!(resolve(&launch, &[]).is_err(), "missing");
+    }
+
+    /// The probe's line is Crew's, whatever order the reply's keys came in:
+    /// this build's maps sort them, Crew's keep the grant's own order.
+    #[test]
+    fn the_probe_prints_crew_s_line() {
+        let sorted = json!({
+            "capabilities": ["session.read", "session.sync.write", "session.chat", "session.control",
+                "session.annotate", "session.files", "session.environment"],
+            "deviceId": "comet-scaffold-sbx-1-e3", "expiresAt": 1_800_000_000_000_i64,
+            "grantId": "0123456789abcdef0123456789abcdef", "lifecycleEpoch": 3,
+            "principalSubject": "owner@example.com", "sandboxId": "sbx-1",
+            "scope": {"deploymentId": "ashler-staging", "projectId": "ashler-staging", "sessionId": "session-1"},
         });
-        bootstrap.write_all(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
-        assert!(configure_device(&mut config, bootstrap.path()).is_err());
-        assert!(config.device.is_none());
-        value["deploymentId"] = "expected".into();
-        std::fs::write(bootstrap.path(), serde_json::to_vec(&value).unwrap()).unwrap();
-        configure_device(&mut config, bootstrap.path()).unwrap();
-        assert_eq!(config.device.as_ref().unwrap().deployment_id, "expected");
+        assert_eq!(
+            authority_line(sorted).unwrap(),
+            r#"{"grantId":"0123456789abcdef0123456789abcdef","expiresAt":1800000000000,"principalSubject":"owner@example.com","scope":{"projectId":"ashler-staging","deploymentId":"ashler-staging","sessionId":"session-1"},"sandboxId":"sbx-1","deviceId":"comet-scaffold-sbx-1-e3","lifecycleEpoch":3,"capabilities":["session.read","session.sync.write","session.chat","session.control","session.annotate","session.files","session.environment"]}"#
+        );
+        assert!(authority_line(json!({"grantId": "g"})).is_err(), "only a whole grant is printed");
     }
-
 }

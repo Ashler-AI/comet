@@ -46,6 +46,22 @@ Stops new whales being born. No protocol changes; additive on the existing s2 ro
   claude harness emits none.
 - Old readers: both fields are already serde-additive; old app versions render the
   summary as if it were the output. Acceptable.
+- **Exception: command output tail (2026-11-03, user decision, #1168).** A command
+  (Exec) tool part keeps the redacted end of its output: its last **10 lines or
+  1 KB**, whichever is less, plus additive `exitCode`, `outputBytes` (the whole
+  output's size) and `outputTruncated` (written only when earlier output was cut).
+  Secrets are redacted before the cut (`zeron_proto::redact::redact_command_output`),
+  and commands that print secrets by nature (`env`, `cat .env`, `gh auth token`, …)
+  keep only a "not kept" note. So a session grows by at most ~1 KB per command, the
+  sync budget above still holds, and every other tool's output stays out of the doc.
+  The full output stays in the host's run journal and is never synced. With a cut
+  tail the part also carries `outputLines` (the whole output's line count), and a
+  reader who expands the command asks the host for the rest: `ReadToolOutput
+  {chatId, toolId, offset}` (relay-forwardable, answered only by the chat's host,
+  not open to agents' scoped token) reads the call and result from the journal and
+  serves the output's last 1 MB in 48 KB chunks, through the same withholding and
+  redaction as the tail (`zeron_doc::command_output_end`). Commands only; a chat
+  whose journal is gone answers that the output isn't kept.
 
 **A2. Output sidecar.** *[PARKED 2026-08-10 (v0.1.30): product call — no R2
 uploads for now. The fold keeps small outputs inline (≤160 chars,
@@ -61,6 +77,9 @@ check. Host uploads are debounced/batched per commit tick, fire-and-forget (a lo
 upload degrades to "full output unavailable", never blocks the doc). UI fetches on
 expand; offline shows the summary + a greyed affordance.
 
+Attachment bytes on their way to a Cloud machine use this bucket too, under a route of their
+own (`/blob/{chatId}/attachments/{uploadId}`; see `docs/design/cloud-attachments.md`).
+
 **A3. UI.** Tool-part expansion fetches `outputRef` lazily; render summary inline.
 
 Estimate: 2–3 days. Ships in the next release; immediately cuts new-session growth ~7×.
@@ -75,9 +94,12 @@ anywhere in the class.** With this, `edge/src/session-doc/` (the TS schema mirro
 the wasm bundling alias eventually die with s2.
 
 **Storage** (DO SQLite):
-- `rows(seq INTEGER PRIMARY KEY, device TEXT, batch_id TEXT UNIQUE, bytes BLOB)` —
+- `rows(seq INTEGER PRIMARY KEY, device TEXT, batch_id TEXT, bytes BLOB)` —
   opaque Loro update blobs. Per-row cap 1 MB (post-strip updates are KB-scale;
-  oversized rows are rejected at the header, matching today's discipline).
+  oversized rows are rejected at the header, matching today's discipline). A push
+  writes only this row (one billed row; two in rooms created while `batch_id` was
+  indexed). The head is derived from the rows and the floor; the stored head copy
+  and per-device push counts flush with the alarm, at most every five minutes.
 - checkpoint blob via `blobs.ts` chunking + `meta`: `owner`, `seqFloor`,
   `checkpointFrontier BLOB` (opaque, client-written), `checkpointSize`,
   `checkpointSeq`, `tailDirty`.
@@ -121,20 +143,6 @@ tracking, pending-push queue with batch ids, hello/backfill/live loop, frontier
 comparison for checkpoint skip, reconnect/backoff/wake plumbing reused from the
 existing supervisor machinery. The layered liveness model (ping lease, join deadline,
 probe clock) carries over — those lessons are transport-level, not CRDT-level.
-
-Native local-update publication preserves commit order before rows enter the
-durable chat outbox. The vendored Loro emitter stages each update while holding
-the commit/oplog lock, then drains a serialized FIFO after releasing that lock.
-Observer-triggered edits, reentrant callbacks and competing commit threads cannot
-publish a dependent update ahead of its predecessor. Receivers still reject
-incomplete causal history without advancing the durable cursor; historical
-out-of-order rows require ordinary catch-up or a covering checkpoint.
-
-The Edge also serializes each socket's inbound frames across asynchronous
-authorization and dispatch; different sockets remain independent. Every frame
-is reauthorized at the queue head. Active and queued input is bounded to 300
-frames/8 MiB per socket and 1,200 frames/32 MiB per isolate. Close, revocation or
-overflow discards queued input; active input stays charged until it settles.
 
 **C2. Store migration** (`crates/sync/src/store.rs` MIGRATIONS — append entry #N):
 `ALTER TABLE snapshots ADD COLUMN cursor INTEGER; ADD COLUMN epoch INTEGER` — cursor
@@ -181,22 +189,6 @@ whale outputs stay viewable!), write fresh Loro doc with `meta.epoch = 2`. The
 1 MB whale becomes ~160 KB with zero information loss. Commands: copy only unresolved
 ledger entries (dedupe via `evaluate_command` + the mark-before-execute
 `processed_commands` table protects against re-execution).
-
-Migration 10 appends `processed_commands.outcome` to the unchanged first nine
-migrations. The host saves a terminal command status/resolution before
-acknowledging execution. A relay can finish before the sender-owned command row
-arrives; the drain publishes the durable result on that row without re-executing
-or copying the command. Existing schema-10 Boat stores retain their claims and
-outcomes; older stores append the nullable column once. NULL outcomes retain
-interrupted-execution rejection, never permission to replay.
-
-In-process execution ownership follows the relay/drain future: cancellation
-releases that ownership without clearing durable consumption. Preparation
-receipts are observational, not an execution queue; under the same ownership
-lock, the drain reconciles a saved result or rejects an interrupted claim and
-publishes the watched transcript immediately. Local profile import carries
-known outcomes and fills unknown results without replacing a destination's
-known outcome. Legacy Crew imports keep their unknown-outcome semantics.
 
 **M2. Cutover signal.** The registry chat row gains a `roomGen` field (per-field HLC
 LWW like everything else): absent/1 = s2, 2 = chat2. The host flips it in the same
@@ -253,44 +245,6 @@ explicit request; the real healing is M1.
 - Exit criterion mirroring the registry migration: `churn_stays_bounded` equivalent —
   N days of streaming on a chat2 room, rows never exceed the checkpoint threshold ×2.
 
-### Current staging-native Edge smoke
-
-`edge/scripts/smoke.mjs` exercises the actual Worker over loopback HTTP and
-WebSockets, not the retired session/workspace protocol. It refuses remote hosts
-and requires `AUTH_MODE=dev`, `ENVIRONMENT=local`, and project/deployment `local`.
-It does not contact Scaffold or use real grants, release credentials, or cloud
-storage. From `edge/`, install the locked dependencies with `npm ci`, then run:
-
-```sh
-npx wrangler dev --local --env staging \
-  --ip 127.0.0.1 --port 27640 \
-  --var AUTH_MODE:dev --var ENVIRONMENT:local \
-  --var SCAFFOLD_PROJECT_SCOPE:local \
-  --var SCAFFOLD_DEPLOYMENT_ID:local \
-  --var SCAFFOLD_CONTROL_PLANE_URL:http://127.0.0.1:8788 \
-  --persist-to "$(mktemp -d /tmp/crew-native-edge-smoke.XXXXXX)"
-```
-
-In another terminal, also from `edge/`:
-
-```sh
-node scripts/smoke.mjs http://127.0.0.1:27640
-npx vitest run src/staging-routes.test.ts
-```
-
-The smoke checks two-peer registry backfill and bidirectional row convergence,
-private-user isolation, two-peer chat2 opaque-byte backfill/live relay, ownership,
-checkpoint and Range reads, and private R2 tool-blob round trips through
-`/blob/:chatId/:partId`. It also checks missing/wrong-scope credentials, traversal,
-and retired session/workspace routes. Native `/attachments/*` returns HTTP 410
-(`legacy_attachments_retired`) after authentication: it never acknowledges and
-discards an upload. Legacy migration attachment reads belong only to the separate
-retirement adapter, not this native service.
-
-Use fresh temporary persistence for each run; stop the local Worker and remove
-only that owned temporary directory afterward. This is a synthetic transport
-smoke, not a staging deployment, live migration, or inference verification.
-
 ## Sequencing summary
 
 | Step | What | Size |
@@ -303,56 +257,3 @@ smoke, not a staging deployment, live migration, or inference verification.
 
 Roughly three weeks end-to-end with bake time, front-loaded so the bleeding (new
 whales) stops in the first release.
-
-## Imported original-epoch history publication
-
-An offline Crew import queues ordinary registry upserts, but its retained chat
-host is the absent original guest. Startup registry sync therefore publishes the
-rows; the host-only checkpoint bootstrap cannot publish those cold snapshots.
-Do not adopt the chats or start/recover their old executions to work around this.
-
-After the offline export/import has finished into the fresh **owner controller's
-selected Scaffold profile store**, start that existing native controller with its
-isolated data root, current owner login, project/deployment, and native Edge:
-
-```sh
-comet --data-dir "$OWNER_DATA" --ipc-port "$PORT" \
-  --edge-url "$NATIVE_EDGE" --scaffold-url "$CONTROL" \
-  --project-scope "$PROJECT" --deployment-id "$DEPLOYMENT" headless
-```
-
-In another terminal, publish every explicitly selected terminal session:
-
-```sh
-comet --data-dir "$OWNER_DATA" --ipc-port "$PORT" \
-  session publish-imported "$SESSION1" "$SESSION2"
-```
-
-`OWNER_DATA` is the installation root used for the fresh owner import, not the
-`docs.sqlite3` store directory. This command uses that controller's local IPC;
-it neither creates a guest grant nor reconnects the original physical sandbox.
-Each selected ID invokes `PublishImportedCrewSession {logicalSessionId}`.
-Authenticated DeviceRoom forwarding may additionally supply `targetDeviceId`.
-No caller path, snapshot, proof, or report is accepted. Owner controller authority
-is required locally and on the relay; sandbox/peer capabilities cannot publish.
-
-The RPC first performs the same current-profile verification as
-`VerifyImportedCrewSession`, requires an original-epoch marker, checks the exact
-stored snapshot digest again, and sends those bytes through the native checkpoint
-transport with `seqCovered=0`. It never opens, rebuilds, adopts, or executes the
-session. An advanced room floor fails closed. It then waits up to 120 seconds
-for the ordinary registry sync to acknowledge the original guest device ID,
-session scope, and original-epoch marker. A timeout/error is not publication proof;
-earlier successful uploads remain and the explicit command can be retried.
-Imported source evidence and attachment copies/aliases remain in the owner profile.
-
-The response is `{report, originalEpochHistoryProofJson}`. It is **not** the
-control-plane activation receipt: the control plane independently invokes
-`VerifyImportedCrewSession`, fetches native Edge `GET /chat2/:id/checkpoint`,
-compares the raw body SHA-256 with `report.destinationSnapshotsSha256[id]`, and
-fetches `GET /registry/:project/rows` to verify the original identity/scope/marker
-before its generation-CAS. Never replace those reads with a caller report POST.
-
-Focused checks (not part of the operator procedure):
-`cargo test -p zeron-engine imported_checkpoint_posts_exact_bytes_and_rejects_advanced_floor`
-and `cargo test -p zeron-engine imported_profile_verification`.

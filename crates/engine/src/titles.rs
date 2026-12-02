@@ -27,7 +27,6 @@ struct Inner {
     registry: Arc<HarnessRegistry>,
     repos: Repos,
     in_flight: Mutex<HashSet<String>>,
-    crew: std::sync::OnceLock<crate::crew::CrewServices>,
 }
 
 #[derive(Clone)]
@@ -43,13 +42,8 @@ impl TitleGenerator {
                 registry,
                 repos,
                 in_flight: Mutex::new(HashSet::new()),
-                crew: std::sync::OnceLock::new(),
             }),
         }
-    }
-
-    pub(crate) fn set_crew(&self, crew: crate::crew::CrewServices) {
-        let _ = self.inner.crew.set(crew);
     }
 
     /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
@@ -96,14 +90,8 @@ impl TitleGenerator {
             return Ok(()); // already named
         }
 
-        let generated = if self.inner.registry.managed_inference() {
-            let crew = self.inner.crew.get().ok_or_else(|| EngineError::Other(
-                "Crew-managed title generation requires verified sign-in".into(),
-            ))?;
-            Some(crew.generate_title(chat_id, prompt).await?)
-        } else {
-            self.run_title_model(harness_id, prompt, cwd).await
-        };
+        tracing::debug!(target: "first_word", chat = %chat_id, "title: start");
+        let generated = self.run_title_model(harness_id, prompt, cwd).await;
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
@@ -224,16 +212,19 @@ impl TitleGenerator {
                 auto_approve: false,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 attachments: Vec::new(),
                 resume: None,
                 worktree: None,
                 env: Default::default(),
+                extra_mcp: Vec::new(),
             };
             // A Cloud device's credential broker supplies the CLI's login;
             // without one there is no title to generate.
             self.inner
                 .registry
-                .prepare_run(harness_id, &mut request)
+                .prepare_run(harness_id, None, &mut request)
                 .await
                 .ok()?;
             match tokio::time::timeout(
@@ -262,16 +253,67 @@ impl TitleGenerator {
     }
 }
 
+/// A new chat's title, held until its agent has answered: the agent's first
+/// output, or its run ending without any. Titling starts a second agent
+/// process (a small model), and started beside the chat's own agent it
+/// competed with that agent's startup — the moments before the first word —
+/// for the CPU. Started once the reply is coming, the title still lands a
+/// moment after the first word.
+pub(crate) struct TitleAfterFirstOutput {
+    titles: TitleGenerator,
+    chat_id: String,
+    harness: HarnessId,
+    prompt: String,
+    cwd: String,
+    fired: bool,
+}
+
+impl TitleAfterFirstOutput {
+    pub(crate) fn new(titles: TitleGenerator, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) -> Self {
+        Self {
+            titles,
+            chat_id: chat_id.to_owned(),
+            harness,
+            prompt: prompt.to_owned(),
+            cwd: cwd.to_owned(),
+            fired: false,
+        }
+    }
+
+    /// Start titling now (once).
+    pub(crate) fn fire(&mut self) {
+        if std::mem::replace(&mut self.fired, true) {
+            return;
+        }
+        // (Dropped outside a runtime, a shutdown's: nothing to start it on.)
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        tracing::debug!(target: "first_word", chat = %self.chat_id, "title: released");
+        self.titles
+            .maybe_generate(&self.chat_id, self.harness, &self.prompt, &self.cwd);
+    }
+}
+
+/// A run that ends before any output (a failed start, a Stop) still titles
+/// its chat, as it did when titling started with the run.
+impl Drop for TitleAfterFirstOutput {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 /// The cheapest model a harness offers (zeron's `cheapestModel` heuristic):
-/// prefer a small-tier name (haiku/mini/nano/flash/small/lite), else the last
-/// listed model; `None` when the catalog is empty (harness picks its default).
+/// prefer a small-tier name (haiku/mini/nano/flash/small/lite, and Codex's
+/// luna: Crew titles on Agent Auth's shared accounts), else the last listed
+/// model; `None` when the catalog is empty (harness picks its default).
 fn cheapest_model(models: &[Model]) -> Option<String> {
     if models.is_empty() {
         return None;
     }
     let small = models.iter().find(|m| {
         let haystack = format!("{} {}", m.id, m.label).to_lowercase();
-        ["haiku", "mini", "nano", "flash", "small", "lite"]
+        ["haiku", "mini", "nano", "flash", "small", "lite", "luna"]
             .iter()
             .any(|tier| haystack.contains(tier))
     });
@@ -300,7 +342,6 @@ async fn collect_text(
     let interrupt = CancellationToken::new();
     let _cancel_on_drop = interrupt.clone().drop_guard();
     let controls = RunControls {
-        context: None,
         realtime: None,
         execution_lease,
         request_input: Box::new(|_questions: Vec<UserInputQuestion>| {
@@ -356,8 +397,10 @@ mod tests {
 
     fn model(id: &str, label: &str) -> Model {
         Model {
+            default: false,
             id: id.into(),
             label: label.into(),
+            provider: None,
             description: None,
             reasoning_levels: vec![],
             options: vec![],
@@ -375,6 +418,13 @@ mod tests {
         let no_small = vec![model("opus-4", "Opus"), model("sonnet-4", "Sonnet")];
         assert_eq!(cheapest_model(&no_small).as_deref(), Some("sonnet-4"));
         assert_eq!(cheapest_model(&[]), None);
+        // Codex's, as its CLI lists them: its small tier is luna.
+        let codex = vec![
+            model("gpt-6.2-sol", "GPT-6.2-Sol"),
+            model("gpt-6-luna", "GPT-6-Luna"),
+            model("gpt-5.5", "GPT-5.5"),
+        ];
+        assert_eq!(cheapest_model(&codex).as_deref(), Some("gpt-6-luna"));
     }
 
     #[tokio::test]
@@ -405,10 +455,13 @@ mod tests {
             auto_approve: false,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             resume: None,
             attachments: vec![],
             worktree: None,
             env: Default::default(),
+            extra_mcp: Vec::new(),
         };
         let result = collect_text(&harness, request, None).await;
         assert!(

@@ -22,9 +22,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use zeron_proto::AccessToken;
 
 use crate::{RpcClient, RpcError, RpcService, serve_connection};
 
@@ -35,6 +34,28 @@ pub const RELAY_KIND: &str = " relay";
 pub const NUDGE_KIND: &str = "nudge";
 /// The RPC stream over the relay: both `s` (stream id) and `k` (kind) are `"rpc"`.
 pub const RPC_KIND: &str = "rpc";
+
+/// A client that reassembles [`RPC_CHUNK_KIND`] says so in its RPC frames' stream
+/// id. The relay passes `s` through and older hosts don't read it, so neither
+/// needs to change for a new client; the frames stay `k: "rpc"`.
+const RPC_CHUNKS_STREAM: &str = "rpc.chunks";
+/// One piece of a large RPC reply. `s` is [`CHUNK_MORE`] or [`CHUNK_LAST`]. A
+/// connection's replies go out one at a time, so pieces never interleave.
+const RPC_CHUNK_KIND: &str = "rpc-chunk";
+const CHUNK_MORE: &str = "more";
+const CHUNK_LAST: &str = "last";
+/// A reply larger than this travels in pieces this big. A long chat's
+/// transcript is one reply, and the relay is no place for one message: past
+/// 32 MiB (measured on workerd) the runtime closes the HOST's socket, which
+/// takes down every client of the device, and Cloudflare documents far lower
+/// message limits elsewhere. Half a MiB stays under all of them.
+const RPC_CHUNK_BYTES: usize = 512 << 10;
+/// The most a client that can't reassemble will take in one frame: tungstenite's
+/// default cap, in builds before [`RPC_CHUNKS_STREAM`]. Past it the frame ends
+/// that client's whole link, so it gets an error for the one request instead.
+const MAX_UNCHUNKED_REPLY_BYTES: usize = (16 << 20) - 4096;
+/// Largest reply a client reassembles. The cap only stops runaways.
+const MAX_REASSEMBLED_BYTES: usize = 512 << 20;
 
 /// Relay error codes (payload `{"error": code}` on [`RELAY_KIND`] frames).
 pub const HOST_OFFLINE: &str = "host_offline";
@@ -137,6 +158,12 @@ pub struct DeviceFrameHeader {
     /// Routing: client → host origin (stamped by the relay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The calling device, verified by the edge (client → host only): set
+    /// by the room from a dial whose proof checked out
+    /// ([`CallerProof`]), never from a client's own frame. Absent: the
+    /// caller is an unknown device of the account.
+    #[serde(default, rename = "fromDevice", skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
 }
 
 impl DeviceFrameHeader {
@@ -146,6 +173,7 @@ impl DeviceFrameHeader {
             k: k.into(),
             to: None,
             from: None,
+            from_device: None,
         }
     }
 
@@ -234,66 +262,6 @@ pub fn device_room_ws_url(
     format!("{ws_base}/device/{device_id}/ws?role={role}{conn}&token={token}")
 }
 
-fn directional_peer_url(
-    edge_url: &str,
-    device_id: Option<&str>,
-    session_id: &str,
-    deployment_id: Option<&str>,
-    token: &str,
-    params: &serde_json::Value,
-) -> Result<String, RpcError> {
-    let source = params["command"]["sourceChatId"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| RpcError::BadParams("Missing peer source session".into()))?;
-    let source_device = params["command"]["sourceDeviceId"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| RpcError::BadParams("Missing peer source device".into()))?;
-    let mut url = url::Url::parse(edge_url)
-        .map_err(|_| RpcError::BadParams("Invalid Crew Edge origin".into()))?;
-    let scheme = match url.scheme() {
-        "https" => "wss",
-        "http" => "ws",
-        _ => return Err(RpcError::BadParams("Invalid Crew Edge scheme".into())),
-    };
-    url.set_scheme(scheme)
-        .map_err(|_| RpcError::BadParams("Invalid Crew Edge origin".into()))?;
-    url.set_query(None);
-    url.set_fragment(None);
-    {
-        let mut path = url
-            .path_segments_mut()
-            .map_err(|_| RpcError::BadParams("Invalid Crew Edge origin".into()))?;
-        path.clear();
-        if let Some(device) = device_id {
-            path.extend(["device", device, "ws"]);
-        } else {
-            path.extend(["session", session_id, "peer", "ws"]);
-        }
-    }
-    {
-        let mut query = url.query_pairs_mut();
-        query
-            .append_pair("connId", &uuid::Uuid::new_v4().to_string())
-            .append_pair("token", token)
-            .append_pair("sourceSessionId", source)
-            .append_pair("sourceDeviceId", source_device);
-        if device_id.is_some() {
-            query
-                .append_pair("role", "client")
-                .append_pair("purpose", "peer-reply")
-                .append_pair("peerSessionId", session_id);
-            if let Some(deployment) = deployment_id {
-                query.append_pair("peerDeploymentId", deployment);
-            }
-        } else if let Some(deployment) = deployment_id {
-            query.append_pair("deploymentId", deployment);
-        }
-    }
-    Ok(url.into())
-}
-
 // ---------------------------------------------------------------------------
 // Token source — the auth seam
 // ---------------------------------------------------------------------------
@@ -320,10 +288,7 @@ impl From<TokenError> for zeron_sync::SyncError {
 /// down authenticated sockets; temporary failures keep their supervisors alive.
 #[async_trait]
 pub trait TokenSource: Send + Sync + 'static {
-    async fn token(&self) -> Result<AccessToken, TokenError>;
-
-    /// Reject only the credential generation used by the failed connection.
-    fn invalidate(&self, generation: u64);
+    async fn token(&self) -> Result<String, TokenError>;
 
     /// Changes whenever credentials become available or are replaced. Long-lived
     /// supervisors use this to retry immediately instead of waiting for backoff.
@@ -346,29 +311,9 @@ pub struct StaticToken(pub String);
 
 #[async_trait]
 impl TokenSource for StaticToken {
-    async fn token(&self) -> Result<AccessToken, TokenError> {
-        Ok(AccessToken {
-            value: self.0.clone(),
-            generation: 0,
-        })
+    async fn token(&self) -> Result<String, TokenError> {
+        Ok(self.0.clone())
     }
-
-    fn invalidate(&self, _generation: u64) {}
-}
-
-async fn connect_authenticated(
-    url: &str,
-    token: &dyn TokenSource,
-    generation: u64,
-) -> Result<zeron_sync::dial::WsStream, RpcError> {
-    zeron_sync::dial::connect_ws(url).await.map_err(|error| {
-        if matches!(&error, tokio_tungstenite::tungstenite::Error::Http(response)
-            if response.status().as_u16() == 401)
-        {
-            token.invalidate(generation);
-        }
-        RpcError::Transport(format!("device room unreachable: {error}"))
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +331,10 @@ pub struct HostRelayConfig {
     pub token: Arc<dyn TokenSource>,
     /// Reconnect delay after a session ends (a small jitter is added).
     pub retry: Duration,
+    /// The most jitter added to a reconnect.
+    pub max_jitter: Duration,
+    /// Called each time the relay joins the room.
+    pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HostRelayConfig {
@@ -399,7 +348,38 @@ impl HostRelayConfig {
             device_id: device_id.into(),
             token,
             retry: Duration::from_secs(5),
+            max_jitter: Duration::from_secs(2),
+            on_connected: None,
         }
+    }
+}
+
+/// The service as relay clients see it: every method but the ones a peer
+/// may not have answered here ([`crate::peer_refused`]: the local-only
+/// ones, a file path on the caller's device), refused
+/// before they reach it; the rest served as [`crate::Caller::Peer`], with
+/// the device the edge verified for this connection (`fromDevice`), if any.
+struct RelayGuard {
+    inner: Arc<dyn RpcService>,
+    device: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl RpcService for RelayGuard {
+    async fn handle(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<crate::RpcReply, RpcError> {
+        if crate::peer_refused(method, &params) {
+            return Err(RpcError::Failed(if crate::local_only(method) {
+                format!("{method} is only answered over this device's local IPC")
+            } else {
+                format!("{method}: only this device's own window can do that")
+            }));
+        }
+        let caller = crate::Caller::Peer { device: self.device.clone() };
+        crate::with_caller(caller, self.inner.handle(method, params)).await
     }
 }
 
@@ -418,6 +398,8 @@ impl HostRelay {
         service: Arc<dyn RpcService>,
         on_nudge: NudgeHandler,
     ) -> Self {
+        // Peers never reach what only a local client may call: each
+        // virtual conn wraps it in a `RelayGuard` (make_virtual_conn).
         let task = tokio::spawn(async move {
             let mut wake = zeron_sync::wake::subscribe();
             let mut online = zeron_sync::wake::subscribe_online();
@@ -437,18 +419,13 @@ impl HostRelay {
                             &config.device_id,
                             "host",
                             None,
-                            &token.value,
+                            &token,
                         );
                         let url = format!("{url}&nudgeAck=1");
                         let started = tokio::time::Instant::now();
                         let outcome = {
-                            let session = host_session(
-                                &url,
-                                &service,
-                                &on_nudge,
-                                config.token.as_ref(),
-                                token.generation,
-                            );
+                            let session =
+                                host_session(&url, &service, &on_nudge, config.on_connected.as_ref());
                             tokio::pin!(session);
                             loop {
                                 tokio::select! {
@@ -495,7 +472,7 @@ impl HostRelay {
                 // only wakes/successes DURING this wait cut it short.
                 while online.try_recv().is_ok() {}
                 tokio::select! {
-                    _ = tokio::time::sleep(delay + jitter()) => {}
+                    _ = tokio::time::sleep(delay + jitter(config.max_jitter)) => {}
                     // Wake = redial NOW (the old socket died with the suspend).
                     _ = wake.recv() => { delay = HOST_REJOIN_MIN; }
                     // A sibling dial succeeded = the network is back.
@@ -526,48 +503,100 @@ const DIAL_RETRY_SPACING: Duration = Duration::from_millis(1500);
 /// DO's lifecycle, not our failure, so the rejoin does not escalate.
 const HOST_HEALTHY_SESSION: Duration = Duration::from_secs(30);
 
-fn jitter() -> Duration {
+fn jitter(max: Duration) -> Duration {
     // Cheap decorrelation without a rand dependency.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    Duration::from_millis(u64::from(nanos) % 2_000)
+    Duration::from_millis(u64::from(nanos) % (max.as_millis() as u64).max(1))
 }
 
 /// One per-client virtual connection: `in_tx` feeds the ndjson dispatch loop
 /// ([`serve_connection`]); its replies are pumped back as `{to: connId}` frames.
 ///
 /// Teardown is by channel closure, NOT task abort: dropping `in_tx` ends the dispatch
-/// loop, which aborts its in-flight request tasks (streams included); their reply senders
-/// drop and the pump task drains out. Aborting the dispatch loop directly would strand
-/// the request tasks it spawned.
+/// loop, which aborts its in-flight request tasks (streams included) and lets each
+/// terminal's input lane finish what was already sent; their reply senders drop and the
+/// pump task drains out. Aborting the dispatch loop directly would strand the request
+/// tasks it spawned.
 struct VirtualConn {
     in_tx: mpsc::Sender<String>,
+    /// The device the edge verified for this conn (its first frame's
+    /// `fromDevice`); a later frame naming another is dropped.
+    device: Option<String>,
+}
+
+/// The relay frames that carry one RPC reply to `conn_id`.
+fn reply_frames(conn_id: &str, chunks: bool, text: String) -> Result<Vec<Vec<u8>>, RpcError> {
+    let frame = |s: &str, k: &str, payload: &[u8]| {
+        encode_device_frame(&DeviceFrameHeader::new(s, k).with_to(conn_id), payload)
+    };
+    if text.len() > RPC_CHUNK_BYTES && chunks {
+        let count = text.len().div_ceil(RPC_CHUNK_BYTES);
+        return text
+            .as_bytes()
+            .chunks(RPC_CHUNK_BYTES)
+            .enumerate()
+            .map(|(index, piece)| {
+                let s = if index + 1 == count {
+                    CHUNK_LAST
+                } else {
+                    CHUNK_MORE
+                };
+                frame(s, RPC_CHUNK_KIND, piece)
+            })
+            .collect();
+    }
+    if text.len() > MAX_UNCHUNKED_REPLY_BYTES {
+        #[derive(Deserialize)]
+        struct Id {
+            id: u64,
+        }
+        let id = serde_json::from_str::<Id>(&text)
+            .map_err(|e| RpcError::Transport(format!("oversized reply without an id: {e}")))?
+            .id;
+        let refusal = serde_json::to_string(&crate::ServerFrame {
+            id,
+            err: Some(format!(
+                "reply of {} MiB is too large for this device's Zeron over the relay; update it",
+                text.len() >> 20
+            )),
+            ..Default::default()
+        })
+        .map_err(|e| RpcError::Transport(format!("encode refusal: {e}")))?;
+        return Ok(vec![frame(RPC_KIND, RPC_KIND, refusal.as_bytes())?]);
+    }
+    Ok(vec![frame(RPC_KIND, RPC_KIND, text.as_bytes())?])
 }
 
 fn make_virtual_conn(
     service: Arc<dyn RpcService>,
     conn_id: String,
+    device: Option<String>,
+    chunks: bool,
     host_out: mpsc::Sender<Vec<u8>>,
 ) -> VirtualConn {
+    // Peers never reach what only a local client may call.
+    let service: Arc<dyn RpcService> = Arc::new(RelayGuard { inner: service, device: device.clone() });
     let (in_tx, in_rx) = mpsc::channel::<String>(256);
     let (srv_out_tx, mut srv_out_rx) = mpsc::channel::<String>(256);
     tokio::spawn(serve_connection(service, srv_out_tx, in_rx));
     tokio::spawn(async move {
         while let Some(text) = srv_out_rx.recv().await {
-            let header = DeviceFrameHeader::new(RPC_KIND, RPC_KIND).with_to(conn_id.clone());
-            match encode_device_frame(&header, text.as_bytes()) {
-                Ok(frame) => {
-                    if host_out.send(frame).await.is_err() {
-                        break; // relay socket gone
+            match reply_frames(&conn_id, chunks, text) {
+                Ok(frames) => {
+                    for frame in frames {
+                        if host_out.send(frame).await.is_err() {
+                            return; // relay socket gone
+                        }
                     }
                 }
                 Err(err) => tracing::error!(error = %err, "device-room: frame encode failed"),
             }
         }
     });
-    VirtualConn { in_tx }
+    VirtualConn { in_tx, device }
 }
 
 /// One relay session: connect as host, serve RPC per client conn, until the socket drops.
@@ -575,11 +604,15 @@ async fn host_session(
     url: &str,
     service: &Arc<dyn RpcService>,
     on_nudge: &NudgeHandler,
-    token: &dyn TokenSource,
-    generation: u64,
+    on_connected: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), RpcError> {
-    let ws = connect_authenticated(url, token, generation).await?;
+    let ws = zeron_sync::dial::connect_ws(url)
+        .await
+        .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
     tracing::info!("device-room: host connected");
+    if let Some(on_connected) = on_connected {
+        on_connected();
+    }
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(256);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(1);
     let transport = zeron_sync::socket::pump_with_timing(
@@ -600,12 +633,7 @@ async fn host_session(
     // Poll the transport even when a virtual RPC connection is backpressured.
     // Ending either side drops the socket and all per-client dispatch inputs.
     tokio::select! {
-        biased;
-        rejected = transport => {
-            if rejected {
-                token.invalidate(generation);
-            }
-        },
+        _ = transport => {},
         _ = dispatch => {},
     }
     Ok(())
@@ -688,9 +716,21 @@ async fn handle_host_frame(
     let Some(from) = header.from else {
         return;
     };
-    let conn = conns
-        .entry(from.clone())
-        .or_insert_with(|| make_virtual_conn(service.clone(), from, out_tx.clone()));
+    let device = header.from_device;
+    let chunks = header.s == RPC_CHUNKS_STREAM;
+    let conn = conns.entry(from.clone()).or_insert_with(|| {
+        make_virtual_conn(
+            service.clone(),
+            from,
+            device.clone(),
+            chunks,
+            out_tx.clone(),
+        )
+    });
+    if conn.device != device {
+        tracing::warn!("device-room: a conn's verified device changed; dropping the frame");
+        return;
+    }
     let text = String::from_utf8_lossy(&payload).into_owned();
     if conn.in_tx.send(text).await.is_err() {
         tracing::warn!("device-room: virtual conn dispatch loop gone");
@@ -709,23 +749,29 @@ pub struct DeviceLink {
     client: Arc<RpcClient>,
     closed_rx: watch::Receiver<Option<String>>,
     pump: tokio::task::JoinHandle<()>,
+    /// When an RPC frame last went either way (not the liveness echoes).
+    last_used: Arc<Mutex<tokio::time::Instant>>,
 }
 
 impl DeviceLink {
-    pub async fn connect(
-        url: &str,
-        token: Arc<dyn TokenSource>,
-        generation: u64,
-    ) -> Result<Self, RpcError> {
-        let ws = connect_authenticated(url, token.as_ref(), generation).await?;
-        Ok(Self::from_socket(ws, token, generation))
+    pub async fn connect(url: &str) -> Result<Self, RpcError> {
+        Self::connect_seen(url).await.map(|(link, _)| link)
     }
 
-    fn from_socket<S>(
-        ws: zeron_sync::socket::Connection<S>,
-        token: Arc<dyn TokenSource>,
-        generation: u64,
-    ) -> Self
+    /// [`Self::connect`], and the device the room verified this dial as
+    /// (its 101's `x-zeron-caller-device`), if it did.
+    async fn connect_seen(url: &str) -> Result<(Self, Option<String>), RpcError> {
+        let (ws, headers) = zeron_sync::dial::connect_ws_with_headers(url)
+            .await
+            .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
+        let stamped = headers
+            .get("x-zeron-caller-device")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        Ok((Self::from_socket(ws), stamped))
+    }
+
+    fn from_socket<S>(ws: zeron_sync::socket::Connection<S>) -> Self
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -734,6 +780,8 @@ impl DeviceLink {
         let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
         let (in_tx, in_rx) = mpsc::channel::<String>(256);
         let (closed_tx, closed_rx) = watch::channel::<Option<String>>(None);
+        let last_used = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let used = last_used.clone();
 
         let pump = tokio::spawn(async move {
             let transport = zeron_sync::socket::pump_with_timing(
@@ -746,13 +794,13 @@ impl DeviceLink {
                 SILENCE_LEASE,
             );
             let protocol = async {
-                let mut ping = tokio::time::interval(client_ping_interval());
-                ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ping.tick().await; // consume the immediate first tick
+                // On the beat grid, with the socket pings (`zeron_sync::wake`).
+                let mut ping = zeron_sync::wake::beat_interval(client_ping_interval());
                 // End-to-end liveness (see ECHO_DEADLINE): armed only once the
                 // host has echoed at least once, so old hosts keep working.
                 let mut last_echo = tokio::time::Instant::now();
                 let mut echo_seen = false;
+                let mut reassembling: Vec<u8> = Vec::new();
                 let echo_frame =
                     encode_device_frame(&DeviceFrameHeader::new(ECHO_KIND, ECHO_KIND), &[])
                         .unwrap_or_default();
@@ -766,7 +814,8 @@ impl DeviceLink {
                     tokio::select! {
                         frame = out_rx.recv() => match frame {
                             Some(text) => {
-                                let header = DeviceFrameHeader::new(RPC_KIND, RPC_KIND);
+                                *lock(&used) = tokio::time::Instant::now();
+                                let header = DeviceFrameHeader::new(RPC_CHUNKS_STREAM, RPC_KIND);
                                 let encoded = match encode_device_frame(&header, text.as_bytes()) {
                                     Ok(bytes) => bytes,
                                     Err(err) => {
@@ -796,9 +845,24 @@ impl DeviceLink {
                                         // An RPC frame from the host proves the
                                         // whole path just as well as an echo.
                                         last_echo = tokio::time::Instant::now();
+                                        *lock(&used) = last_echo;
                                         let text = String::from_utf8_lossy(&payload).into_owned();
                                         if in_tx.send(text).await.is_err() {
                                             break "client dropped".to_string();
+                                        }
+                                    }
+                                    Ok((header, payload)) if header.k == RPC_CHUNK_KIND => {
+                                        last_echo = tokio::time::Instant::now();
+                                        if reassembling.len() + payload.len() > MAX_REASSEMBLED_BYTES {
+                                            break "reply too large".to_string();
+                                        }
+                                        reassembling.extend_from_slice(&payload);
+                                        if header.s == CHUNK_LAST {
+                                            let whole = std::mem::take(&mut reassembling);
+                                            let text = String::from_utf8_lossy(&whole).into_owned();
+                                            if in_tx.send(text).await.is_err() {
+                                                break "client dropped".to_string();
+                                            }
                                         }
                                     }
                                     Ok((header, _)) if header.k == ECHO_KIND => {
@@ -830,13 +894,7 @@ impl DeviceLink {
                 }
             };
             let reason = tokio::select! {
-                biased;
-                rejected = transport => {
-                    if rejected {
-                        token.invalidate(generation);
-                    }
-                    "connection lost".to_string()
-                },
+                _ = transport => "connection lost".to_string(),
                 reason = protocol => reason,
             };
             // Dropping in_tx ends the RpcClient reader → pending calls fail Closed.
@@ -847,7 +905,14 @@ impl DeviceLink {
             client: Arc::new(RpcClient::new(out_tx, in_rx)),
             closed_rx,
             pump,
+            last_used,
         }
+    }
+
+    /// Nothing waits on this link (no call awaiting a reply, no open
+    /// stream) and no RPC frame has crossed it for `quiet`.
+    fn idle_for(&self, quiet: Duration) -> bool {
+        self.client.outstanding() == 0 && lock(&self.last_used).elapsed() >= quiet
     }
 
     pub fn client(&self) -> Arc<RpcClient> {
@@ -887,18 +952,6 @@ pub enum PeerLiveness {
 
 pub type PeerLivenessProbe = Arc<dyn Fn(&str) -> PeerLiveness + Send + Sync>;
 
-/// A dial failure. [`LinkCache::client`] returns these before it sends any
-/// call, so the call that needed the link never reached the peer.
-fn unreachable(device_id: &str, reason: impl std::fmt::Display) -> RpcError {
-    RpcError::Transport(format!("peer {device_id}: {reason}"))
-}
-
-/// Whether `error`, as any transport renders it, is a dial failure for
-/// `device_id`. The call never reached that peer, so it may be retried.
-pub fn never_reached_peer(error: &str, device_id: &str) -> bool {
-    error.starts_with(&unreachable(device_id, "").to_string())
-}
-
 pub struct LinkCacheConfig {
     pub edge_url: String,
     pub token: Arc<dyn TokenSource>,
@@ -907,7 +960,7 @@ pub struct LinkCacheConfig {
     pub cooldown_base: Duration,
     pub cooldown_max: Duration,
     /// Readiness probe budget: the relay accepts client joins even when the host is
-    /// offline, so a `LocalDevice` round-trip proves the path before caching.
+    /// offline, so a `ListHarnesses` round-trip proves the path before caching.
     pub probe_timeout: Duration,
     /// Optional dial gate: a `Dark` verdict fails the call fast with NO dial.
     /// Without it, retrying callers hot-dialed devices that had been offline
@@ -915,6 +968,43 @@ pub struct LinkCacheConfig {
     /// is presence-driven: the workspace's peer-alive hook fires the moment
     /// heartbeats return, and the next call passes the gate.
     pub liveness: Option<PeerLivenessProbe>,
+    /// Proves which device dials (`callerDevice`…`callerProof` on the
+    /// client dial), so the edge stamps this device on every relayed frame
+    /// (`fromDevice`) and the peer serves it as `Caller::Peer{device}`.
+    /// `None`, or no proof (no registered key yet): dials unstamped.
+    pub caller_proof: Option<CallerProofFn>,
+}
+
+/// What proves the dialing device to the edge: this device's id, its
+/// registered plugin key (b64url) and that key's signature (b64url, no
+/// padding) over [`caller_proof_message`].
+#[derive(Clone, Debug)]
+pub struct CallerProof {
+    pub device: String,
+    pub key: String,
+    pub signature: String,
+}
+
+/// Signs a dial: `(target device, connId, epoch ms)` → the proof, if this
+/// device has a key to prove itself with.
+pub type CallerProofFn = Arc<dyn Fn(&str, &str, i64) -> Option<CallerProof> + Send + Sync>;
+
+/// `"zeron-device-link:v1:{target}:{connId}:{ts}"`: what a dial's proof signs.
+pub fn caller_proof_message(target: &str, conn_id: &str, ts: i64) -> String {
+    format!("zeron-device-link:v1:{target}:{conn_id}:{ts}")
+}
+
+/// `&callerDevice=…&callerKey=…&callerTs=…&callerProof=…`, or nothing when a
+/// value isn't URL-safe as is (ids, b64url).
+fn caller_query(proof: &CallerProof, ts: i64) -> String {
+    let safe = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !(safe(&proof.device) && safe(&proof.key) && safe(&proof.signature)) {
+        return String::new();
+    }
+    format!(
+        "&callerDevice={}&callerKey={}&callerTs={ts}&callerProof={}",
+        proof.device, proof.key, proof.signature
+    )
 }
 
 impl LinkCacheConfig {
@@ -932,9 +1022,15 @@ impl LinkCacheConfig {
             cooldown_max: Duration::from_secs(60),
             probe_timeout: Duration::from_secs(10),
             liveness: None,
+            caller_proof: None,
         }
     }
 }
+
+/// A peer link nothing has used for this long is closed ([`LinkCache`]).
+const LINK_IDLE_CLOSE: Duration = Duration::from_secs(300);
+/// How often open links are checked for idleness.
+const LINK_IDLE_SWEEP: Duration = Duration::from_secs(60);
 
 /// Consecutive failures older than this decay to zero — a blip an hour ago must
 /// not escalate today's first retry up the backoff curve.
@@ -945,16 +1041,6 @@ struct DialState {
     failures: u32,
     last_failure: Option<Instant>,
     cooldown_until: Option<Instant>,
-    /// The last failed sequence reached the edge (its socket opened) and only
-    /// the host failed to answer. The network was fine, so a network-recovery
-    /// signal is no reason to redial — the peer itself is dead or unknown.
-    edge_reached: bool,
-}
-
-/// A failed dial attempt and whether it got as far as an open edge socket.
-struct DialFailure {
-    error: RpcError,
-    edge_reached: bool,
 }
 
 /// Lazily-dialed, cached peer links keyed by device id — the Rust twin of zeron's
@@ -966,8 +1052,17 @@ pub struct LinkCache {
     config: LinkCacheConfig,
     revoked: AtomicBool,
     links: Mutex<HashMap<String, Arc<DeviceLink>>>,
+    /// A link was cached (or the cache went): wakes the idle sweeper.
+    linked: Arc<tokio::sync::Notify>,
     dial_state: Mutex<HashMap<String, DialState>>,
     dial_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Drop for LinkCache {
+    fn drop(&mut self) {
+        // The idle sweeper may be parked waiting for a link: let it end.
+        self.linked.notify_one();
+    }
 }
 
 impl LinkCache {
@@ -976,19 +1071,22 @@ impl LinkCache {
             config,
             revoked: AtomicBool::new(false),
             links: Mutex::new(HashMap::new()),
+            linked: Arc::new(tokio::sync::Notify::new()),
             dial_state: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
         });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(Self::close_idle_links(
+                Arc::downgrade(&cache),
+                cache.linked.clone(),
+            ));
+        }
         // Wake = every cached link is half-open and every cooldown is moot
         // (the failures belonged to the pre-suspend network). Drop them so the
         // next call redials immediately with fresh credentials. An online
         // event (network path back / sibling dial success) likewise voids the
-        // cooldowns of NETWORK failures — those belonged to the dead network —
-        // but keeps live links, which a mere network *recovery* has not
-        // invalidated, and keeps cooldowns of peers whose edge socket opened
-        // but whose host never answered. Every such dial is itself a "dial
-        // success" online event, so voiding those let a dead peer clear its
-        // own backoff and be redialed every few seconds forever.
+        // cooldowns — those failures belonged to the dead network — but keeps
+        // live links, which a mere network *recovery* has not invalidated.
         // Skipped outside a runtime (sync unit tests).
         if tokio::runtime::Handle::try_current().is_ok() {
             let weak = Arc::downgrade(&cache);
@@ -1000,19 +1098,17 @@ impl LinkCache {
                     .and_then(|cache| cache.config.token.subscribe());
                 loop {
                     tokio::select! {
-                        // Lagged means events were missed, not that the bus
-                        // ended: act on them. Only a closed bus stops this.
                         result = wake.recv() => {
-                            if matches!(result, Err(broadcast::error::RecvError::Closed)) { return; }
+                            if result.is_err() { return; }
                             let Some(cache) = weak.upgrade() else { return };
                             lock(&cache.links).clear();
                             lock(&cache.dial_state).clear();
                             tracing::info!("peer: links + cooldowns cleared after wake");
                         }
                         result = online.recv() => {
-                            if matches!(result, Err(broadcast::error::RecvError::Closed)) { return; }
+                            if result.is_err() { return; }
                             let Some(cache) = weak.upgrade() else { return };
-                            lock(&cache.dial_state).retain(|_, state| state.edge_reached);
+                            lock(&cache.dial_state).clear();
                         }
                         _ = token_changed(&mut token_changes) => {
                             let Some(cache) = weak.upgrade() else { return };
@@ -1044,84 +1140,6 @@ impl LinkCache {
         cache
     }
 
-    /// A one-command directional link. Never cache it as a general device client
-    /// and never retry an ambiguous admission under a fresh command identity.
-    pub async fn peer_call(
-        &self,
-        session_id: &str,
-        deployment_id: Option<&str>,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, RpcError> {
-        self.directional_peer_call(None, session_id, deployment_id, method, params)
-            .await
-    }
-
-    pub async fn peer_device_call(
-        &self,
-        device_id: &str,
-        session_id: &str,
-        deployment_id: Option<&str>,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, RpcError> {
-        self.directional_peer_call(Some(device_id), session_id, deployment_id, method, params)
-            .await
-    }
-
-    async fn directional_peer_call(
-        &self,
-        device_id: Option<&str>,
-        session_id: &str,
-        deployment_id: Option<&str>,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, RpcError> {
-        if self.revoked.load(Ordering::Acquire) {
-            return Err(RpcError::Failed("not signed in".into()));
-        }
-        if method != "DeliverPeerMessage" || params["chatId"].as_str() != Some(session_id) {
-            return Err(RpcError::BadParams(
-                "Directional peers admit only one message to their bound session".into(),
-            ));
-        }
-        let token = self
-            .config
-            .token
-            .token()
-            .await
-            .map_err(|error| RpcError::Transport(error.to_string()))?;
-        let url = directional_peer_url(
-            &self.config.edge_url,
-            device_id,
-            session_id,
-            deployment_id,
-            &token.value,
-            &params,
-        )?;
-        let link = DeviceLink::connect(&url, self.config.token.clone(), token.generation).await?;
-        let client = link.client();
-        tokio::time::timeout(
-            self.config.probe_timeout,
-            client.call(crate::methods::LOCAL_DEVICE, serde_json::json!({})),
-        )
-        .await
-        .map_err(|_| RpcError::Transport("Directional peer readiness timed out".into()))??;
-        if self.revoked.load(Ordering::Acquire) {
-            return Err(RpcError::Failed("not signed in".into()));
-        }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            client.call(method, params),
-        )
-        .await
-        .map_err(|_| {
-            RpcError::Transport(
-                "Peer admission outcome unknown; retain and retry the same command ID".into(),
-            )
-        })?
-    }
-
     /// A live `RpcClient` to `device_id`'s engine (dialed + cached on first use).
     /// Transient dial failures retry in place a couple of times before
     /// surfacing: the host relay's DO periodically ends its session and
@@ -1143,7 +1161,9 @@ impl LinkCache {
         if let Some(probe) = &self.config.liveness
             && probe(device_id) == PeerLiveness::Dark
         {
-            return Err(unreachable(device_id, "device is offline (no recent presence)"));
+            return Err(RpcError::Transport(format!(
+                "peer {device_id}: device is offline (no recent presence)"
+            )));
         }
         let dial_lock = {
             let mut locks = lock(&self.dial_locks);
@@ -1159,11 +1179,10 @@ impl LinkCache {
         if let Some(link) = self.cached(device_id) {
             return Ok(link.client());
         }
-        if let Some(reason) = self.cooling(device_id) {
-            return Err(unreachable(device_id, reason));
+        if let Some(message) = self.cooling(device_id) {
+            return Err(RpcError::Transport(message));
         }
         let mut last_err = None;
-        let mut edge_reached = false;
         for attempt in 0..DIAL_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(DIAL_RETRY_SPACING * attempt).await;
@@ -1177,21 +1196,48 @@ impl LinkCache {
                     }
                     links.insert(device_id.to_string(), link.clone());
                     drop(links);
+                    self.linked.notify_one();
                     self.spawn_evictor(device_id.to_string(), &link);
                     tracing::info!(device = %device_id, "peer: connected via device room");
                     return Ok(link.client());
                 }
-                Err(failure) => {
-                    tracing::debug!(device = %device_id, attempt, error = %failure.error, "peer: dial attempt failed");
-                    edge_reached = failure.edge_reached;
-                    last_err = Some(failure.error);
+                Err(err) => {
+                    tracing::debug!(device = %device_id, attempt, error = %err, "peer: dial attempt failed");
+                    last_err = Some(err);
                 }
             }
         }
         // Only the exhausted sequence counts as ONE failure on the cooldown
         // curve — the in-call retries must not escalate it by themselves.
-        self.note_failure(device_id, edge_reached);
+        self.note_failure(device_id);
         Err(last_err.unwrap_or(RpcError::Closed))
+    }
+
+    /// Close links nothing has used for [`LINK_IDLE_CLOSE`]: each one pings
+    /// and echoes every 10 s, on both devices, for as long as it's open, and
+    /// a link used once (a remote list, a status query) was otherwise held
+    /// until the network or the process went. The next call dials again
+    /// (one connect and a readiness round trip). Sleeps while none is open.
+    async fn close_idle_links(weak: std::sync::Weak<Self>, linked: Arc<tokio::sync::Notify>) {
+        loop {
+            let Some(cache) = weak.upgrade() else { return };
+            let open = !lock(&cache.links).is_empty();
+            drop(cache);
+            if !open {
+                linked.notified().await;
+                continue;
+            }
+            tokio::time::sleep(LINK_IDLE_SWEEP).await;
+            let Some(cache) = weak.upgrade() else { return };
+            let mut links = lock(&cache.links);
+            links.retain(|device, link| {
+                let idle = link.idle_for(LINK_IDLE_CLOSE);
+                if idle {
+                    tracing::info!(device = %device, "peer: idle link closed");
+                }
+                !idle
+            });
+        }
     }
 
     /// Drop a cached link after a failed RPC so the next call re-dials.
@@ -1203,6 +1249,12 @@ impl LinkCache {
     /// live token provider and therefore remain disabled while signed out.
     pub fn disconnect_all(&self) {
         self.revoked.store(true, Ordering::Release);
+        lock(&self.links).clear();
+        lock(&self.dial_state).clear();
+    }
+
+    /// Close every peer socket and forget each one's retry curve. The next call dials.
+    pub fn close_all(&self) {
         lock(&self.links).clear();
         lock(&self.dial_state).clear();
     }
@@ -1237,16 +1289,15 @@ impl LinkCache {
             return None;
         }
         Some(format!(
-            "unreachable (backing off after {} failed dials; retrying in ~{}s)",
+            "peer {device_id}: unreachable (backing off after {} failed dials; retrying in ~{}s)",
             entry.failures,
             (until - now).as_secs().max(1)
         ))
     }
 
-    fn note_failure(&self, device_id: &str, edge_reached: bool) {
+    fn note_failure(&self, device_id: &str) {
         let mut state = lock(&self.dial_state);
         let entry = state.entry(device_id.to_string()).or_default();
-        entry.edge_reached = edge_reached;
         // Stale streaks restart the curve rather than escalating it.
         if entry
             .last_failure
@@ -1264,37 +1315,7 @@ impl LinkCache {
         entry.cooldown_until = Some(Instant::now() + backoff);
     }
 
-    async fn dial(&self, device_id: &str) -> Result<Arc<DeviceLink>, DialFailure> {
-        let link = self
-            .open_link(device_id)
-            .await
-            .map_err(|error| DialFailure {
-                error,
-                edge_reached: false,
-            })?;
-        // Readiness probe: prove the host answers before caching (an offline host bounces
-        // host_offline, which closes the link and fails this call fast).
-        let client = link.client();
-        let probe = client.call(crate::methods::LOCAL_DEVICE, serde_json::json!({}));
-        let ready = tokio::time::timeout(self.config.probe_timeout, probe)
-            .await
-            .map_err(|_| unreachable(device_id, "readiness check timed out"))
-            .and_then(|reply| {
-                reply.map_err(|e| {
-                    unreachable(device_id, format_args!("readiness check failed: {e}"))
-                })
-            });
-        match ready {
-            Ok(_) => Ok(link),
-            Err(error) => Err(DialFailure {
-                error,
-                edge_reached: true,
-            }),
-        }
-    }
-
-    /// Open (but do not probe) an edge socket to `device_id`'s room.
-    async fn open_link(&self, device_id: &str) -> Result<Arc<DeviceLink>, RpcError> {
+    async fn dial(&self, device_id: &str) -> Result<Arc<DeviceLink>, RpcError> {
         // Fresh token on every attempt — an expired one is never reused.
         let token = self
             .config
@@ -1303,25 +1324,66 @@ impl LinkCache {
             .await
             .map_err(|e| RpcError::Transport(e.to_string()))?;
         let conn_id = uuid::Uuid::new_v4().to_string();
-        let url = device_room_ws_url(
+        let mut url = device_room_ws_url(
             &self.config.edge_url,
             device_id,
             "client",
             Some(&conn_id),
-            &token.value,
+            &token,
         );
+        // Which device dials, proven, so the peer knows who's asking.
+        let mut proved = false;
+        if let Some(prove) = &self.config.caller_proof {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default();
+            if let Some(proof) = prove(device_id, &conn_id, ts) {
+                let query = caller_query(&proof, ts);
+                proved = !query.is_empty();
+                url.push_str(&query);
+            }
+        }
         tracing::info!(device = %device_id, "peer: dialing via device room");
         // Bounded connect: `DeviceLink::connect` was the one unbounded await
         // under `forward()` — a wedged edge socket hung callers indefinitely
         // and only the UI's own per-call timers saved them (silently).
         const DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-        let link = tokio::time::timeout(
-            DIAL_CONNECT_TIMEOUT,
-            DeviceLink::connect(&url, self.config.token.clone(), token.generation),
-        )
-        .await
-        .map_err(|_| unreachable(device_id, "connect timed out"))?;
-        Ok(Arc::new(link?))
+        let link = tokio::time::timeout(DIAL_CONNECT_TIMEOUT, DeviceLink::connect_seen(&url))
+            .await
+            .map_err(|_| RpcError::Transport(format!("peer {device_id}: connect timed out")))?;
+        let (link, stamped) = link?;
+        // Whether the room verified who dials: unstamped with a proof sent
+        // means the edge refused it (say, a key not registered yet).
+        match &stamped {
+            Some(id) => tracing::debug!(device = %device_id, "relay dial stamped as {id}"),
+            None => tracing::debug!(device = %device_id, proof_sent = proved, "relay dial unstamped"),
+        }
+        let link = Arc::new(link);
+        // Readiness probe: prove the host answers before caching (an offline host bounces
+        // host_offline, which closes the link and fails this call fast).
+        // Crew: a Scaffold sandbox host (`comet-scaffold-…`) is probed with
+        // `LocalDevice {}`, as Crew's are: the Edge relays that to a session-scoped
+        // host (edge/src/crew/authority.ts) and refuses `ListHarnesses`, which
+        // would end the link it was proving.
+        let client = link.client();
+        let probe = if device_id.starts_with("comet-scaffold-") {
+            client.call(crate::methods::LOCAL_DEVICE, serde_json::json!({}))
+        } else {
+            client.call(
+                crate::methods::LIST_HARNESSES,
+                serde_json::json!({ READINESS_PROBE_PARAM: true }),
+            )
+        };
+        tokio::time::timeout(self.config.probe_timeout, probe)
+            .await
+            .map_err(|_| {
+                RpcError::Transport(format!("peer {device_id}: readiness check timed out"))
+            })?
+            .map_err(|e| {
+                RpcError::Transport(format!("peer {device_id}: readiness check failed: {e}"))
+            })?;
+        Ok(link)
     }
 
     fn spawn_evictor(self: &Arc<Self>, device_id: String, link: &Arc<DeviceLink>) {
@@ -1358,25 +1420,125 @@ impl LinkCache {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn directional_url_keeps_source_target_and_token_separate() {
-        let params = serde_json::json!({"command":{"sourceChatId":"source","sourceDeviceId":"device-source"}});
-        let url = super::directional_peer_url(
-            "https://edge.example",
-            Some("target-device"),
-            "target",
-            Some("canary"),
-            "opaque+&token",
-            &params,
-        )
-        .unwrap();
-        let url = url::Url::parse(&url).unwrap();
-        assert_eq!(url.path(), "/device/target-device/ws");
-        let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(pairs["token"], "opaque+&token");
-        assert_eq!(pairs["sourceSessionId"], "source");
-        assert_eq!(pairs["peerSessionId"], "target");
-        assert_eq!(pairs["purpose"], "peer-reply");
+    fn a_rejoin_jitters_within_what_its_relay_allows() {
+        for _ in 0..200 {
+            assert!(super::jitter(std::time::Duration::from_millis(100)).as_millis() < 100);
+        }
+        assert_eq!(super::jitter(std::time::Duration::ZERO), std::time::Duration::ZERO);
     }
+
+    #[tokio::test]
+    async fn relay_refuses_local_only_methods_and_serves_the_rest() {
+        use crate::{RpcReply, RpcService, methods};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Answers every call with its method name, counting what reached it.
+        struct Echo(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl RpcService for Echo {
+            async fn handle(
+                &self,
+                method: &str,
+                _params: serde_json::Value,
+            ) -> Result<RpcReply, crate::RpcError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(RpcReply::Value(serde_json::json!(method)))
+            }
+        }
+
+        let reached = Arc::new(AtomicUsize::new(0));
+        let guard = super::RelayGuard { inner: Arc::new(Echo(reached.clone())), device: None };
+        assert!(crate::local_only(methods::ACCESS_TOKEN));
+        match guard
+            .handle(methods::ACCESS_TOKEN, serde_json::json!({}))
+            .await
+        {
+            Err(crate::RpcError::Failed(message)) => assert!(message.contains("local IPC")),
+            _ => panic!("a peer must never get the device's bearer"),
+        }
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            0,
+            "refused before the service"
+        );
+
+        for method in [
+            methods::LIST_HARNESSES,
+            methods::AUTH_STATUS,
+            methods::SIGN_IN,
+        ] {
+            assert!(!crate::local_only(method));
+            match guard.handle(method, serde_json::json!({})).await {
+                Ok(RpcReply::Value(value)) => assert_eq!(value, serde_json::json!(method)),
+                _ => panic!("{method} passes through the relay unchanged"),
+            }
+        }
+        assert_eq!(reached.load(Ordering::SeqCst), 3);
+    }
+
+    /// R6/R25: a peer device can't allow a plugin here, mint a review, sign,
+    /// or install from a path; it can still decline, turn off and install
+    /// from a link (which lands waiting here). What it reaches runs as a
+    /// peer.
+    #[tokio::test]
+    async fn relay_carries_peers_approvals_but_not_paths_signing_or_templates() {
+        use crate::{RpcReply, RpcService, methods};
+        use std::sync::{Arc, Mutex};
+
+        struct Seen(Arc<Mutex<Vec<(String, crate::Caller)>>>);
+        #[async_trait::async_trait]
+        impl RpcService for Seen {
+            async fn handle(
+                &self,
+                method: &str,
+                _params: serde_json::Value,
+            ) -> Result<RpcReply, crate::RpcError> {
+                self.0.lock().unwrap().push((method.to_owned(), crate::caller()));
+                Ok(RpcReply::Value(serde_json::json!({})))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = super::RelayGuard { inner: Arc::new(Seen(seen.clone())), device: None };
+        let hash = "ab".repeat(32);
+        for (method, params) in [
+            (methods::REVIEW_TEMPLATE, serde_json::json!({"pending": "x", "hash": hash})),
+            (methods::SIGN_PLUGIN, serde_json::json!({"id": "x"})),
+            (methods::DECIDE_TEMPLATE, serde_json::json!({"pending": "x", "allow": true, "hash": hash})),
+            (methods::INSTALL_PLUGIN, serde_json::json!({"path": "/tmp/x.zeron-plugin"})),
+        ] {
+            assert!(
+                guard.handle(method, params.clone()).await.is_err(),
+                "a peer must not reach {method} {params}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "refused before the service");
+
+        // Your other devices' Settings → Plugins: reviews and allows (the
+        // engine holds each to a review minted for that very device,
+        // plugins/reviews.rs), installs from a link or a file sent here.
+        let reached = [
+            (methods::DECIDE_PLUGIN, serde_json::json!({"id": "x", "allow": false, "hash": hash})),
+            (methods::DECIDE_PLUGIN, serde_json::json!({"id": "x", "allow": true, "hash": hash, "review": "r"})),
+            (methods::REVIEW_PLUGIN, serde_json::json!({"id": "x", "hash": hash})),
+            (methods::SET_PLUGIN_OFF, serde_json::json!({"id": "x", "off": true})),
+            (methods::INSTALL_PLUGIN, serde_json::json!({"url": "https://example.com/x.zeron-plugin"})),
+            (methods::STAGE_PLUGIN_PACKAGE, serde_json::json!({"data": ""})),
+            (methods::INSTALL_PLUGIN, serde_json::json!({"upload": "u", "name": "x.zeron-plugin"})),
+        ];
+        let count = reached.len();
+        for (method, params) in reached {
+            guard.handle(method, params).await.expect(method);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), count);
+        assert!(
+            seen.iter().all(|(_, caller)| matches!(caller, crate::Caller::Peer { .. })),
+            "served as a peer: {seen:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn blocked_relay_upload_closes_link_and_fails_pending_rpc() {
         use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
@@ -1386,7 +1548,7 @@ mod tests {
             socket: WebSocketStream::from_raw_socket(client, Role::Client, None).await,
             progress,
         };
-        let link = DeviceLink::from_socket(socket, Arc::new(StaticToken("test".into())), 0);
+        let link = DeviceLink::from_socket(socket);
         let client = link.client();
         let request = client.call(
             "test.upload",
@@ -1409,7 +1571,7 @@ mod tests {
             socket: WebSocketStream::from_raw_socket(client, Role::Client, None).await,
             progress,
         };
-        let link = DeviceLink::from_socket(socket, Arc::new(StaticToken("test".into())), 0);
+        let link = DeviceLink::from_socket(socket);
         tokio::task::yield_now().await; // initial echo fills the uplink
         drop(link);
         let mut received = Vec::new();
@@ -1418,63 +1580,6 @@ mod tests {
             .expect("dropping the link leaked the socket")
             .unwrap();
         assert!(!received.is_empty());
-    }
-
-    // Failure modes: a dial failure stops being recognized once it crosses
-    // IPC, so a sleeping host is never woken; another peer's dial failure, or
-    // a failure after the call may have reached the peer, is recognized, so a
-    // retry wakes the wrong machine or runs the call twice.
-    #[tokio::test]
-    async fn only_dial_failures_prove_a_call_never_reached_its_peer() {
-        use futures::SinkExt;
-        struct Fails(Mutex<Vec<RpcError>>);
-        #[async_trait::async_trait]
-        impl crate::RpcService for Fails {
-            async fn handle(&self, _: &str, _: serde_json::Value) -> Result<crate::RpcReply, RpcError> {
-                Err(lock(&self.0).remove(0))
-            }
-        }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let edge = format!("http://{}", listener.local_addr().unwrap());
-        // A room without a host bounces every join, as for a slept Devbox.
-        let relay = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
-                    let bounce = encode_device_frame(
-                        &DeviceFrameHeader::new(RELAY_KIND, RELAY_KIND),
-                        br#"{"error":"host_offline"}"#,
-                    ).unwrap();
-                    let _ = ws.send(tokio_tungstenite::tungstenite::Message::Binary(bounce.into())).await;
-                    let _ = ws.close(None).await;
-                });
-            }
-        });
-        let mut config = LinkCacheConfig::new(edge, Arc::new(StaticToken("test".into())));
-        config.probe_timeout = Duration::from_secs(5);
-        let cache = LinkCache::new(config);
-        let bounced = cache.client("boat-host").await.err().expect("a hostless room refuses the dial");
-        let cooling = cache.client("boat-host").await.err().expect("a failed dial backs off");
-        let mut dark = LinkCacheConfig::new("http://127.0.0.1:9", Arc::new(StaticToken("test".into())));
-        dark.liveness = Some(Arc::new(|_| PeerLiveness::Dark));
-        let dark = LinkCache::new(dark).client("boat-host").await.err().expect("a dark peer is not dialed");
-        let undelivered = vec![bounced, cooling, dark];
-        let count = undelivered.len();
-        let delivered = [
-            RpcError::Closed,
-            RpcError::Transport("no reply from device boat-host for QueueCommand within 30s".into()),
-            RpcError::Failed("peer boat-host: refused".into()),
-        ];
-        // Each error crosses the same text wire as the local engine's IPC.
-        let client = crate::memory_client(Arc::new(Fails(Mutex::new(
-            undelivered.into_iter().chain(delivered).collect(),
-        ))));
-        for index in 0..count + 3 {
-            let error = client.call("Any", serde_json::json!({})).await.unwrap_err().to_string();
-            assert_eq!(never_reached_peer(&error, "boat-host"), index < count, "{error}");
-            assert!(!never_reached_peer(&error, "other-host"), "{error}");
-        }
-        relay.abort();
     }
 
     use super::*;
@@ -1549,6 +1654,72 @@ mod tests {
         assert_eq!((h.s.as_str(), h.k.as_str()), ("a", "b"));
         assert_eq!(p, vec![9]);
         assert!(decode_device_frame(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x01]).is_err()); // overflow
+    }
+
+    /// R14: the device the edge verified (`fromDevice`, set by the room,
+    /// never by a client) reaches the service as `Caller::Peer{device}`; a
+    /// conn whose frames name a different device later is not believed.
+    #[tokio::test]
+    async fn the_edge_verified_device_reaches_the_service() {
+        use crate::{RpcReply, RpcService};
+        use std::sync::Mutex;
+
+        struct Seen(Arc<Mutex<Vec<crate::Caller>>>);
+        #[async_trait::async_trait]
+        impl RpcService for Seen {
+            async fn handle(&self, _method: &str, _params: serde_json::Value) -> Result<RpcReply, crate::RpcError> {
+                self.0.lock().unwrap().push(crate::caller());
+                Ok(RpcReply::Value(serde_json::json!({})))
+            }
+        }
+
+        // The wire shape the room sends: `{s, k, from, fromDevice}`.
+        let wire = br#"{"s":"rpc","k":"rpc","from":"c1","fromDevice":"device-a"}"#;
+        let header: DeviceFrameHeader = serde_json::from_slice(wire).unwrap();
+        assert_eq!(header.from_device.as_deref(), Some("device-a"));
+        let encoded = encode_device_frame(&header, b"").unwrap();
+        assert_eq!(decode_device_frame(&encoded).unwrap().0, header);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let service: Arc<dyn RpcService> = Arc::new(Seen(seen.clone()));
+        let (out_tx, _out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let on_nudge: NudgeHandler = Arc::new(|_| true);
+        let mut conns = HashMap::new();
+        let frame = |from: &str, device: Option<&str>, id: u64| {
+            let mut header = DeviceFrameHeader::new(RPC_KIND, RPC_KIND);
+            header.from = Some(from.into());
+            header.from_device = device.map(str::to_owned);
+            let call = serde_json::json!({"id": id, "method": "ListPlugins", "params": {}}).to_string();
+            encode_device_frame(&header, call.as_bytes()).unwrap()
+        };
+        handle_host_frame(&frame("c1", Some("device-a"), 1), &mut conns, &service, &out_tx, &on_nudge).await;
+        handle_host_frame(&frame("c2", None, 1), &mut conns, &service, &out_tx, &on_nudge).await;
+        // Same conn, another device: dropped.
+        handle_host_frame(&frame("c1", Some("device-b"), 2), &mut conns, &service, &out_tx, &on_nudge).await;
+        for _ in 0..50 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.contains(&crate::Caller::Peer { device: Some("device-a".into()) }), "{seen:?}");
+        assert!(seen.contains(&crate::Caller::Peer { device: None }), "{seen:?}");
+    }
+
+    #[test]
+    fn a_dial_carries_its_proof() {
+        let proof = CallerProof { device: "dev-a".into(), key: "K_ey-1".into(), signature: "s1g_-".into() };
+        assert_eq!(
+            caller_query(&proof, 1700000000000),
+            "&callerDevice=dev-a&callerKey=K_ey-1&callerTs=1700000000000&callerProof=s1g_-"
+        );
+        // Anything that would need escaping isn't sent at all (unstamped).
+        let odd = CallerProof { device: "dev a&x=1".into(), ..proof };
+        assert_eq!(caller_query(&odd, 1), "");
+        assert_eq!(caller_proof_message("dev-b", "c1", 5), "zeron-device-link:v1:dev-b:c1:5");
     }
 
     #[test]

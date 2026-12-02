@@ -38,7 +38,6 @@ fn harness() -> ClaudeHarness {
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
-        env: Default::default(),
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -50,9 +49,13 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
+        env: Default::default(),
+        extra_mcp: Vec::new(),
     }
 }
 
@@ -62,22 +65,25 @@ fn controls(
 ) -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let token = CancellationToken::new();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(move |questions| {
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<UserInputAnswer> = questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: vec![answer_label.into()],
-            })
-            .collect();
-        let _ = tx.send(answers);
-        rx
-    }),
-    steering: steer_rx,
-    interrupt: token.clone(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions| {
+            let (tx, rx) = oneshot::channel();
+            let answers: Vec<UserInputAnswer> = questions
+                .iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec![answer_label.into()],
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: token.clone(),
+        turn: Default::default(),
+    };
     (controls, steer_tx, token)
 }
 
@@ -166,6 +172,9 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
             is_error: false,
             output: None,
             diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
         }),
     }));
 
@@ -194,12 +203,18 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
         is_error: false,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: Some(0),
     }));
     assert!(events.contains(&AgentEvent::ToolResult {
         id: "tool-2".into(),
         is_error: true,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: None,
     }));
 
     // Informational rate-limit frames stay quiet.
@@ -218,6 +233,43 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
             session_id: Some("sess-1".into()),
         })
     );
+}
+
+/// A run whose Zeron server is side-chats-only launches the CLI without its
+/// subagent tools (`Agent`, which the init frame lists as `Task`, and
+/// `Workflow`); any other run keeps them.
+#[tokio::test]
+async fn a_side_chats_only_run_launches_without_subagent_tools() {
+    let mut server = zeron_proto::McpServer {
+        name: "zeron".into(),
+        command: "zeron".into(),
+        args: vec!["mcp".into()],
+        env: Default::default(),
+        http: None,
+    };
+    let mut tools = Vec::new();
+    for side_chats_only in [false, true] {
+        if side_chats_only {
+            server.env.insert(
+                zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV.into(),
+                "1".into(),
+            );
+        }
+        let mut req = request("scenario:native-subagents");
+        req.mcp = Some(server.clone());
+        let (controls, _steer, _token) = controls("A");
+        let events = run_to_end(&harness(), req, controls).await;
+        tools.push(
+            events
+                .iter()
+                .find_map(|e| match e {
+                    AgentEvent::SessionStarted { tools, .. } => Some(tools.clone()),
+                    _ => None,
+                })
+                .expect("the session starts"),
+        );
+    }
+    assert_eq!(tools, [vec!["Bash", "Task", "Workflow"], vec!["Bash"]]);
 }
 
 #[tokio::test]
@@ -281,6 +333,50 @@ async fn eager_done_forwards_wake_turn_as_second_done() {
 }
 
 #[tokio::test]
+async fn a_background_wake_is_signalled_and_what_the_agent_waits_on_follows_the_roster() {
+    let (mut controls, _steer, _token) = controls("A");
+    let turn = zeron_harness::TurnControl::default();
+    controls.turn = turn.clone();
+    let mut waiting = turn.watch_waiting();
+    let woke = {
+        let turn = turn.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), turn.woke()).await.is_ok()
+        })
+    };
+    // Snapshot every list the agent waits on, as it changes.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let watcher = {
+        let seen = seen.clone();
+        let turn = turn.clone();
+        tokio::spawn(async move {
+            while waiting.changed().await.is_ok() {
+                let ids: Vec<String> = waiting.borrow_and_update().iter().map(|w| w.id.clone()).collect();
+                // The agent marks the shell it waits on as soon as it's listed.
+                if ids == ["ag1"] {
+                    let _ = turn.mark_awaited(&["bn1".into()], true);
+                }
+                seen.lock().unwrap().push(ids);
+            }
+        })
+    };
+    let events = run_to_end(&harness(), request("scenario:shellwake"), controls).await;
+    assert!(woke.await.unwrap(), "the CLI's own wake turn is signalled");
+    watcher.abort();
+    let seen = seen.lock().unwrap().clone();
+    // The background agent counts at once; the shell once marked; both go
+    // when the roster drains.
+    assert!(seen.contains(&vec!["ag1".to_string()]), "{seen:?}");
+    assert!(seen.contains(&vec!["ag1".to_string(), "bn1".to_string()]), "{seen:?}");
+    assert_eq!(seen.last(), Some(&Vec::new()), "{seen:?}");
+    // The first init is the session's start, not a wake: one wake only.
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn ask_user_question_round_trips_through_the_control_channel() {
     // The questions must reach the ENGINE's input bridge (`request_input`) —
     // and the harness must NOT emit its own `InputRequested`/`InputResolved`
@@ -292,23 +388,26 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
     let _steer = steer_tx;
     let token = CancellationToken::new();
     let seen = asked.clone();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(move |questions| {
-        seen.lock().unwrap().extend(questions.iter().cloned());
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<UserInputAnswer> = questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: vec!["B".into()],
-            })
-            .collect();
-        let _ = tx.send(answers);
-        rx
-    }),
-    steering: steer_rx,
-    interrupt: token.clone(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions| {
+            seen.lock().unwrap().extend(questions.iter().cloned());
+            let (tx, rx) = oneshot::channel();
+            let answers: Vec<UserInputAnswer> = questions
+                .iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec!["B".into()],
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: token.clone(),
+        turn: Default::default(),
+    };
     let events = run_to_end(&harness(), request("scenario:askuser"), controls).await;
 
     let asked = asked.lock().unwrap();
@@ -332,6 +431,36 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
         Some(&AgentEvent::Done {
             status: DoneStatus::Completed,
             result: Some("answered".into()),
+            error: None,
+            session_id: Some("sess-ask".into()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn questions_closed_unanswered_deny_the_tool() {
+    // No answers is the person closing the questions: the CLI must read a
+    // deny that says so, not an allow with empty picks.
+    let (steer_tx, steer_rx) = mpsc::channel(8);
+    let _steer = steer_tx;
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Vec::new());
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: CancellationToken::new(),
+        turn: Default::default(),
+    };
+    let events = run_to_end(&harness(), request("scenario:closed-question"), controls).await;
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: Some("declined".into()),
             error: None,
             session_id: Some("sess-ask".into()),
         })
@@ -536,27 +665,43 @@ async fn missing_binary_is_not_installed() {
 }
 
 #[tokio::test]
-async fn captured_live_background_subagent_frames_replay_correctly() {
-    // Frames captured VERBATIM from claude 2.1.228 (2026-08-17): a turn that
-    // spawns a background Agent subagent — eager result while it runs, tagged
-    // subagent traffic, then the wake turn (second init, same session id,
-    // second result). Replayed through the fake-CLI transport so the whole
-    // driver path (wire parse → normalize → run loop) is exercised, not just
-    // the normalizer.
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+async fn missing_working_directory_is_not_a_missing_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gone = tmp.path().join("deleted-project");
+    let (controls, _steer, _token) = controls("A");
+    let err = harness()
+        .run(
+            RunRequest {
+                cwd: gone.to_string_lossy().into_owned(),
+                ..request("scenario:happy")
+            },
+            controls,
+        )
+        .await
+        .err()
+        .expect("spawn fails");
+    match err {
+        HarnessError::Io(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+            assert!(error.to_string().contains("does not exist"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Replay a captured frame file (`tests/fixtures/claude/<name>`) through the
+/// whole driver path (wire parse → normalize → run loop), not just the
+/// normalizer, returning everything it emitted. The fake CLI reads the prompt
+/// line, then plays the capture. A captured can_use_tool control_request is
+/// auto-allowed on stdin, which the replayer ignores.
+async fn replay_fixture(name: &str) -> Vec<AgentEvent> {
+    let frames = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
         .join("claude")
-        .join("live-2.1.228-background-subagent.jsonl");
-    let script = std::fs::read_to_string(&fixture).expect("fixture readable");
-    // A one-off cat-style fake CLI: reads the prompt line, plays the capture.
-    // The capture contains one can_use_tool control_request; the driver
-    // auto-allows it on stdin, which this replayer ignores.
-    let dir = std::env::temp_dir().join(format!("claude-replay-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("tmp dir");
-    let frames = dir.join("frames.jsonl");
-    std::fs::write(&frames, &script).expect("frames written");
-    let cli = dir.join("replay.sh");
+        .join(name);
+    let dir = tempfile::tempdir().expect("tmp dir");
+    let cli = dir.path().join("replay.sh");
     std::fs::write(
         &cli,
         format!(
@@ -565,15 +710,26 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
         ),
     )
     .expect("replayer written");
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-
     let harness = ClaudeHarness::new().with_executable(&cli);
     let (controls, _steer, _token) = controls("A");
-    let events = run_to_end(&harness, request("replay"), controls).await;
+    // Its own config root: a typed fork's transcript is looked for there.
+    let mut req = request("replay");
+    req.env
+        .insert("CLAUDE_CONFIG_DIR".into(), dir.path().display().to_string());
+    run_to_end(&harness, req, controls).await
+}
+
+#[tokio::test]
+async fn captured_live_background_subagent_frames_replay_correctly() {
+    // Frames captured VERBATIM from claude 2.1.228 (2026-08-17): a turn that
+    // spawns a background Agent subagent — eager result while it runs, tagged
+    // subagent traffic, then the wake turn (second init, same session id,
+    // second result).
+    let events = replay_fixture("live-2.1.228-background-subagent.jsonl").await;
 
     // One SessionStarted (the wake init dedupes), two Dones (eager + wake).
     assert_eq!(
@@ -647,8 +803,229 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
         )),
         "subagent Bash call arrives tagged: {events:?}"
     );
+    // A background subagent's thinking reaches the stream without being
+    // asked (captured lines 62 and 72): it becomes the subagent's reasoning.
+    let thoughts = events
+        .iter()
+        .filter(|e| {
+            matches!(e, AgentEvent::Subagent { parent_tool_use_id, event }
+                if *parent_tool_use_id == spawn_id
+                    && matches!(event.as_ref(), AgentEvent::ReasoningDelta { text } if !text.is_empty()))
+        })
+        .count();
+    assert_eq!(thoughts, 2, "{events:?}");
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[tokio::test]
+async fn captured_live_forked_skill_frames_replay_correctly() {
+    // Frames from claude 2.1.310 (2026-10-24): a `context: fork` skill that
+    // spawns two background agents. Each kept frame is verbatim except init
+    // (only the fields the driver reads); hook and rate-limit frames and most
+    // of the agents' own frames are cut.
+    let events = replay_fixture("live-2.1.310-forked-skill.jsonl").await;
+    let tagged = |parent: &str| {
+        events.iter().position(|e| {
+            matches!(e, AgentEvent::Subagent { parent_tool_use_id, .. } if parent_tool_use_id == parent)
+        })
+    };
+    let skill = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolCall {
+                id,
+                call: ToolCall::Unknown { name, .. },
+            } if name == "Skill" => Some(id.clone()),
+            _ => None,
+        })
+        .expect("the Skill call, as decoded from its own frame");
+    // Its task start re-decodes the chip as a spawn, ahead of all its traffic.
+    let promoted = events
+        .iter()
+        .position(|e| {
+            matches!(e, AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }
+                if *id == skill && name == "Agent: /fanout-bg")
+        })
+        .expect("the forked skill re-decoded as a spawn");
+    assert!(
+        promoted < tagged(&skill).expect("skill traffic"),
+        "{events:?}"
+    );
+    // The agents the skill spawns stream tagged with their OWN call ids. Those
+    // are spawn chips of the skill's transcript, never of this feed.
+    let feed_spawns: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolCall { id, call } if call.is_subagent_spawn() => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(feed_spawns, [skill.as_str()]);
+    let nested: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } if *parent_tool_use_id == skill => match event.as_ref() {
+                AgentEvent::ToolCall { id, call } if call.is_subagent_spawn() => Some(id.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nested.len(), 2, "{events:?}");
+    for agent in nested {
+        assert!(tagged(agent).is_some(), "{agent} streams under its own id");
+    }
+    assert!(
+        events.iter().any(|e| matches!(e,
+            AgentEvent::Subagent { parent_tool_use_id, event }
+                if *parent_tool_use_id == skill
+                    && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })
+        )),
+        "the skill settles like any spawn: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn captured_live_forwarded_foreground_subagent_replays_in_order() {
+    // Frames from claude 2.1.310 run with CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1
+    // (2026-10-24): a foreground Agent told to write a sentence, run `echo hi`,
+    // then write another. Without the variable the CLI sends only its
+    // tool_use and tool_result blocks. Cut like the forked-skill capture, and
+    // the main thread's frames before its Agent call too; the subagent's
+    // second thought is reworded (sanitized).
+    let events = replay_fixture("live-2.1.310-foreground-subagent-forwarded.jsonl").await;
+    let spawn = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolCall { id, call } if call.is_subagent_spawn() => Some(id.clone()),
+            _ => None,
+        })
+        .expect("the Agent call");
+    let shape: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } if *parent_tool_use_id == spawn => match event.as_ref() {
+                AgentEvent::ReasoningDelta { .. } => Some("thinking"),
+                AgentEvent::TextDelta { text } if text.starts_with("The sky is blue.") => {
+                    Some("sky")
+                }
+                AgentEvent::TextDelta { text } if text.starts_with("The grass is green.") => {
+                    Some("grass")
+                }
+                AgentEvent::ToolCall {
+                    call: ToolCall::Exec { command },
+                    ..
+                } if command == "echo hi" => Some("exec"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        ["thinking", "sky", "exec", "thinking", "grass"],
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn captured_live_typed_forked_command_replays_into_its_chip() {
+    // Frames from claude 2.1.310 run with Zeron's launch flags and
+    // CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1 (2026-10-25): `/fanout` typed as the
+    // prompt, a `context: fork` skill whose two foreground agents sleep, then
+    // reply alpha and bravo. The fork starts with no tool id, and its
+    // notification and the session's init come before its transcript, which
+    // is replayed tagged `forked-command-fanout`. Cut like the forked-skill
+    // capture, the agents' own work too; two thoughts are reworded and
+    // unsigned (sanitized).
+    let events = replay_fixture("live-2.1.310-typed-forked-command.jsonl").await;
+    const CHIP: &str = "forked-command-fanout-a4d8fe55a62c09757";
+    let spawns: Vec<(usize, &str, &ToolCall)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            AgentEvent::ToolCall { id, call } if call.is_subagent_spawn() => {
+                Some((i, id.as_str(), call))
+            }
+            _ => None,
+        })
+        .collect();
+    let started = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+        .expect("init");
+    // The fork's chip is the feed's one spawn, from its task start: before
+    // the init the CLI sends only once the fork is over.
+    assert!(
+        matches!(&spawns[..], [(i, id, ToolCall::Unknown { name, .. })]
+            if *id == CHIP && name == "Agent: /fanout" && *i < started),
+        "{events:?}"
+    );
+    let shape: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } if *parent_tool_use_id == CHIP => match event.as_ref() {
+                AgentEvent::UserMessage { text }
+                    if text.starts_with("Base directory for this skill:") =>
+                {
+                    Some("prompt")
+                }
+                AgentEvent::ReasoningDelta { text } if !text.is_empty() => Some("thinking"),
+                AgentEvent::ToolCall { call, .. } if call.is_subagent_spawn() => Some("agent"),
+                AgentEvent::ToolResult { .. } => Some("result"),
+                AgentEvent::TextDelta { text } if text.starts_with("alpha bravo") => Some("reply"),
+                AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    ..
+                } => Some("done"),
+                _ => Some("other"),
+            },
+            _ => None,
+        })
+        .collect();
+    // Its prompt once (the replay's echo dropped), its replay, then done.
+    assert_eq!(
+        shape,
+        [
+            "prompt", "thinking", "agent", "agent", "result", "result", "thinking", "reply", "done"
+        ],
+        "{events:?}"
+    );
+    // Settled once, just before the turn's Done, its notification long gone.
+    let done = events
+        .iter()
+        .rposition(|e| matches!(e, AgentEvent::Done { .. }))
+        .expect("the turn's Done");
+    assert!(
+        matches!(&events[done - 2..=done], [
+            AgentEvent::Subagent { parent_tool_use_id, event },
+            AgentEvent::ToolResult { id, is_error: false, .. },
+            AgentEvent::Done { status: DoneStatus::Completed, .. },
+        ] if parent_tool_use_id == CHIP && id == CHIP
+            && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })),
+        "{events:?}"
+    );
+    // The agents it ran stream under their own ids.
+    for agent in [
+        "toolu_01USxAVdw1ZUxX6QKE3PogsG",
+        "toolu_01LbgVmu6g5jVM5sn2dtSM7c",
+    ] {
+        assert!(
+            events.iter().any(|e| matches!(e,
+                AgentEvent::Subagent { parent_tool_use_id, event }
+                    if parent_tool_use_id == agent
+                        && matches!(event.as_ref(), AgentEvent::UserMessage { .. }))),
+            "{agent}: {events:?}"
+        );
+    }
 }
 
 /// Live smoke against the REAL claude CLI (2.1.x, must be installed + authed):
@@ -770,6 +1147,57 @@ async fn commands_come_from_the_initialize_control_request() {
 
 /// Live smoke against the real CLI: `cargo test -p zeron-harness --test
 /// claude -- --ignored live_commands`. No model turn, no API cost.
+/// A real background shell is listed with its command, its output file is
+/// read while it runs, and a host stop ends it through `stop_task`.
+#[tokio::test]
+#[ignore = "spawns the real claude CLI; needs install + auth + network"]
+async fn live_background_shell_is_listed_read_and_stopped() {
+    use zeron_harness::TurnControl;
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = request(
+        "Use the Bash tool with run_in_background set to true to run exactly: \
+         for i in $(seq 1 120); do echo tick $i; sleep 1; done \
+         Then reply STARTED and nothing else.",
+    );
+    req.model = Some("haiku".into());
+    req.cwd = dir.path().display().to_string();
+    let (mut controls, _steer, _token) = controls("A");
+    let turn = TurnControl::default();
+    controls.turn = turn.clone();
+    let mut processes = turn.watch_background_processes();
+    let mut stream = ClaudeHarness::new()
+        .run(req, controls)
+        .await
+        .expect("run starts");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event.expect("event"), AgentEvent::Done { .. }) {
+                return;
+            }
+        }
+        panic!("stream ended without Done");
+    })
+    .await
+    .expect("turn ends");
+    let listed = processes.borrow_and_update().clone();
+    eprintln!("listed: {listed:?}");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].command.contains("echo tick"), "{listed:?}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let output = turn.background_output(&listed[0].id).expect("listed");
+    eprintln!("output: {output:?}");
+    assert!(output.text.contains("tick"), "{output:?}");
+
+    assert!(turn.stop_background_process(&listed[0].id));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !processes.borrow_and_update().is_empty() {
+            processes.changed().await.expect("runtime alive");
+        }
+    })
+    .await
+    .expect("the stopped shell leaves the list");
+}
+
 #[tokio::test]
 #[ignore]
 async fn live_commands_discovery() {
@@ -1045,6 +1473,92 @@ async fn a_message_queued_behind_a_finishing_turn_owns_the_turn_end() {
     assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
 }
 
+/// A message sent while a typed fork runs waits it out (`next`: the chip is
+/// an open tool), so the fork's result is only that message's boundary: 2.1.310
+/// starts the message after it. The chip settles at that result, before the
+/// turn splits. Settled after the split, its tool result reached the engine
+/// as a stale echo of the turn before, and the chip never resolved.
+#[tokio::test]
+async fn a_typed_fork_settles_before_a_message_waiting_on_it_splits_the_turn() {
+    let (controls, steer, _token) = controls("A");
+    let mut stream = harness()
+        .run(request("scenario:typed-fork-steer-boundary"), controls)
+        .await
+        .expect("run starts");
+    macro_rules! next {
+        () => {
+            tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("event in time")
+                .expect("stream open")
+                .expect("stream event")
+        };
+    }
+    const CHIP: &str = "forked-command-probe-t1";
+    // The chip, then the prompt its tab opens with: the fork is running.
+    loop {
+        if matches!(next!(), AgentEvent::Subagent { parent_tool_use_id, event }
+            if parent_tool_use_id == CHIP && matches!(event.as_ref(), AgentEvent::UserMessage { .. }))
+        {
+            break;
+        }
+    }
+    steer.send(steer_msg("follow up")).await.unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next!();
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let chip_done_at = events.iter().position(|e| {
+        matches!(e, AgentEvent::Subagent { parent_tool_use_id, event }
+            if parent_tool_use_id == CHIP
+                && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. }))
+    });
+    let chip_result_at = events.iter().position(
+        |e| matches!(e, AgentEvent::ToolResult { id, is_error: false, .. } if id == CHIP),
+    );
+    let steered_at = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Steered { .. }));
+    let (Some(chip_done_at), Some(chip_result_at), Some(steered_at)) =
+        (chip_done_at, chip_result_at, steered_at)
+    else {
+        panic!("no settle or no split: {events:?}");
+    };
+    assert!(
+        chip_done_at < chip_result_at && chip_result_at < steered_at,
+        "the chip settled after the turn split: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Steered { .. }))
+            .count(),
+        1,
+        "{events:?}"
+    );
+    // The run's first Done is the message's own, after its reply: the
+    // fork's result was only the boundary.
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done { status: DoneStatus::Completed, result: Some(result), .. })
+                if result == "second answer"
+        ),
+        "{events:?}"
+    );
+    assert!(
+        events[steered_at..].contains(&AgentEvent::TextDelta {
+            text: "second answer".into()
+        }),
+        "{events:?}"
+    );
+}
+
 /// "Send now" while a turn end is held for a queued steer: the stop's one
 /// Done waits for the stop to settle, so the replacement prompt — sent the
 /// moment that Done arrives — runs to its own end, never settled by the
@@ -1231,40 +1745,94 @@ async fn a_stopped_turns_delayed_duplicate_result_is_dropped() {
     );
 }
 
-/// A queued cancellation releases the held end before the next CLI frame,
-/// not after a quiet timer (or a wall-clock budget that includes CLI startup).
+/// A typed fork in flight when a stop goes unreported (answered, but no
+/// result before the settle window closes) settles with the turn the driver
+/// ends itself. Otherwise its chip runs on in the parked session, and keeps
+/// the next message waiting for it (`next`).
+#[tokio::test]
+async fn a_stop_the_cli_never_reports_settles_its_typed_fork() {
+    use zeron_harness::TurnControl;
+    let (mut controls, steer, _token) = controls("A");
+    let turn = TurnControl::default();
+    controls.turn = turn.clone();
+    let mut stream = harness()
+        .run(request("scenario:stop-typed-fork"), controls)
+        .await
+        .expect("run starts");
+    macro_rules! next {
+        () => {
+            tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("event in time")
+                .expect("stream open")
+                .expect("stream event")
+        };
+    }
+    const CHIP: &str = "forked-command-probe-t1";
+    // The chip, then the prompt its tab opens with.
+    loop {
+        if matches!(next!(), AgentEvent::Subagent { parent_tool_use_id, event }
+            if parent_tool_use_id == CHIP && matches!(event.as_ref(), AgentEvent::UserMessage { .. }))
+        {
+            break;
+        }
+    }
+    turn.stop_turn();
+    let mut events = Vec::new();
+    loop {
+        let event = next!();
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(&events[..], [
+            AgentEvent::Subagent { parent_tool_use_id, event },
+            AgentEvent::ToolResult { id, is_error: false, .. },
+            AgentEvent::Done { status: DoneStatus::Interrupted, .. },
+        ] if parent_tool_use_id == CHIP && id == CHIP
+            && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Interrupted, .. })),
+        "{events:?}"
+    );
+    // The chip's tool ended with the turn: nothing holds the next message.
+    steer.send(steer_msg("Again.")).await.unwrap();
+    loop {
+        if let AgentEvent::TextDelta { text } = next!() {
+            assert_eq!(text, "priority:now");
+            break;
+        }
+    }
+}
+
+/// A queued message the CLI cancels before starting releases the held turn
+/// end at once, from the lifecycle frame — not after a quiet timer.
 #[tokio::test]
 async fn a_cancelled_queued_message_releases_the_turn_end_immediately() {
     let (controls, steer, _token) = controls("A");
     steer.send(steer_msg("never started")).await.unwrap();
+    let started = std::time::Instant::now();
     let mut stream = harness()
         .run(request("scenario:lifecycle-queued-cancelled"), controls)
         .await
         .expect("run starts");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut cancelled = false;
-        let mut done = None;
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = stream.next().await {
-            match event.expect("event") {
-                AgentEvent::Steered { .. } => {
-                    assert!(done.is_none(), "Done preceded the queued cancellation");
-                    cancelled = true;
-                }
-                AgentEvent::Done { status, .. } => {
-                    assert!(cancelled, "Done preceded the queued cancellation");
-                    assert!(done.replace(status).is_none(), "duplicate Done");
-                }
-                AgentEvent::TextDelta { text } if text == "after cancellation" => {
-                    assert_eq!(done, Some(DoneStatus::Completed));
-                    return;
-                }
-                _ => {}
+            if let AgentEvent::Done { status, .. } = event.expect("event") {
+                return status;
             }
         }
-        panic!("stream ended without the post-cancellation frame");
+        panic!("stream ended without Done");
     })
     .await
-    .expect("released before the next CLI frame");
+    .expect("released");
+    assert_eq!(status, DoneStatus::Completed);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A follow-up sent with another model/effort is adopted by the live process
@@ -1559,6 +2127,53 @@ async fn an_unreplayed_steer_releases_the_turn_end() {
 // Stopping a turn in place
 // ---------------------------------------------------------------------------
 
+/// A background shell is listed with its command and output once the CLI
+/// reports it, outlives its turn, and a host stop becomes the CLI's
+/// `stop_task` — after which the roster drops it.
+#[tokio::test]
+async fn background_shells_are_listed_read_and_stopped() {
+    use zeron_harness::TurnControl;
+    let (mut controls, _steer, _token) = controls("A");
+    let turn = TurnControl::default();
+    controls.turn = turn.clone();
+    let mut processes = turn.watch_background_processes();
+    let mut stream = harness()
+        .run(request("scenario:background-shell"), controls)
+        .await
+        .expect("run starts");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event.expect("event"), AgentEvent::Done { .. }) {
+                return;
+            }
+        }
+        panic!("stream ended without Done");
+    })
+    .await
+    .expect("turn ends");
+
+    let listed = processes.borrow_and_update().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, "bgsh");
+    assert_eq!(listed[0].command, "npm run dev");
+    assert_eq!(
+        listed[0].description.as_deref(),
+        Some("Start the dev server")
+    );
+    let output = turn.background_output("bgsh").expect("listed");
+    assert_eq!(output.text, "listening on :5173\nready in 412 ms");
+
+    assert!(turn.stop_background_process("bgsh"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !processes.borrow_and_update().is_empty() {
+            processes.changed().await.expect("runtime alive");
+        }
+    })
+    .await
+    .expect("the stopped shell leaves the list");
+    assert!(turn.background_output("bgsh").is_none());
+}
+
 #[tokio::test]
 async fn a_stopped_turn_keeps_the_process_and_its_background_work() {
     use zeron_harness::TurnControl;
@@ -1674,4 +2289,684 @@ async fn a_stopped_turn_keeps_the_process_and_its_background_work() {
         next_event(&mut stream).await.is_none(),
         "closing the mailbox ends the run"
     );
+}
+
+fn done(events: &[AgentEvent]) -> (DoneStatus, Option<String>, Option<String>) {
+    match events
+        .iter()
+        .rev()
+        .find(|e| matches!(e, AgentEvent::Done { .. }))
+    {
+        Some(AgentEvent::Done {
+            status,
+            result,
+            error,
+            ..
+        }) => (*status, result.clone(), error.clone()),
+        _ => panic!("no done: {events:?}"),
+    }
+}
+
+fn session_lost(events: &[AgentEvent]) -> bool {
+    events.iter().any(
+        |e| matches!(e, AgentEvent::Error { message } if message.contains("could not be restored")),
+    )
+}
+
+/// A resumed run against `config_dir` (the CLI's history root).
+fn resume_request(session: &str, config_dir: &std::path::Path) -> RunRequest {
+    let mut req = request("scenario:resume-check");
+    req.resume = Some(session.into());
+    req.env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        config_dir.to_string_lossy().into_owned(),
+    );
+    req
+}
+
+/// The CLI has no conversation for a resumed session: it says so and
+/// exits, and reused forever that id broke the chat for good. The run
+/// carries on in a fresh session — the prompt replayed to it — and says so.
+#[tokio::test]
+async fn an_unrestorable_session_is_relaunched_fresh() {
+    // No readable history: only the CLI can tell, and it does.
+    let unknown = tempfile::tempdir().unwrap();
+    for session in ["stale-1", "stderr-only-1"] {
+        let (controls, _steer, _token) = controls("A");
+        let events = run_to_end(
+            &harness(),
+            resume_request(session, &unknown.path().join("missing")),
+            controls,
+        )
+        .await;
+        assert!(session_lost(&events), "{session}: {events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SessionStarted { session_id, .. } if session_id == "sess-fresh"
+            )),
+            "{session}: {events:?}"
+        );
+        assert_eq!(
+            done(&events),
+            (DoneStatus::Completed, Some("resumed=none".into()), None),
+            "{session}"
+        );
+    }
+}
+
+/// Claude's own history says there is nothing to resume: the CLI is never
+/// asked to.
+#[tokio::test]
+async fn a_session_without_conversation_is_not_resumed() {
+    let config = tempfile::tempdir().unwrap();
+    let project = config.path().join("projects").join("-tmp");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("stale-2.jsonl"),
+        "{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("live-1.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+
+    let (first, _steer, _token) = controls("A");
+    let events = run_to_end(&harness(), resume_request("stale-2", config.path()), first).await;
+    assert!(session_lost(&events), "{events:?}");
+    assert_eq!(done(&events).1.as_deref(), Some("resumed=none"));
+
+    // A real conversation resumes as ever, without a notice.
+    let (again, _steer, _token) = controls("A");
+    let events = run_to_end(&harness(), resume_request("live-1", config.path()), again).await;
+    assert!(!session_lost(&events), "{events:?}");
+    assert_eq!(done(&events).1.as_deref(), Some("resumed=live-1"));
+
+    // No transcript here is no verdict: the CLI may keep its history under
+    // another config root (a wrapper setting its own), so it is still asked
+    // — and context survives the relaunch.
+    let (elsewhere, _steer, _token) = controls("A");
+    let events = run_to_end(
+        &harness(),
+        resume_request("kept-1", config.path()),
+        elsewhere,
+    )
+    .await;
+    assert!(!session_lost(&events), "{events:?}");
+    assert_eq!(done(&events).1.as_deref(), Some("resumed=kept-1"));
+    // Truly gone, the CLI's own answer still starts it fresh.
+    let (gone, _steer, _token) = controls("A");
+    let events = run_to_end(&harness(), resume_request("stale-3", config.path()), gone).await;
+    assert!(session_lost(&events), "{events:?}");
+    assert_eq!(done(&events).1.as_deref(), Some("resumed=none"));
+}
+
+/// A crash in any turn after the first used to end the stream with no Done
+/// at all; and the message must carry the exit and the last stderr line,
+/// which land just after stdout closes.
+#[tokio::test]
+async fn a_crash_in_a_later_turn_ends_it_with_the_reason() {
+    let (controls, steer, _token) = controls("A");
+    let mut stream = harness()
+        .run(request("scenario:crash-later-turn"), controls)
+        .await
+        .expect("run starts");
+    let mut events = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("event in time")
+            .expect("first turn ends")
+            .expect("stream event");
+        let first_done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if first_done {
+            break;
+        }
+    }
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+    steer.send(steer_msg("keep going")).await.unwrap();
+    let rest: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time");
+    let (status, _, error) = done(&rest);
+    assert_eq!(status, DoneStatus::Errored, "{rest:?}");
+    let error = error.expect("crash message");
+    assert!(error.contains("exit code 3"), "{error}");
+    assert!(error.contains("heap out of memory"), "{error}");
+}
+
+/// The CLI waits for an answer to every control request: one we do not
+/// serve gets an error reply rather than silence.
+#[tokio::test]
+async fn unknown_control_requests_are_answered() {
+    let (controls, _steer, _token) = controls("A");
+    let events = run_to_end(&harness(), request("scenario:unknown-control"), controls).await;
+    assert_eq!(done(&events).1.as_deref(), Some("answered"));
+}
+
+/// A model switch the CLI refused is shown, and not taken as applied: the
+/// next prompt with the same configuration asks again. Refused again the
+/// same way, it is not shown a second time.
+#[tokio::test]
+async fn a_refused_model_switch_is_shown_and_retried() {
+    let (controls, steer, _token) = controls("A");
+    let mut launch = request("scenario:set-model-fails");
+    launch.model = Some("claude-sonnet-5-5".into());
+    let mut next = launch.clone();
+    next.model = Some("claude-nonexistent".into());
+    let switch = |prompt: &str| {
+        let mut msg = steer_msg(prompt);
+        msg.config = Some(Box::new(next.clone()));
+        msg
+    };
+    let mut stream = harness().run(launch, controls).await.expect("run starts");
+    let mut events = Vec::new();
+    let mut dones = 0;
+    while dones < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("stream event");
+        if matches!(event, AgentEvent::Done { .. }) {
+            dones += 1;
+            if dones == 1 {
+                steer.send(switch("second")).await.unwrap();
+            }
+        }
+        events.push(event);
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error { message }
+                if message.contains("model") && message.contains("Model not available")
+        )),
+        "{events:?}"
+    );
+    // The same configuration again: the switch is asked for once more.
+    steer.send(switch("third")).await.unwrap();
+    drop(steer);
+    let rest: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time");
+    assert_eq!(done(&rest).1.as_deref(), Some("third"), "{rest:?}");
+    assert!(
+        !rest.iter().any(
+            |e| matches!(e, AgentEvent::Error { message } if message.contains("could not change"))
+        ),
+        "{rest:?}"
+    );
+}
+
+/// What the CLI started (MCP servers, tools) goes with it when it exits on
+/// its own, not only on an interrupt.
+#[tokio::test]
+async fn processes_the_cli_started_end_with_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("grandchild.pid");
+    let mut req = request("scenario:grandchild");
+    req.env.insert(
+        "ZERON_TEST_PIDFILE".into(),
+        pidfile.to_string_lossy().into_owned(),
+    );
+    let (controls, _steer, _token) = controls("A");
+    let events = run_to_end(&harness(), req, controls).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The stream ends before teardown finishes; give it its grace.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    // SAFETY: signal 0 only probes whether the pid exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if std::time::Instant::now() > deadline {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("the CLI's child outlived the run");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A result line that will not parse still ends its turn; a lone surrogate
+/// half in a delta is repaired rather than dropped.
+#[tokio::test]
+async fn an_unreadable_result_still_ends_the_turn() {
+    let (controls, _steer, _token) = controls("A");
+    let mut stream = harness()
+        .run(request("scenario:unreadable-result"), controls)
+        .await
+        .expect("run starts");
+    let mut events = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the turn ends without the CLI exiting")
+            .expect("stream open")
+            .expect("stream event");
+        let is_done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if is_done {
+            break;
+        }
+    }
+    assert!(events.contains(&AgentEvent::TextDelta {
+        text: "half \u{FFFD}".into()
+    }));
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+}
+
+/// Discovery that fails says why: the CLI's exit and its last stderr line,
+/// not a bare "exited before answering".
+#[tokio::test]
+async fn a_failed_discovery_probe_reports_exit_and_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("claude");
+    std::fs::write(
+        &exe,
+        "#!/bin/sh\necho 'Error: settings.json is not valid JSON' >&2\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = ClaudeHarness::new()
+        .with_executable(&exe)
+        .commands()
+        .await
+        .expect_err("probe fails");
+    let error = error.to_string();
+    assert!(error.contains("exit code 2"), "{error}");
+    assert!(error.contains("settings.json is not valid JSON"), "{error}");
+}
+
+/// The real CLI, resuming a session it has never seen: it refuses, and the
+/// run continues in a fresh session. An invalid key keeps it free — the
+/// fresh session fails its API call and ends errored, which is the point:
+/// it ran. Run with `cargo test -p zeron-harness --test claude -- --ignored
+/// live_unrestorable`.
+#[tokio::test]
+#[ignore = "spawns the real claude CLI"]
+async fn live_unrestorable_session_relaunches_fresh() {
+    let config = tempfile::tempdir().unwrap();
+    let mut req = request("Reply PONG");
+    req.cwd = config.path().to_string_lossy().into_owned();
+    req.resume = Some("11111111-2222-3333-4444-555555555555".into());
+    // No `projects` dir yet: the history can't be checked, so the CLI is
+    // asked to resume and the relaunch path runs.
+    req.env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.path().join("cfg").to_string_lossy().into_owned(),
+    );
+    req.env
+        .insert("ANTHROPIC_API_KEY".into(), "sk-ant-invalid".into());
+    let (controls, steer, _token) = controls("A");
+    drop(steer);
+    let stream = ClaudeHarness::new()
+        .run(req, controls)
+        .await
+        .expect("run starts");
+    let events = tokio::time::timeout(
+        Duration::from_secs(60),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time");
+    eprintln!("{events:#?}");
+    assert!(session_lost(&events));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::SessionStarted { session_id, .. }
+            if session_id != "11111111-2222-3333-4444-555555555555"
+    )));
+    assert_eq!(done(&events).0, DoneStatus::Errored);
+}
+
+
+// ---- warm starts (a new chat's agent launched before its first message) ----
+
+/// What a warm-start test's fake CLI wrote: its log, the pid of each launch,
+/// and the first user line each run was handed.
+struct WarmLog {
+    log: tempfile::NamedTempFile,
+}
+
+impl WarmLog {
+    fn new() -> Self {
+        Self { log: tempfile::NamedTempFile::new().unwrap() }
+    }
+    fn path(&self) -> String {
+        self.log.path().to_string_lossy().into_owned()
+    }
+    fn read(&self) -> String {
+        std::fs::read_to_string(self.log.path()).unwrap()
+    }
+    fn pids(&self) -> Vec<i32> {
+        std::fs::read_to_string(format!("{}.pids", self.path()))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+    /// The first user line the (only) run was handed, parsed.
+    fn first(&self) -> serde_json::Value {
+        let text = std::fs::read_to_string(format!("{}.first", self.path())).unwrap();
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+    fn logged(&self, req: &mut RunRequest) {
+        req.env.insert("FAKE_CLAUDE_LOG".into(), self.path());
+    }
+}
+
+impl Drop for WarmLog {
+    fn drop(&mut self) {
+        for ext in ["pids", "first"] {
+            let _ = std::fs::remove_file(format!("{}.{ext}", self.path()));
+        }
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks the pid.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The run's request with its prompt cleared: what a warm start launches.
+fn early(req: &RunRequest) -> RunRequest {
+    let mut early = req.clone();
+    early.prompt.clear();
+    early.attachments.clear();
+    early
+}
+
+async fn run_warm_to_end(
+    harness: &ClaudeHarness,
+    key: &str,
+    req: RunRequest,
+    controls: RunControls,
+) -> Vec<AgentEvent> {
+    let stream = harness.run_warm(key, req, controls).await.expect("run starts");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time")
+}
+
+/// The text of a stream-json user line's message (its text block when the
+/// content is a list).
+fn user_text(line: &serde_json::Value) -> String {
+    let content = &line["message"]["content"];
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// A warm start launches the CLI and initializes it, then hands it nothing
+/// until its run: the run's prompt, exactly as typed, goes to that same
+/// process.
+#[tokio::test]
+async fn a_warm_start_waits_for_its_run_and_the_run_uses_it() {
+    let log = WarmLog::new();
+    let harness = harness();
+    let typed = "scenario:happy — fix the \"parser\"\\n, then 日本語 ✓";
+    let mut req = request(typed);
+    log.logged(&mut req);
+    harness.prewarm("chat-w#1", early(&req)).await.expect("prewarms");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log.read(), "launch\n", "launched, and handed no prompt");
+    let (controls, _steer, _token) = controls("A");
+    let events = run_warm_to_end(&harness, "chat-w#1", req, controls).await;
+    assert!(events.contains(&AgentEvent::TextDelta { text: "Hello".into() }), "{events:?}");
+    assert_eq!(log.read(), "launch\nprompt\n", "the warm process ran it; no second launch");
+    assert_eq!(user_text(&log.first()), typed, "the message is what was typed");
+}
+
+/// Each launch setting a person can change after the warm start (model,
+/// effort, context window, access, plan, folder, MCP servers, environment):
+/// the run ends the warm process and starts its own, never using it stale.
+#[tokio::test]
+async fn a_warm_start_launched_otherwise_is_never_used() {
+    type Change = fn(&mut RunRequest);
+    let changes: [(&str, Change); 9] = [
+        ("model", |r| r.model = Some("claude-other".into())),
+        ("effort", |r| r.reasoning = Some(zeron_proto::ReasoningLevel::High)),
+        ("context window", |r| {
+            r.model_options.insert("contextWindow".into(), "200k".into());
+        }),
+        ("fast", |r| {
+            r.model_options.insert("fastMode".into(), true.into());
+        }),
+        ("access", |r| r.auto_approve = false),
+        ("plan", |r| r.plan = true),
+        ("folder", |r| r.cwd = std::env::temp_dir().to_string_lossy().into_owned()),
+        ("mcp", |r| {
+            r.extra_mcp.push(zeron_proto::McpServer {
+                name: "plugin".into(),
+                command: "/bin/true".into(),
+                ..Default::default()
+            })
+        }),
+        ("environment", |r| {
+            r.env.insert("GH_TOKEN".into(), "another".into());
+        }),
+    ];
+    for (what, change) in changes {
+        let log = WarmLog::new();
+        let harness = harness();
+        let mut req = request("scenario:happy");
+        req.model = Some("claude-sonnet".into());
+        log.logged(&mut req);
+        let mut warm = early(&req);
+        change(&mut warm);
+        harness.prewarm("chat-x#1", warm).await.expect("prewarms");
+        until("the warm launch", || log.pids().len() == 1).await;
+        let (controls, _steer, _token) = controls("A");
+        run_warm_to_end(&harness, "chat-x#1", req, controls).await;
+        assert_eq!(log.read(), "launch\nlaunch\nprompt\n", "{what}: a fresh launch ran it");
+        let warm_pid = log.pids()[0];
+        until(&format!("{what}: the unused warm process ends"), || !alive(warm_pid)).await;
+    }
+}
+
+/// Discarded, the warm process is gone, and a run under its key starts afresh.
+#[tokio::test]
+async fn a_discarded_warm_start_is_ended() {
+    let log = WarmLog::new();
+    let harness = harness();
+    let mut req = request("scenario:happy");
+    log.logged(&mut req);
+    harness.prewarm("chat-y#1", early(&req)).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    harness.discard_warm("chat-y#1").await;
+    // (Returned once it has ended.)
+    assert!(!alive(log.pids()[0]), "ended by the time discard returns");
+    assert_eq!(log.read(), "launch\n");
+    let (controls, _steer, _token) = controls("A");
+    run_warm_to_end(&harness, "chat-y#1", req, controls).await;
+    assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
+}
+
+/// A warm start is never ended mid login refresh: while another Claude
+/// process holds the refresh lock in its config dir, the discard waits, its
+/// process alive with stdin open; once the lock is released it ends.
+#[tokio::test]
+async fn a_discard_waits_out_a_login_refresh() {
+    let log = WarmLog::new();
+    let config = tempfile::tempdir().unwrap();
+    let harness = harness();
+    let mut req = request("");
+    log.logged(&mut req);
+    req.env.insert("CLAUDE_CONFIG_DIR".into(), config.path().to_string_lossy().into_owned());
+    harness.prewarm("chat-r#1", req).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    let pid = log.pids()[0];
+    let lock = config.path().join(".oauth_refresh.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let harness = std::sync::Arc::new(harness);
+    let discard = {
+        let harness = harness.clone();
+        tokio::spawn(async move { harness.discard_warm("chat-r#1").await })
+    };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!discard.is_finished(), "waits while the refresh is in flight");
+    assert!(alive(pid), "never signalled mid refresh");
+    std::fs::remove_dir(&lock).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), discard)
+        .await
+        .expect("ends once the refresh is saved")
+        .unwrap();
+    assert!(!alive(pid));
+}
+
+/// The CLI updated between the warm start and the message (its release
+/// moved): the run starts the new one.
+#[tokio::test]
+async fn a_warm_start_of_a_replaced_cli_is_not_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let (v1, v2) = (dir.path().join("v1"), dir.path().join("v2"));
+    std::fs::copy(fixture_path(), &v1).unwrap();
+    std::fs::copy(fixture_path(), &v2).unwrap();
+    let current = dir.path().join("claude");
+    std::os::unix::fs::symlink(&v1, &current).unwrap();
+    let harness = ClaudeHarness::new().with_executable(&current);
+    let log = WarmLog::new();
+    let mut req = request("scenario:happy");
+    log.logged(&mut req);
+    harness.prewarm("chat-u#1", early(&req)).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    std::fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(&v2, &current).unwrap();
+    let (controls, _steer, _token) = controls("A");
+    run_warm_to_end(&harness, "chat-u#1", req, controls).await;
+    assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
+}
+
+/// A warm process that died before its message (killed, crashed): the run
+/// starts afresh and still answers.
+#[tokio::test]
+async fn a_dead_warm_start_is_replaced() {
+    let log = WarmLog::new();
+    let harness = harness();
+    let mut req = request("scenario:happy");
+    log.logged(&mut req);
+    harness.prewarm("chat-d#1", early(&req)).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    let pid = log.pids()[0];
+    // SAFETY: the fixture's own pid.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    // (A zombie until the harness reaps it.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (controls, _steer, _token) = controls("A");
+    let events = run_warm_to_end(&harness, "chat-d#1", req, controls).await;
+    assert!(events.contains(&AgentEvent::TextDelta { text: "Hello".into() }), "{events:?}");
+    assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
+}
+
+/// The engine gone (its harness dropped with it): the warm process ends
+/// with it, never left running.
+#[tokio::test]
+async fn a_warm_start_ends_with_its_engine() {
+    let log = WarmLog::new();
+    let harness = harness();
+    let mut req = request("");
+    log.logged(&mut req);
+    harness.prewarm("chat-e#1", req).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    drop(harness);
+    let pid = log.pids()[0];
+    until("the warm process ends with its engine", || !alive(pid)).await;
+}
+
+/// The first message's images and file mentions reach the warm process with
+/// it: image blocks ahead of the text, the paths in the text.
+#[tokio::test]
+async fn a_warm_start_takes_the_first_message_s_attachments() {
+    let log = WarmLog::new();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("shot.png");
+    // A 1x1 PNG.
+    std::fs::write(
+        &image,
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44,
+            0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+        ],
+    )
+    .unwrap();
+    let harness = harness();
+    let typed = format!("scenario:happy look at @{} and @src/main.rs", image.display());
+    let mut req = request(&typed);
+    req.attachments = vec![image.to_string_lossy().into_owned()];
+    log.logged(&mut req);
+    harness.prewarm("chat-a#1", early(&req)).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    let (controls, _steer, _token) = controls("A");
+    run_warm_to_end(&harness, "chat-a#1", req, controls).await;
+    assert_eq!(log.read(), "launch\nprompt\n", "the warm process took it");
+    let first = log.first();
+    let blocks = first["message"]["content"].as_array().expect("blocks").clone();
+    assert_eq!(blocks[0]["type"], "image", "{first}");
+    assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+    assert_eq!(user_text(&first), typed);
+}
+
+/// A steer during the first turn goes to the warm process the run took.
+#[tokio::test]
+async fn a_steer_reaches_a_warm_started_run() {
+    let log = WarmLog::new();
+    let harness = harness();
+    let mut req = request("scenario:steer");
+    log.logged(&mut req);
+    harness.prewarm("chat-s#1", early(&req)).await.expect("prewarms");
+    until("the warm launch", || log.pids().len() == 1).await;
+    let (controls, steer, _token) = controls("A");
+    let stream = harness.run_warm("chat-s#1", req, controls).await.expect("run starts");
+    steer
+        .send(SteerMessage {
+            prompt: "and the lexer".into(),
+            message_id: None,
+            attachments: vec![],
+            config: None,
+        })
+        .await
+        .unwrap();
+    let events: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time");
+    assert!(
+        events.contains(&AgentEvent::TextDelta { text: "steered:and the lexer".into() }),
+        "{events:?}"
+    );
+    assert_eq!(log.read(), "launch\nprompt\n", "one process for both");
 }

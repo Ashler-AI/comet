@@ -5,92 +5,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeron_sync::chat_frames::{decode, encode, frame_type};
 
-#[tokio::test]
-async fn local_history_preserves_transcript_and_continuation_without_cloud_work() {
-    let _budget_guard = SYNC_TEST_LOCK.lock().await;
-    let relay = relay(Hold::Checkpoint).await;
-    for epoch in [0, crate::chat2_host::CHAT2_DOC_EPOCH] {
-        let id = "local-chat-0123456789abcdef";
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
-        let workspace = workspace(store.clone());
-        workspace.create_chat(id, None, Some("host"), Some(zeron_proto::ChatConfig {
-            harness: HarnessId::Omp, model: Some("original-model".into()), reasoning: None,
-            model_options: Default::default(), sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
-            access: Default::default(), plan: false,
-        }), Some("/original/repo".into())).unwrap();
-        workspace.set_chat_harness_session(
-            id,
-            "original-native",
-            "/original/repo",
-            Some(HarnessId::Omp),
-        );
-        let source = SessionDoc::init(id).unwrap();
-        source.push_message(&zeron_doc::SessionMessageEntry {
-            id: "original-message".into(), role: zeron_doc::MessageRole::User,
-            parts: vec![zeron_doc::MessagePart::Text { id: "original-part".into(), text: "original history".into() }],
-            created_at: 1, device_id: "host".into(), status: None,
-            continuation_of: None, duration_ms: None,
-        }).unwrap();
-        store.save_snapshot_with_cursor(id, &source.export_snapshot().unwrap(), 0, epoch).unwrap();
-        let host = host(store.clone(), &relay);
-        host.set_workspace(workspace.clone());
-        let handle = host.open(id).unwrap();
-        assert_eq!(handle.watch_messages().borrow().entries.len(), 1);
-        assert_eq!(serde_json::to_value(handle.doc.read_entries().unwrap()).unwrap(),
-            serde_json::to_value(source.read_entries().unwrap()).unwrap());
-        let request = host.request_from_chat_row(id, "continue").unwrap();
-        assert_eq!(request.cwd, "/original/repo");
-        assert_eq!(request.model.as_deref(), Some("original-model"));
-        assert_eq!(
-            workspace.chat_harness_session(id).unwrap().session_id,
-            "original-native"
-        );
-        assert!(workspace.chat(id).unwrap().unwrap().crew.is_none());
-        handle.write_user_message("continued", "continue", 2).unwrap();
-        host.save_snapshot(&handle);
-        host.enqueue_wakeup(id).unwrap();
-        store.queue_directory(id).unwrap();
-        assert_eq!(host.prepare_sync_admission(&handle, None).unwrap(), None);
-        assert_eq!(host.prepare_stored_sync_admission(id, None).unwrap(), None);
-        assert!(!handle.sync_requested.load(Ordering::Acquire));
-        assert!(lock(&handle.chat2_local_sub).is_none());
-        assert!(!store.has_pending_chat_updates(id).unwrap());
-        assert!(store.sync_job_version(id, "wake").unwrap().is_none());
-        assert!(store.sync_job_version(id, "crew-directory").unwrap().is_none());
-        host.shutdown_workers().await;
-        let reopened = DocHost::new(store, DocHostConfig {
-            device_id: "host".into(), default_harness: HarnessId::Omp,
-            edge: Some(EdgeConfig::with_static_token(&relay.url, "test")),
-        });
-        reopened.set_workspace(workspace);
-        assert_eq!(reopened.open(id).unwrap().watch_messages().borrow().entries.len(), 2);
-        reopened.shutdown_workers().await;
-    }
-    assert_eq!(relay.joins.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn local_history_and_cloud_session_identity_gates_are_distinct() {
-    let session = "f38fe3c9-c235-4e3c-a50e-b2223653dd66";
-    assert!(chat_allows_sync(session));
-    assert!(zeron_proto::is_cloud_session_id(session));
-    // Current chat2 supports native child documents; legacy session APIs do not.
-    assert!(chat_allows_sync(&crate::sessions::subagent_doc_id(session, "child")));
-    assert!(!chat_allows_sync(&crate::sessions::subagent_doc_id("local-chat-native", "child_1")));
-    for id in ["local-chat-native", "local-chat-", "rcs_123", "ses_123", "short",
-        "F38FE3C9-C235-4E3C-A50E-B2223653DD66", "f38fe3c9c2354e3ca50eb2223653dd66"] {
-        assert!(!zeron_proto::is_cloud_session_id(id), "{id}");
-    }
-    for id in ["local-chat-native", "local-chat-", "local-chat-../other", "../other", ""] {
-        assert!(!chat_allows_sync(id), "{id}");
-    }
-    assert!(zeron_proto::is_local_history_chat("local-chat-0123456789abcdef"));
-    for id in ["local-chat-", "local-chat-../other", "rcs_123", "ses_123", "short"] {
-        assert!(!zeron_proto::is_local_history_chat(id), "{id}");
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Hold {
     Checkpoint,
@@ -98,8 +12,8 @@ enum Hold {
     /// The room accepts the socket but answers HELLO only on release: a
     /// slow link's opening join.
     Hello,
-    /// Tail sidecar PUTs are received but answered only on release: an Edge
-    /// that stalls while a host is stopping.
+    /// Crew: tail sidecar PUTs are received but answered only on release: an
+    /// Edge that stalls while a host is stopping (crew_final_tail).
     Tail,
 }
 
@@ -110,9 +24,9 @@ struct Relay {
     joins_by_chat: Arc<Mutex<HashMap<String, usize>>>,
     rows_requests: Arc<AtomicUsize>,
     received: Arc<Mutex<HashMap<String, loro::LoroDoc>>>,
-    /// Tail sidecar PUTs received, counted before any hold.
+    /// Crew: tail sidecar PUTs received, counted before any hold.
     tail_requests: Arc<AtomicUsize>,
-    /// Every accepted tail sidecar body, per chat, in arrival order.
+    /// Crew: every accepted tail sidecar body, per chat, in arrival order.
     tails: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -178,6 +92,7 @@ async fn relay(hold: Hold) -> Relay {
                             stream.read_exact(&mut buffer[..length]).await.unwrap();
                             let request_line = headers.lines().next().unwrap();
                             if request_line.starts_with("put ") && request_line.contains("/tail ") {
+                                // Crew: the tail sidecar, kept as sent (crew_final_tail).
                                 let length = headers
                                     .lines()
                                     .find_map(|line| line.strip_prefix("content-length:"))
@@ -264,28 +179,14 @@ async fn relay(hold: Hold) -> Relay {
     }
 }
 
-#[track_caller]
-fn until(condition: impl FnMut() -> bool) -> impl Future<Output = ()> {
-    until_with_diagnostics(condition, String::new)
-}
-
-#[track_caller]
-fn until_with_diagnostics(
-    mut condition: impl FnMut() -> bool,
-    diagnostics: impl FnOnce() -> String,
-) -> impl Future<Output = ()> {
-    let caller = std::panic::Location::caller();
-    async move {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !condition() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|error| {
-            panic!("dispatcher failed to make progress at {caller}: {error:?}\n{}", diagnostics())
-        });
-    }
+async fn until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dispatcher failed to make progress");
 }
 
 fn host(store: Arc<DocsStore>, relay: &Relay) -> DocHost {
@@ -617,7 +518,6 @@ fn workspace(store: Arc<DocsStore>) -> WorkspaceHost {
             user_id: "test-user".into(),
             edge: None,
             local_only: false,
-            owner_registry: true,
         },
     )
     .unwrap()
@@ -1171,34 +1071,14 @@ async fn focused_waiter_displaces_one_running_writer_without_stopping_local_writ
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(DocsStore::open(dir.path()).unwrap());
     let host = host(store.clone(), &relay);
-    let diagnostics = || {
-        format!(
-            "resources={}\nclients={:?}\nrelay joins={} by_chat={:?} rows_requests={}",
-            host.sync_resources(),
-            host.sync_statuses(),
-            relay.joins.load(Ordering::SeqCst),
-            lock(&relay.joins_by_chat),
-            relay.rows_requests.load(Ordering::SeqCst),
-        )
-    };
-    let mut handles = Vec::new();
     let mut writers = Vec::new();
     for n in 0..ACTIVE_SYNC_CAP {
         let id = format!("writer-{n}");
         store.initialize_chat_outbox(&id, &[]).unwrap();
-        let handle = host.open(&id).unwrap();
-        writers.push(handle.writer());
-        handles.push(handle);
+        writers.push(host.open(&id).unwrap().writer());
         host.focus_chat(&id).unwrap();
     }
-    // A relay upgrade precedes HELLO/STATE and ROWS_DONE. Finish startup on
-    // every client before testing displacement of an established writer.
-    until_with_diagnostics(|| {
-        handles
-            .iter()
-            .all(|h| lock(&h.chat2).as_ref().is_some_and(|c| c.caught_up()))
-    }, &diagnostics).await;
-    assert_eq!(relay.joins.load(Ordering::SeqCst), ACTIVE_SYNC_CAP);
+    until(|| relay.joins.load(Ordering::SeqCst) == ACTIVE_SYNC_CAP).await;
     // Refocusing the oldest-created thread makes writer-1 the least
     // recently focused. A fresh internal read of writer-1 must not save it.
     host.focus_chat("writer-0").unwrap();
@@ -1207,9 +1087,10 @@ async fn focused_waiter_displaces_one_running_writer_without_stopping_local_writ
     let fresh = host.open("new-view").unwrap();
     let _view = fresh.watch_messages();
 
-    until_with_diagnostics(|| lock(&fresh.chat2).as_ref().is_some_and(|c| c.caught_up()), &diagnostics).await;
+    until(|| lock(&fresh.chat2).as_ref().is_some_and(|c| c.caught_up())).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(relay.joins.load(Ordering::SeqCst), ACTIVE_SYNC_CAP + 1);
+    let handles: Vec<_> = lock(&host.inner.handles).values().cloned().collect();
     let displaced: Vec<_> = handles
         .iter()
         .filter(|h| {
@@ -1225,7 +1106,7 @@ async fn focused_waiter_displaces_one_running_writer_without_stopping_local_writ
         .insert(0, "still running")
         .unwrap();
     h.doc.doc().commit();
-    until_with_diagnostics(|| store.has_pending_chat_updates(&h.chat_id).unwrap(), &diagnostics).await;
+    until(|| store.has_pending_chat_updates(&h.chat_id).unwrap()).await;
     assert!(h.sync_requested.load(Ordering::Acquire));
     // An incidental read/watch must not reclaim the slot or invent user focus.
     let old_focus = h.last_focus.load(Ordering::Acquire);
@@ -1235,10 +1116,10 @@ async fn focused_waiter_displaces_one_running_writer_without_stopping_local_writ
     assert!(!h.sync_started.load(Ordering::Acquire));
     assert_eq!(h.last_focus.load(Ordering::Acquire), old_focus);
     host.focus_chat(&h.chat_id).unwrap();
-    until_with_diagnostics(|| {
+    until(|| {
         lock(&h.chat2).as_ref().is_some_and(|c| c.caught_up())
             && !store.has_pending_chat_updates(&h.chat_id).unwrap()
-    }, &diagnostics)
+    })
     .await;
     assert_eq!(
         h.doc.doc().get_text("while-queued").to_string(),
@@ -1262,29 +1143,7 @@ async fn interactive_handoff_prefers_an_unprotected_slot_over_a_view() {
         host.enqueue_wakeup(&format!("phase-{n}")).unwrap();
     }
     until(|| relay.joins.load(Ordering::SeqCst) == 3).await;
-    until_with_diagnostics(
-        || host.sync_resources()["retainedBy"]["connections"] == 0,
-        || {
-            let handles: Vec<_> = lock(&host.inner.handles).values().cloned().collect();
-            let phases: Vec<_> = handles.iter().map(|h| (
-                h.chat_id.clone(),
-                h.sync_started.load(Ordering::Acquire),
-                h.sync_background.load(Ordering::Acquire),
-                h.sync_protected(),
-                lock(&h.chat2).as_ref().map(|c| c.caught_up()),
-                store.has_pending_chat_updates(&h.chat_id),
-                store.sync_job_version(&h.chat_id, "wake"),
-            )).collect();
-            format!(
-                "resources={}\nclients={:?}\nphases (id, started, background, protected, caught_up, pending_updates, wake)={phases:?}\nrelay joins={} by_chat={:?} rows_requests={}",
-                host.sync_resources(),
-                host.sync_statuses(),
-                relay.joins.load(Ordering::SeqCst),
-                lock(&relay.joins_by_chat),
-                relay.rows_requests.load(Ordering::SeqCst),
-            )
-        },
-    ).await;
+    until(|| host.sync_resources()["retainedBy"]["connections"] == 0).await;
     let mut handles = Vec::new();
     let mut views = Vec::new();
     for n in 0..ACTIVE_SYNC_CAP {
@@ -1587,6 +1446,534 @@ async fn cold_jobs_get_a_real_timed_turn_without_any_writer_ending() {
     host.shutdown_workers().await;
 }
 
+/// A wake's receipt is written once. After complete_sync_job deletes the row,
+/// the scheduler must stop re-checking it: each check reads the whole command
+/// ledger (59–127 ms on real 3–7k-command chats) and forces a snapshot export,
+/// and the scheduler ticks every 100 ms for as long as the chat syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_wake_is_not_rechecked_every_tick() {
+    let _budget_guard = SYNC_TEST_LOCK.lock().await;
+    let relay = relay(Hold::Hello).await;
+    relay.release.send_replace(true);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+    store.initialize_chat_outbox("busy", &[]).unwrap();
+    let host = host(store.clone(), &relay);
+    let busy = host.open("busy").unwrap();
+    until(|| lock(&busy.chat2).as_ref().is_some_and(|c| c.caught_up())).await;
+    host.enqueue_wakeup("busy").unwrap();
+    until(|| store.sync_job_version("busy", "wake").unwrap().is_none()).await;
+    assert!(busy.sync_started.load(Ordering::Acquire), "the chat must still sync");
+    let before = host.inner.wake_checks.load(Ordering::Relaxed);
+    // Ten scheduler ticks with the chat open and syncing, and no new wake.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    busy.touch();
+    assert!(busy.sync_started.load(Ordering::Acquire), "the chat must still sync");
+    let rechecks = host.inner.wake_checks.load(Ordering::Relaxed) - before;
+    assert!(rechecks <= 1, "a completed wake was re-checked {rechecks} times in 1 s");
+    // A newer wake is still seen and retired.
+    host.enqueue_wakeup("busy").unwrap();
+    until(|| store.sync_job_version("busy", "wake").unwrap().is_none()).await;
+    drop(busy);
+    host.shutdown_workers().await;
+}
+
+/// A chat open in the app with its connection caught up and nothing owed
+/// costs the dispatcher nothing: no pass runs while it sits there. When the
+/// view goes, its idle grace starts counting and the connection closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watched_caught_up_connection_runs_no_passes() {
+    let _budget_guard = SYNC_TEST_LOCK.lock().await;
+    let relay = relay(Hold::Checkpoint).await;
+    relay.release.send_replace(true);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+    let host = host(store.clone(), &relay);
+    let handle = host.open("viewed").unwrap();
+    let view = handle.watch_messages();
+    until(|| lock(&handle.chat2).as_ref().is_some_and(|c| c.caught_up())).await;
+    until(|| !store.has_pending_chat_updates("viewed").unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let passes = || host.inner.scheduler_passes.load(Ordering::Relaxed);
+    let settled = passes();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(passes(), settled, "a settled, watched connection was polled");
+    assert!(handle.sync_started.load(Ordering::Acquire));
+
+    // The last viewer leaving wakes the dispatcher; the grace has run out.
+    handle
+        .last_access
+        .store(now_ms() - SYNC_IDLE_MS - 1, Ordering::Release);
+    drop(view);
+    until(|| !handle.sync_started.load(Ordering::Acquire)).await;
+    assert!(lock(&handle.chat2).is_none());
+    host.shutdown_workers().await;
+}
+
+/// Retiring a viewed handle (a cutover, a delete) must end its viewers'
+/// streams, so they resubscribe: the waiter that kicks the dispatcher when
+/// views leave must not hold them open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_handle_ends_its_viewers_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = DocHost::new(
+        Arc::new(DocsStore::open(dir.path()).unwrap()),
+        DocHostConfig {
+            device_id: "here".into(),
+            default_harness: HarnessId::Mock,
+            edge: None,
+        },
+    );
+    let handle = host.open("viewed").unwrap();
+    let mut messages = handle.watch_messages();
+    let mut queue = handle.watch_queue();
+    tokio::time::sleep(Duration::from_millis(50)).await; // the waiter runs
+    lock(&host.inner.handles).remove("viewed");
+    drop(handle);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while messages.changed().await.is_ok() {}
+        while queue.changed().await.is_ok() {}
+    })
+    .await
+    .expect("a viewer's stream outlived its dropped handle");
+    host.shutdown_workers().await;
+}
+
+// ── a relayed chat whose host has left the room ─────────────────────────────
+
+const ROOM_HOST: &str = "host-device";
+
+/// The chat's host as its room sees it: a doc behind its own relay task, no
+/// engine. It joins and leaves the room as a host's socket does.
+struct HostPeer {
+    doc: zeron_doc::SessionDoc,
+    relay: zeron_sync::chat_relay::RelayHandle,
+    /// What its local-update hook has handed out so far.
+    sent: Mutex<loro::VersionVector>,
+}
+
+/// The host's doc as its relay task reads it (what `EngineChatSink` does).
+struct PeerDoc(loro::LoroDoc);
+
+impl zeron_sync::chat_client::ChatDocSink for PeerDoc {
+    fn apply_row(&self, _: &[u8], _: u64) -> zeron_sync::chat_client::RowImportOutcome {
+        zeron_sync::chat_client::RowImportOutcome::Applied
+    }
+    fn apply_checkpoint(&self, _: &[u8], _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn contains_frontier(&self, _: &[u8]) -> bool {
+        true
+    }
+    fn advance_cursor(&self, _: u64) {}
+    fn relay_version(&self) -> Option<Vec<u8>> {
+        Some(self.0.oplog_vv().encode())
+    }
+    fn relay_lacks(&self, version: &[u8]) -> bool {
+        loro::VersionVector::decode(version).is_ok_and(|vv| !self.0.oplog_vv().includes_vv(&vv))
+    }
+    fn relay_behind(&self, version: &[u8]) -> bool {
+        loro::VersionVector::decode(version).is_ok_and(|vv| !vv.includes_vv(&self.0.oplog_vv()))
+    }
+    fn relay_export(&self, since: &[u8]) -> Option<Vec<u8>> {
+        let vv = loro::VersionVector::decode(since).ok()?;
+        if vv.includes_vv(&self.0.oplog_vv()) {
+            return Some(Vec::new());
+        }
+        self.0.export(loro::ExportMode::updates(&vv)).ok()
+    }
+    fn relay_import(&self, bytes: &[u8], _: bool) -> zeron_sync::chat_relay::RelayImport {
+        match self.0.import(bytes) {
+            Ok(status) if status.pending.is_some() => zeron_sync::chat_relay::RelayImport::Parked,
+            Ok(_) => zeron_sync::chat_relay::RelayImport::Applied,
+            Err(_) => zeron_sync::chat_relay::RelayImport::Unreadable,
+        }
+    }
+}
+
+impl HostPeer {
+    fn new() -> Arc<Self> {
+        let loro = loro::LoroDoc::new();
+        let relay = zeron_sync::chat_relay::RelayHandle::spawn(
+            ROOM_HOST,
+            Arc::new(PeerDoc(loro.clone())),
+            zeron_sync::chat_relay::RelayPolicy { confirm_queue: true },
+        );
+        Arc::new(Self {
+            doc: zeron_doc::SessionDoc::from_doc(loro),
+            relay,
+            sent: Mutex::new(loro::VersionVector::default()),
+        })
+    }
+
+    /// One entry of the host's run, relayed as the host relays every commit.
+    fn say(&self, id: &str, role: zeron_doc::MessageRole, text: &str) {
+        self.doc
+            .push_message(&zeron_doc::SessionMessageEntry {
+                id: id.into(),
+                role,
+                parts: vec![zeron_doc::MessagePart::Text { id: "text".into(), text: text.into() }],
+                created_at: 1,
+                device_id: ROOM_HOST.into(),
+                status: None,
+                continuation_of: None,
+                duration_ms: None,
+            })
+            .unwrap();
+        let mut sent = lock(&self.sent);
+        let bytes = self.doc.doc().export(loro::ExportMode::updates(&sent)).unwrap();
+        *sent = self.doc.doc().oplog_vv();
+        self.relay.local_update(bytes, true);
+    }
+}
+
+enum RoomPeer {
+    Socket(tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>),
+    Host(zeron_sync::chat_relay::RelayHandle),
+}
+
+#[derive(Default)]
+struct RelayRoomState {
+    peers: HashMap<String, RoomPeer>,
+    /// The host's frames are lost on their way (a link dying under them).
+    lose_host_frames: bool,
+    host_woken_at: Option<std::time::Instant>,
+    wakes: usize,
+}
+
+/// A relay-era chat room as `edge/src/chat-room.ts` runs one with the layer
+/// on: it stores nothing, forwards relay frames between whoever is in it, and
+/// wakes the chat's host when a reader joins or asks the host directly while
+/// it's away (at most once a minute). Plain-HTTP pulls are refused.
+#[derive(Clone)]
+struct RelayRoom {
+    url: String,
+    state: Arc<Mutex<RelayRoomState>>,
+    host: Arc<HostPeer>,
+    host_socket: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl RelayRoom {
+    async fn open() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let room = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            state: Arc::default(),
+            host: HostPeer::new(),
+            host_socket: Arc::default(),
+        };
+        let serving = room.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                tokio::spawn(serving.clone().serve(stream));
+            }
+        });
+        room
+    }
+
+    async fn serve(self, mut stream: tokio::net::TcpStream) {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut buffer = [0; 8192];
+        let headers = loop {
+            let n = stream.peek(&mut buffer).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            if let Some(end) = buffer[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                break String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        if !headers.contains("upgrade: websocket") {
+            let _ = stream.read(&mut buffer).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
+        let (mut sink, mut reader) = ws.split();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        tokio::spawn(async move {
+            while let Some(message) = rx.recv().await {
+                if sink.send(message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let reply = |kind, header: serde_json::Value| Message::from(encode(kind, &header, &[]));
+        let mut device: Option<String> = None;
+        while let Some(Ok(message)) = reader.next().await {
+            if let Message::Text(text) = &message {
+                if text.as_str() == "ping" {
+                    let _ = tx.send(Message::from("pong"));
+                }
+                continue;
+            }
+            let Some(frame) = decode(&message.into_data()) else { continue };
+            match frame.kind {
+                frame_type::HELLO => {
+                    let from = frame.header["device"].as_str().unwrap_or_default().to_owned();
+                    let _ = tx.send(reply(frame_type::STATE, serde_json::json!({
+                        "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0, "checkpointSize": 0,
+                        "rowCount": 0, "rowBytes": 0, "relay": 1, "legacyPeers": 0,
+                    })));
+                    let mut state = lock(&self.state);
+                    state.peers.insert(from.clone(), RoomPeer::Socket(tx.clone()));
+                    // A reader of a relayed chat is here and the host isn't.
+                    if frame.header["gen"].as_u64() == Some(3) {
+                        self.wake_host(&mut state);
+                    }
+                    device = Some(from);
+                }
+                frame_type::ROWS_REQ => {
+                    let _ = tx.send(reply(frame_type::ROWS_DONE, serde_json::json!({ "headSeq": 0 })));
+                }
+                frame_type::PROBE => {
+                    let _ = tx.send(reply(frame_type::PROBE_OK, serde_json::json!({ "headSeq": 0 })));
+                }
+                _ => {
+                    if let Some(from) = &device {
+                        self.route(from, frame);
+                    }
+                }
+            }
+        }
+        if let Some(from) = device {
+            let mut state = lock(&self.state);
+            if matches!(state.peers.get(&from), Some(RoomPeer::Socket(peer)) if peer.same_channel(&tx)) {
+                state.peers.remove(&from);
+            }
+        }
+    }
+
+    fn send(peer: &RoomPeer, kind: u8, header: serde_json::Value, payload: &[u8]) {
+        match peer {
+            RoomPeer::Socket(tx) => {
+                let _ = tx.send(encode(kind, &header, payload).into());
+            }
+            RoomPeer::Host(relay) => relay.room_frame(zeron_sync::chat_frames::WireFrame {
+                kind,
+                header,
+                payload: payload.to_vec(),
+            }),
+        }
+    }
+
+    /// `handleRelayFrame` and `handleQueueReq`, minus quotas and legacy peers.
+    fn route(&self, from: &str, frame: zeron_sync::chat_frames::WireFrame) {
+        let mut state = lock(&self.state);
+        let mut header = frame.header.clone();
+        let to = header.as_object_mut().and_then(|h| h.remove("to"));
+        header["device"] = serde_json::json!(from);
+        match frame.kind {
+            frame_type::RELAY | frame_type::ANNOUNCE => {
+                if from == ROOM_HOST && state.lose_host_frames {
+                    return;
+                }
+                for (device, peer) in &state.peers {
+                    if device != from {
+                        Self::send(peer, frame.kind, header.clone(), &frame.payload);
+                    }
+                }
+            }
+            frame_type::SYNC_REQ | frame_type::SYNC_DATA => {
+                let to = to.as_ref().and_then(|v| v.as_str()).unwrap_or_default();
+                match state.peers.get(to) {
+                    Some(peer) => Self::send(peer, frame.kind, header, &frame.payload),
+                    // A reader asking a host that has already left: bring it back.
+                    None if frame.kind == frame_type::SYNC_REQ && to == ROOM_HOST => {
+                        self.wake_host(&mut state);
+                    }
+                    None => {}
+                }
+            }
+            frame_type::QUEUE_REQ => {
+                if let Some(peer) = state.peers.get(from) {
+                    Self::send(peer, frame_type::QUEUE_DONE, serde_json::json!({ "count": 0 }), &[]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `wakeIfAbsent`: the device room's nudge brings the host's socket back.
+    fn wake_host(&self, state: &mut RelayRoomState) {
+        if state.peers.contains_key(ROOM_HOST)
+            || state.host_woken_at.is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        state.host_woken_at = Some(std::time::Instant::now());
+        state.wakes += 1;
+        let room = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            room.join_host();
+        });
+    }
+
+    fn join_host(&self) {
+        let mut state = lock(&self.state);
+        if state.peers.contains_key(ROOM_HOST) {
+            return;
+        }
+        state.peers.insert(ROOM_HOST.into(), RoomPeer::Host(self.host.relay.clone()));
+        drop(state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(zeron_sync::chat_relay::PATH_QUEUE);
+        self.host.relay.room_up(tx);
+        let stop = CancellationToken::new();
+        *lock(&self.host_socket) = Some(stop.clone());
+        let room = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    frame = rx.recv() => match frame.as_deref().and_then(decode) {
+                        Some(frame) => room.route(ROOM_HOST, frame),
+                        None => return,
+                    },
+                }
+            }
+        });
+    }
+
+    /// An idle host closes its socket: whatever it sends next goes nowhere.
+    fn leave_host(&self) {
+        if let Some(stop) = lock(&self.host_socket).take() {
+            stop.cancel();
+        }
+        lock(&self.state).peers.remove(ROOM_HOST);
+    }
+}
+
+fn entry_ids(handle: &ChatDocHandle) -> Vec<String> {
+    handle
+        .doc
+        .read_entries()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// A chat hosted on another device, relayed (generation 3), viewed here. Its
+/// client caught up with the host while the host ran a turn; the end of that
+/// turn never arrived (the room lost the frames and the announce that would
+/// have said so), and the host, finished, left the room. Nothing here tells
+/// the client it's behind. Opening the chat again must bring the host's end
+/// of the turn without this device writing anything (2026-11-19: the turn
+/// read "Interrupted" until a send pulled the rest in with it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile() {
+    use zeron_doc::MessageRole::{Assistant, User};
+    let _budget_guard = SYNC_TEST_LOCK.lock().await;
+    let room = RelayRoom::open().await;
+    room.join_host();
+    room.host.say("u1", User, "do the thing");
+    room.host.say("a1", Assistant, "working on it");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+    let viewer = DocHost::new(
+        store.clone(),
+        DocHostConfig {
+            device_id: "viewer".into(),
+            default_harness: HarnessId::Mock,
+            edge: Some(EdgeConfig::with_static_token(&room.url, "test")),
+        },
+    );
+    let workspace = WorkspaceHost::open(
+        store.clone(),
+        crate::workspace_host::WorkspaceHostConfig {
+            device_id: "viewer".into(),
+            device_name: "viewer".into(),
+            platform: "macos".into(),
+            org_id: "org".into(),
+            user_id: "user".into(),
+            edge: None,
+            local_only: false,
+        },
+    )
+    .unwrap();
+    workspace.upsert_device_row(&zeron_proto::Device {
+        id: ROOM_HOST.into(),
+        name: "linux box".into(),
+        platform: "linux".into(),
+        last_seen_at: Some(chrono::Utc::now()),
+        created_at: None,
+        version: None,
+        cursor_sdk_version: None,
+        capabilities: vec![zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY.into()],
+    });
+    legacy_chat(&workspace, "chat", ROOM_HOST, Some(zeron_proto::relay_gen::RELAY_ROOM_GEN));
+    viewer.set_workspace(workspace);
+
+    let handle = viewer.open("chat").unwrap();
+    let _view = handle.watch_messages();
+    let caught_up = || lock(&handle.chat2).as_ref().is_some_and(|c| c.caught_up());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while entry_ids(&handle) != ["u1", "a1"] || !caught_up() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the viewer followed the host's turn");
+
+    // The end of the turn is lost on its way, and the host, done, leaves.
+    lock(&room.state).lose_host_frames = true;
+    room.host.say("a2", Assistant, "done: here is the rest");
+    // Its announce of that commit is lost too.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    room.leave_host();
+    lock(&room.state).lose_host_frames = false;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(entry_ids(&handle), ["u1", "a1"], "the viewer is behind");
+    assert!(handle.sync_started.load(Ordering::Acquire), "its client still runs");
+    assert!(caught_up(), "and reads as caught up");
+    assert_eq!(lock(&room.state).wakes, 0, "nobody has asked for the host");
+    // Hours later, as in the report (its join was its last catch-up).
+    lock(&handle.reopen).asked_at = now_ms() - REOPEN_REFRESH_SPACING_MS - 1;
+
+    // The person opens the chat again: the app's transcript watch opens it.
+    let reopened = std::time::Instant::now();
+    let again = viewer.open("chat").unwrap();
+    let _view_again = again.watch_messages();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while entry_ids(&handle) != ["u1", "a1", "a2"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reopening the chat never brought the end of the host's turn");
+    assert!(reopened.elapsed() < Duration::from_secs(5), "took {:?}", reopened.elapsed());
+    assert_eq!(lock(&room.state).wakes, 1, "the viewer's ask woke the host once");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lock(&handle.reopen).pending.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reopen's ask was answered and settled");
+
+    // Opening it again right away asks nobody: one ask per spacing.
+    let asked_at = lock(&handle.reopen).asked_at;
+    viewer.focus_chat("chat").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(lock(&handle.reopen).asked_at, asked_at);
+    assert!(lock(&handle.reopen).pending.is_none());
+    viewer.shutdown_workers().await;
+}
+
+// Crew: a hosted chat's final tail before a graceful stop (Crew main #243,
+// crew_final_tail.rs). Failure modes:
+// F1 a turn that ends within a second of the stop (before the quiesce tick's
+//    tail publish) never reaches the Edge's tail, so a paused sandbox's
+//    readers see the run stop mid-turn;
+// F2 a stalled Edge holds the stop past its limit;
+// F3 a viewer publishes its copy over the tail of a room another device hosts.
+
 /// What a host's last turn leaves in its doc, and so what a tail published
 /// before the host stops must contain.
 fn final_answer(id: &str) -> zeron_doc::SessionMessageEntry {
@@ -1603,14 +1990,6 @@ fn final_answer(id: &str) -> zeron_doc::SessionMessageEntry {
         continuation_of: None,
         duration_ms: None,
     }
-}
-
-/// A run is still writing and its last periodic tail went out just now, so
-/// `chat2_maintenance` holds the next publish for 30 s.
-fn throttle_periodic_tail(handle: &ChatDocHandle) {
-    let mut state = lock(&handle.tail_publish);
-    state.last_vv = Some(Vec::new());
-    state.last_published_at = Some(std::time::Instant::now());
 }
 
 /// The entry ids of every tail the relay accepted for `chat`, oldest first.
@@ -1631,16 +2010,9 @@ fn tail_ids(relay: &Relay, chat: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-// Failure modes of publishing final tails when a host stops on purpose:
-// F1 a turn that ended under the periodic throttle never reaches the Edge's
-//    tail, so readers of a paused sandbox see the run stop mid-turn;
-// F2 a stalled Edge holds the stop past its limit, or a timed-out publish
-//    stays marked in flight and blocks every later tail;
-// F3 a viewer publishes its copy over the tail of a room another device hosts.
-
-/// F1 (staging test 14, 2026-11-24: the paused sandbox's tail ended mid-turn).
+/// F1 (Crew's staging test 14, 2026-11-24: a paused sandbox's tail ended mid-turn).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn final_tail_carries_the_turn_the_throttled_tail_missed() {
+async fn final_tail_carries_the_turn_that_ended_just_before_the_stop() {
     let _budget_guard = SYNC_TEST_LOCK.lock().await;
     let relay = relay(Hold::Checkpoint).await;
     relay.release.send_replace(true);
@@ -1648,44 +2020,29 @@ async fn final_tail_carries_the_turn_the_throttled_tail_missed() {
     let store = Arc::new(DocsStore::open(dir.path()).unwrap());
     let host = host(store, &relay);
     let handle = host.open("hosted-tail").unwrap();
-    until(|| lock(&handle.chat2).is_some()).await;
-    // Let the join's checkpoint import publish its own tail first.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    until(|| !lock(&handle.tail_publish).in_flight).await;
+    // A run writing keeps its room's client (an idle one retires).
     let run = handle.writer();
-    throttle_periodic_tail(&handle);
+    until(|| lock(&handle.chat2).is_some()).await;
     run.push_message(&final_answer("final-answer")).unwrap();
-    // Quiesce ticks pass; the periodic duty sees a live writer and a fresh
-    // publish and leaves the answer out of the Edge's tail.
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    // The stop comes at once, before the next quiesce tick: the rooms first,
+    // then reachability revoked, as `shutdown_publishing_tails` does.
+    let tails = host.final_tails();
+    assert_eq!(tails.0.len(), 1, "the hosted, joined room is captured");
+    host.disconnect_edge();
+    // The quiesce tick passes; its tail, unsent before the revocation, stays unsent.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let before = tail_ids(&relay, "hosted-tail");
-    assert!(
-        !before.iter().flatten().any(|id| id == "final-answer"),
-        "{before:?}"
-    );
+    assert!(!before.iter().flatten().any(|id| id == "final-answer"), "{before:?}");
 
-    host.publish_final_tails(host.final_tails(), Duration::from_secs(5))
-        .await;
+    host.publish_final_tails(tails, Duration::from_secs(5)).await;
 
     let published = tail_ids(&relay, "hosted-tail");
     assert!(
-        published
-            .last()
-            .is_some_and(|ids| ids.iter().any(|id| id == "final-answer")),
+        published.last().is_some_and(|ids| ids.iter().any(|id| id == "final-answer")),
         "{published:?}"
     );
-    {
-        let state = lock(&handle.tail_publish);
-        assert_eq!(
-            state.last_vv.as_deref(),
-            Some(handle.doc.doc().oplog_vv().encode().as_slice())
-        );
-        assert!(!state.in_flight);
-    }
-    // An unchanged transcript is not published again.
-    host.publish_final_tails(host.final_tails(), Duration::from_secs(5))
-        .await;
-    assert_eq!(tail_ids(&relay, "hosted-tail").len(), published.len());
+    // Revoked already (a sign-out): nothing more is captured, or published.
+    assert!(host.final_tails().0.is_empty());
     drop(run);
     host.shutdown_workers().await;
 }
@@ -1699,27 +2056,19 @@ async fn final_tail_publish_gives_up_at_its_limit_on_a_stalled_edge() {
     let store = Arc::new(DocsStore::open(dir.path()).unwrap());
     let host = host(store, &relay);
     let handle = host.open("stalled-tail").unwrap();
-    let run = handle.writer();
-    throttle_periodic_tail(&handle);
     until(|| lock(&handle.chat2).is_some()).await;
-    run.push_message(&final_answer("final-answer")).unwrap();
+    handle.doc.push_message(&final_answer("final-answer")).unwrap();
+    let tails = host.final_tails();
+    host.disconnect_edge();
 
     let started = std::time::Instant::now();
-    host.publish_final_tails(host.final_tails(), Duration::from_millis(300))
-        .await;
+    host.publish_final_tails(tails, Duration::from_millis(300)).await;
     let elapsed = started.elapsed();
 
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "the stop waited {elapsed:?} on a stalled Edge"
-    );
-    // The Edge did receive the PUT: the publish was attempted, then abandoned.
-    assert_eq!(relay.tail_requests.load(Ordering::SeqCst), 1);
-    assert!(
-        !lock(&handle.tail_publish).in_flight,
-        "an abandoned final publish left the tail marked in flight"
-    );
-    drop(run);
+    assert!(elapsed < Duration::from_secs(2), "the stop waited {elapsed:?} on a stalled Edge");
+    // The Edge received the PUT: the publish was tried, then abandoned.
+    until(|| relay.tail_requests.load(Ordering::SeqCst) >= 1).await;
+    relay.release.send_replace(true);
     host.shutdown_workers().await;
 }
 
@@ -1743,24 +2092,14 @@ async fn final_tails_skip_rooms_another_device_hosts() {
     let viewed = host.open("viewed-tail").unwrap();
     let hosted = host.open("hosted-tail").unwrap();
     until(|| lock(&viewed.chat2).is_some() && lock(&hosted.chat2).is_some()).await;
-    viewed
-        .doc
-        .push_message(&final_answer("viewer-copy"))
-        .unwrap();
-    hosted
-        .doc
-        .push_message(&final_answer("host-answer"))
-        .unwrap();
+    viewed.doc.push_message(&final_answer("viewer-copy")).unwrap();
+    hosted.doc.push_message(&final_answer("host-answer")).unwrap();
+    let tails = host.final_tails();
+    host.disconnect_edge();
 
-    host.publish_final_tails(host.final_tails(), Duration::from_secs(5))
-        .await;
+    host.publish_final_tails(tails, Duration::from_secs(5)).await;
 
     assert_eq!(tail_ids(&relay, "viewed-tail"), Vec::<Vec<String>>::new());
-    assert!(
-        tail_ids(&relay, "hosted-tail")
-            .iter()
-            .flatten()
-            .any(|id| id == "host-answer")
-    );
+    assert!(tail_ids(&relay, "hosted-tail").iter().flatten().any(|id| id == "host-answer"));
     host.shutdown_workers().await;
 }

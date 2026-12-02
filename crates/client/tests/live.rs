@@ -41,8 +41,6 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         id: HOST.into(),
         name: "MacBook Pro".into(),
         platform: "macos".into(),
-        devbox_provider: None,
-        devbox_id: None,
         last_seen_at: Some(now),
         created_at: Some(now),
         version: Some(env!("CARGO_PKG_VERSION").into()),
@@ -62,10 +60,10 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         checkout_id: None,
         repository_id: None,
         github_repo: None,
+        icon: None,
         created_at: now,
     };
     let chat = Chat {
-        crew: None,
         id: CHAT.into(),
         device_id: HOST.into(),
         title: Some("Live chat".into()),
@@ -100,6 +98,8 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         last_seen_at: Some(now),
         room_gen: Some(2),
         parent_chat_id: None,
+        child_kind: None,
+        sleep: None,
     };
     (device, space, chat)
 }
@@ -544,7 +544,6 @@ fn unb64(input: &str) -> Vec<u8> {
 struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
-    upload_calls: Mutex<Vec<serde_json::Value>>,
     spaces: Mutex<Vec<String>>,
 }
 
@@ -563,11 +562,7 @@ impl zeron_rpc::RpcService for HostService {
     ) -> Result<zeron_rpc::RpcReply, zeron_rpc::RpcError> {
         use serde_json::json;
         use zeron_rpc::{RpcReply, methods as m};
-        if matches!(method, m::UPLOAD_CHUNK | m::UPLOAD_COMMIT) {
-            self.upload_calls.lock().unwrap().push(params.clone());
-        }
         let value = match method {
-            m::LOCAL_DEVICE => json!({ "id": HOST }),
             m::LIST_HARNESSES => json!([
                 {"id": "claude-code", "name": "Claude Code", "supportsSteering": true,
                  "steeringMode": "step-boundary", "reasoningLevels": ["high"], "installed": true,
@@ -795,11 +790,6 @@ async fn host_rpcs_ride_the_device_relay() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let calls = service.upload_calls.lock().unwrap();
-    let escorted: Vec<_> = calls.iter().filter(|params| params["uploadId"] == upload_id).collect();
-    assert!(escorted.len() >= 2);
-    assert!(escorted.iter().all(|params| params["chatId"] == CHAT));
-    drop(calls);
 
     // New project: asked of the owning host (Mutate createSpace).
     let c = client.clone();
@@ -810,6 +800,145 @@ async fn host_rpcs_ride_the_device_relay() {
         .await
         .unwrap();
     assert!(service.spaces.lock().unwrap().contains(&space_id));
+    client.shutdown();
+}
+
+/// A chat on a branch keeps a PR-status watch on its host. With the host offline that
+/// watch used to dial its device room every few seconds for as long as the app was in
+/// front, and a phone with several such chats never stopped. It waits on presence now:
+/// no dial while the host is away, a dial the moment it beats, and the PR it last
+/// showed stays on screen after the host goes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pr_watch_waits_for_its_hosts_presence_instead_of_dialing() {
+    async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let pr = |client: &Client| {
+        client
+            .workspace()
+            .session(CHAT)
+            .and_then(|r| r.pull_request.clone())
+            .map(|pr| pr.number)
+    };
+
+    let edge = MockEdge::start().await;
+    // The host's rows are in the registry, but it never beats and has no engine up.
+    let doc = Arc::new(Mutex::new(RegistryDoc::new(HOST)));
+    {
+        let (device, space, chat) = host_rows(Utc::now());
+        let mut doc = doc.lock().unwrap();
+        doc.upsert_device(&device).unwrap();
+        doc.upsert_space(&space).unwrap();
+        doc.upsert_chat(&chat).unwrap();
+    }
+    let host = RegistryClient::connect(&edge.registry.url(), doc.clone(), HOST)
+        .await
+        .unwrap();
+    host.nudge();
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    until("the chat to list", 10, || client.workspace().session(CHAT).is_some()).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(edge.relay_client_dials(HOST), 0, "dialed a host with no presence");
+
+    // The host comes up and beats: the watch dials straight away.
+    let relay = zeron_rpc::HostRelay::spawn(
+        zeron_rpc::HostRelayConfig::new(
+            edge.edge_url(),
+            HOST,
+            Arc::new(zeron_rpc::StaticToken("t".into())),
+        ),
+        Arc::new(HostService::default()),
+        Arc::new(|_| true),
+    );
+    until("the host's relay", 10, || edge.relay_host_connected(HOST)).await;
+    let beat = Instant::now();
+    host.set_presence(zeron_client_now());
+    until("the PR status", 10, || pr(&client) == Some(7)).await;
+    assert!(
+        beat.elapsed() < Duration::from_secs(3),
+        "the watch waited {:?} after the host's beat",
+        beat.elapsed()
+    );
+
+    // The host goes away: its engine stops, and its last beat ages past fresh.
+    drop(relay);
+    host.set_presence(zeron_client_now() - 60_000);
+    until("the host to read offline", 10, || {
+        client.workspace().device(HOST).is_some_and(|d| !d.online)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let settled = edge.relay_client_dials(HOST);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        edge.relay_client_dials(HOST),
+        settled,
+        "kept dialing a host that went offline"
+    );
+    assert_eq!(pr(&client), Some(7), "the PR left the chat with its host");
+    client.shutdown();
+}
+
+/// Launched with no network, a phone used to dial its registry and its warm rooms before
+/// the OS's first path report parked them: 22 refused dials and pulls in 120 ms on a real
+/// iPhone in airplane mode. It waits for that first report now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_with_no_network_dials_nothing_until_the_network_comes_back() {
+    let edge = MockEdge::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    // The OS's first report lands a moment after launch: no network.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.set_network_online(false);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(edge.connections(), 0, "dialed with no network");
+
+    let back = Instant::now();
+    client.set_network_online(true);
+    while edge.connections() == 0 {
+        assert!(back.elapsed() < Duration::from_secs(2), "didn't dial once the network was back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    client.shutdown();
+}
+
+/// The wait on the first path report mustn't slow an online launch: it dials as soon as
+/// the report says there's a network, and a platform that never reports loses at most
+/// the patience.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_online_launch_dials_as_soon_as_the_network_is_reported() {
+    let edge = MockEdge::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let client = phone(&edge, dir.path());
+    client.set_network_online(true);
+    while edge.connections() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(2), "never dialed");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let reported = start.elapsed();
+    assert!(reported < Duration::from_millis(150), "an online launch waited {reported:?}");
+    client.shutdown();
+
+    let edge = MockEdge::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let client = phone(&edge, dir.path());
+    while edge.connections() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(2), "never dialed without a report");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let unreported = start.elapsed();
+    assert!(
+        unreported < Duration::from_millis(1400),
+        "a platform that never reports waited {unreported:?}"
+    );
+    eprintln!("first dial: reported online {reported:?}, never reported {unreported:?}");
     client.shutdown();
 }
 

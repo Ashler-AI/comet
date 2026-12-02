@@ -28,7 +28,7 @@ mod windows;
 use tokio::sync::{mpsc, watch};
 
 use zeron_doc::TERMINAL_OUTPUT_BATCH_MS;
-use zeron_proto::{TerminalActivity, TerminalEvent, TerminalSession};
+use zeron_proto::{TerminalActivity, TerminalEvent, TerminalSession, TerminalStatus};
 
 pub mod link;
 mod program_status;
@@ -51,6 +51,9 @@ struct LiveTerminal {
     initial_script: Option<tempfile::NamedTempFile>,
     #[cfg(all(test, windows))]
     process_id: u32,
+    /// The shell's process id: something else in the PTY's foreground is a
+    /// program running ([`Terminals::status`]).
+    shell_pid: Option<u32>,
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
@@ -133,6 +136,8 @@ impl LiveTerminal {
 struct TerminalsInner {
     sessions: Mutex<HashMap<String, Arc<Mutex<LiveTerminal>>>>,
     activity_tx: watch::Sender<Vec<(String, TerminalActivity)>>,
+    /// Bumped as each terminal opens ([`Terminals::watch_opened`]).
+    opened_tx: watch::Sender<u64>,
     /// Each terminal's chat, kept past the terminal's close: a server it
     /// backgrounded outlives it and still belongs to that chat's previews.
     chats: Mutex<VecDeque<(String, String)>>,
@@ -222,9 +227,9 @@ fn clamp_size(cols: u16, rows: u16) -> PtySize {
 }
 
 /// The user's interactive shell: `$SHELL`, else the platform default.
-fn selected_shell() -> String {
+pub(crate) fn selected_shell() -> String {
     if cfg!(windows) {
-        return std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into());
+        return windows_shell(|name| std::env::var_os(name), |path| path.is_file());
     }
     std::env::var("SHELL")
         .ok()
@@ -238,6 +243,44 @@ fn selected_shell() -> String {
         })
 }
 
+/// Windows' interactive shell: PowerShell 7 (`pwsh.exe` on `PATH`), else
+/// the Windows PowerShell every Windows has, else `%COMSPEC%` (cmd.exe).
+/// PowerShell, not cmd: its prompt ends in a space and PSReadLine colours
+/// what's typed, as a terminal on macOS or Linux does.
+fn windows_shell(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> String {
+    let pwsh = var("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|path| exists(path));
+    let windows_powershell = var("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|path| exists(path));
+    pwsh.or(windows_powershell)
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| var("COMSPEC").map(|comspec| comspec.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "cmd.exe".into())
+}
+
+/// Whether `shell` is PowerShell (7's `pwsh` or Windows PowerShell), which
+/// prints a banner as it starts unless told `-NoLogo`. Its last part, split
+/// at either slash: a Windows path reads the same wherever it's asked
+/// (`std::path` splits at `\` only on Windows, and the tests run on all).
+pub(crate) fn is_powershell(shell: &str) -> bool {
+    let file = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    matches!(stem.to_ascii_lowercase().as_str(), "pwsh" | "powershell")
+}
+
 impl Terminals {
     /// Requires a tokio runtime (spawns the exited-session reaper).
     pub fn new() -> Self {
@@ -246,6 +289,7 @@ impl Terminals {
             inner: Arc::new(TerminalsInner {
                 sessions: Mutex::new(HashMap::new()),
                 activity_tx,
+                opened_tx: watch::Sender::new(0),
                 chats: Mutex::new(VecDeque::new()),
             }),
         };
@@ -255,6 +299,11 @@ impl Terminals {
 
     pub(crate) fn watch_activity(&self) -> watch::Receiver<Vec<(String, TerminalActivity)>> {
         self.inner.activity_tx.subscribe()
+    }
+
+    /// Changes as each terminal opens (preview discovery wakes on it).
+    pub(crate) fn watch_opened(&self) -> watch::Receiver<u64> {
+        self.inner.opened_tx.subscribe()
     }
 
     /// Seen results no longer compete with new results in other program
@@ -457,6 +506,7 @@ impl Terminals {
             initial_script,
             #[cfg(all(test, windows))]
             process_id: child.process_id().expect("ConPTY child has a process id"),
+            shell_pid: child.process_id(),
             master: Some(master),
             writer: Some(writer),
             killer,
@@ -479,6 +529,7 @@ impl Terminals {
             applied_inputs: HashMap::new(),
         }));
         lock(&self.inner.sessions).insert(id.clone(), session.clone());
+        self.inner.opened_tx.send_modify(|n| *n = n.wrapping_add(1));
 
         // Raw PTY bytes: blocking reader thread → batcher task.
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -661,6 +712,28 @@ impl Terminals {
         master
             .resize(size)
             .map_err(|e| EngineError::Other(format!("Terminal resize failed: {e}")))
+    }
+
+    /// Whether closing it would end a program (something other than the
+    /// shell in its foreground), and whether its shell has exited: what a
+    /// viewer asks before closing a terminal's tab.
+    pub fn status(&self, terminal_id: &str) -> Result<TerminalStatus, EngineError> {
+        let session = self.session(terminal_id)?;
+        let live = lock(&session);
+        if live.exited {
+            return Ok(TerminalStatus { busy: false, exited: true });
+        }
+        #[cfg(unix)]
+        let busy = match (
+            live.master.as_ref().and_then(|m| m.process_group_leader()),
+            live.shell_pid,
+        ) {
+            (Some(leader), Some(shell)) => leader > 0 && leader as u32 != shell,
+            _ => false,
+        };
+        #[cfg(not(unix))]
+        let busy = false;
+        Ok(TerminalStatus { busy, exited: false })
     }
 
     /// Kill the shell (if still running) and drop the session + replay buffer.
@@ -894,10 +967,27 @@ async fn pump_output(
 /// process. Only EXITED sessions are swept after [`EXITED_TTL`]: they're inert
 /// replay buffers held so a returning viewer can show the tail + exit status.
 async fn reaper_task(inner: Weak<TerminalsInner>) {
-    let mut tick = tokio::time::interval(REAPER_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // consume the immediate first tick
+    let Some(mut opened) = inner.upgrade().map(|inner| inner.opened_tx.subscribe()) else {
+        return;
+    };
+    // On the beat grid (`zeron_sync::wake`): it wakes with the sockets' pings.
+    let mut tick = zeron_sync::wake::beat_interval(REAPER_INTERVAL);
     loop {
+        // With no terminal, open or exited, there is nothing to sweep and
+        // nothing to report: sleep until one opens.
+        opened.borrow_and_update();
+        let Some(none) = inner
+            .upgrade()
+            .map(|inner| lock(&inner.sessions).is_empty())
+        else {
+            break;
+        };
+        if none {
+            if opened.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
         tick.tick().await;
         let Some(inner) = inner.upgrade() else { break };
         let mut sessions = lock(&inner.sessions);
@@ -1000,6 +1090,50 @@ mod windows_tests {
                 .unwrap()
                 .unwrap();
             close_thread.join().unwrap();
+        });
+    }
+
+    /// An engine the app started ignores Ctrl+C (its own process group), as
+    /// this test makes itself: Ctrl+C in its terminal still interrupts what
+    /// the shell runs.
+    #[test]
+    fn ctrl_c_interrupts_a_program_though_the_engine_ignores_it() {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        // SAFETY: a null handler with TRUE sets this process's ignore flag,
+        // as CREATE_NEW_PROCESS_GROUP does for a detached engine.
+        unsafe { SetConsoleCtrlHandler(None, 1) };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let terminals = Terminals::new();
+            let terminal = terminals
+                .open_with_shell(
+                    tmp.path().to_str().unwrap(),
+                    80,
+                    24,
+                    Some(powershell().to_str().unwrap()),
+                )
+                .unwrap();
+            wait_for_shell_prompt(&terminals, &terminal.id).await;
+            let mut rx = terminals.subscribe(&terminal.id, None).unwrap();
+            let mut events = Vec::new();
+            write_line(&terminals, &terminal.id, "ping -t localhost");
+            collect_until(&mut rx, &mut events, |events| {
+                decoded(events).contains("Reply from")
+            })
+            .await;
+            terminals
+                .write(&terminal.id, &BASE64.encode("\u{3}"))
+                .unwrap();
+            // Interrupted, ping sums up what it sent; left running, it never does.
+            collect_until(&mut rx, &mut events, |events| {
+                decoded(events).contains("Ping statistics")
+            })
+            .await;
+            terminals.close(&terminal.id).unwrap();
         });
     }
 
@@ -1349,10 +1483,107 @@ mod windows_tests {
     }
 }
 
+#[cfg(test)]
+mod windows_shell_tests {
+    use super::{is_powershell, windows_shell};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    const ROOT: &str = "root";
+
+    fn env(path: &[&str], comspec: Option<&str>) -> impl Fn(&str) -> Option<OsString> {
+        let path = std::env::join_paths(path.iter().map(PathBuf::from)).unwrap();
+        let comspec = comspec.map(OsString::from);
+        move |name| match name {
+            "PATH" => Some(path.clone()),
+            "SystemRoot" => Some(ROOT.into()),
+            "COMSPEC" => comspec.clone(),
+            _ => None,
+        }
+    }
+
+    fn windows_powershell() -> PathBuf {
+        Path::new(ROOT)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+
+    #[test]
+    fn powershell_7_on_path_comes_first() {
+        let pwsh = Path::new("pwsh7").join("pwsh.exe");
+        let shell = windows_shell(env(&["other", "pwsh7"], Some("cmd.exe")), |p| {
+            p == pwsh || p == windows_powershell()
+        });
+        assert_eq!(shell, pwsh.to_string_lossy());
+    }
+
+    #[test]
+    fn windows_powershell_without_powershell_7() {
+        let shell = windows_shell(env(&["other"], Some("cmd.exe")), |p| {
+            p == windows_powershell()
+        });
+        assert_eq!(shell, windows_powershell().to_string_lossy());
+    }
+
+    #[test]
+    fn comspec_when_there_is_no_powershell() {
+        assert_eq!(
+            windows_shell(env(&["other"], Some("C:\\cmd.exe")), |_| false),
+            "C:\\cmd.exe"
+        );
+        assert_eq!(windows_shell(env(&[], None), |_| false), "cmd.exe");
+    }
+
+    #[test]
+    fn powershell_is_told_no_logo() {
+        assert!(is_powershell(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(is_powershell("powershell.exe"));
+        assert!(is_powershell("PWSH"));
+        assert!(!is_powershell(r"C:\WINDOWS\system32\cmd.exe"));
+        assert!(!is_powershell("/bin/zsh"));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod initial_command_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_says_whether_a_program_is_running() {
+        let root = tempfile::tempdir().unwrap();
+        let terminals = Terminals::new();
+        let session = terminals
+            .open_with_shell(root.path().to_str().unwrap(), 80, 24, Some("/bin/sh"))
+            .unwrap();
+        let wait_for = |want: bool| {
+            let terminals = &terminals;
+            let id = session.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if terminals.status(&id).unwrap().busy == want {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(wait_for(false).await, "an idle shell isn't busy");
+        terminals.write(&session.id, "sleep 30\n").unwrap();
+        assert!(wait_for(true).await, "a program in the foreground is");
+        terminals.write(&session.id, "\u{3}").unwrap();
+        assert!(wait_for(false).await, "and isn't once it's interrupted");
+        assert!(!terminals.status(&session.id).unwrap().exited);
+        terminals.close(&session.id).unwrap();
+        assert!(terminals.status(&session.id).is_err());
+    }
 
     #[tokio::test]
     async fn long_command_survives_delayed_shell_startup_and_script_is_cleaned_up() {

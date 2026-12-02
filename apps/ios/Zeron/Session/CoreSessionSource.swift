@@ -98,7 +98,7 @@ final class CoreSessionSource: SessionSource {
         // A Cloud chat's machine is "Cloud", not its own device name.
         let hostName = row?.isCloud == true ? row?.deviceName : c.host.name
         next.subtitle = hostName.map { "\(project) @ \($0)" } ?? project
-        next.running = c.live.turnRunning
+        next.running = c.live.turnRunning && c.live.canInterrupt
         next.canSteer = c.host.capabilities.midTurnSteering ?? false
         next.placeholder = "Message \(row?.harnessLabel ?? "the agent")"
         var chips: [ComposerChip] = []
@@ -130,9 +130,14 @@ final class CoreSessionSource: SessionSource {
             next.banner = .failed(sendFailure)
         } else if c.sendState == .failed {
             next.banner = .notDelivered
+        } else if app?.connectivity?.state == .offline, c.sendState != nil {
+            // This phone has no network: it can't know whether the host is there, and
+            // the send waits on the network first. Saying the host is offline blamed it.
+            next.banner = .offline
         } else if c.sendState == .queued {
-            // A Cloud chat's message waits for its machine to start or wake —
-            // the transcript's setup step says so, as on the desktop.
+            // A Cloud chat's message waits for its machine to start, wake or
+            // update first — the transcript's setup step says so (the core
+            // follows the machine's stage), as on the desktop.
             if row?.isCloud != true {
                 next.banner = .failed("\(c.host.name ?? "Host") is offline — will send when it's back")
             }
@@ -159,6 +164,13 @@ final class CoreSessionSource: SessionSource {
             return SessionChrome.QueuedItem(id: q.id, text: q.visibleText, thumbnail: nil, gate: gate)
         }
         next.error = c.queueError
+        next.emptyNotice = switch c.transcriptLoad {
+        case .ready: nil
+        case .syncing: .syncing
+        case .reconnecting: .reconnecting
+        case .offline: .offline
+        case .hostAway: .hostAway
+        }
         if next != chrome {
             chrome = next
             onChange?()
@@ -305,7 +317,7 @@ final class CoreSessionSource: SessionSource {
         #if DEBUG
         // Screenshots: `-all-providers` offers every agent there is.
         if ProcessInfo.processInfo.arguments.contains("-all-providers") {
-            tabs = [tabs[0]] + ["claude-code", "codex", "opencode", "cursor", "devin", "grok", "hermes", "pi", "antigravity", "muse"]
+            tabs = [tabs[0]] + ["claude-code", "codex", "opencode", "cursor", "devin", "grok", "hermes", "fx", "pi", "antigravity", "muse"]
                 .filter { $0 != harness }
                 .map { id in ModelPickerTab(harness: id, label: HarnessNames.label(id)) { await rows(id) } }
         }
@@ -313,7 +325,7 @@ final class CoreSessionSource: SessionSource {
         let note: String? = canSwitchProvider ? nil
             : turnRunning ? "You can switch provider when this turn ends."
             : hostSwitchesProviders ? nil
-            : "This computer needs a newer Crew to switch provider."
+            : "This computer needs a newer Zeron to switch provider."
         let host = row.isCloud ? (name: "Cloud", symbol: "cloud") : (name: app?.deviceName(hostDevice) ?? "This computer", symbol: "desktopcomputer")
         // No model of its own: it runs the default, so that's the one ticked.
         let current = row.model ?? defaultModel(for: row)?.id
@@ -368,12 +380,14 @@ final class CoreSessionSource: SessionSource {
         return defaultModels[key]
     }
 
-    /// The providers a chat on this host can move to. Crew does not expose
-    /// provider changes for legacy Cloud chats.
+    /// The providers a chat on this host can move to: Cloud runs Claude
+    /// Code and Codex; a computer, the agents it offers.
     private func providers(cloud: Bool) -> [HarnessInfo] {
         // A computer offers what it reports; until it has, only the current
         // provider (a built-in guess could offer one it doesn't have).
-        cloud ? [] : hostHarnesses.filter(\.offered)
+        cloud
+            ? fallbackHarnesses().filter { AppModel.cloudHarnesses.contains($0.id) }
+            : hostHarnesses.filter(\.offered)
     }
 
     private func setConfig(_ change: (inout ChatConfig) -> Void) {

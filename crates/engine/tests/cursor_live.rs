@@ -84,10 +84,13 @@ fn start(core: &EngineCore, cwd: &std::path::Path, prompt: String) {
                     auto_approve: true,
                     access: Default::default(),
                     plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
                     attachments: vec![],
                     worktree: None,
                     resume: None,
                     env: Default::default(),
+                    extra_mcp: Vec::new(),
                 },
             },
         )
@@ -138,7 +141,6 @@ async fn remote_steer_batch_reaches_real_muse_with_every_message() {
             payload: SessionCommandPayload::Steer {prompt: format!("Remember {token}. Reply with the immediately previous user token and this token. Do not use tools."), message_id: Some(format!("message-{i}"))},
             issued_by: "remote-viewer".into(), issued_at: now + i as i64,
             based_on: None, expires_at: None, status: zeron_doc::SessionCommandStatus::Pending, resolution: None,
-            accepted_at: None,
         }).unwrap();
     }
     core.doc_host.drain_commands(&handle).await;

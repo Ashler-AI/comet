@@ -18,10 +18,13 @@ fn run_request_attachments_survive_command_round_trip() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec!["/tmp/a.png".into()],
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     doc.queue_command(&SessionCommandEntry {
         id: "c1".into(),
@@ -34,7 +37,6 @@ fn run_request_attachments_survive_command_round_trip() {
         based_on: None,
         expires_at: None,
         status: SessionCommandStatus::Pending,
-        accepted_at: None,
         resolution: None,
     })
     .unwrap();

@@ -1,10 +1,6 @@
 import Network
-import CryptoKit
 import Security
 import UIKit
-#if DEBUG && targetEnvironment(simulator)
-import Darwin
-#endif
 
 /// App-wide state owner: holds the Rust `CoreClient`, maps its snapshots
 /// into view models, and fans change notifications out to screens. All
@@ -36,6 +32,54 @@ final class AppModel {
         }
     }
 
+    /// Activity: the Sessions page as one list of the chats that need you,
+    /// Working, Asleep and Archived folded at its foot (the desktop
+    /// sidebar's Activity view). Local to this phone; off by default.
+    var activityOn: Bool {
+        get { UserDefaults.standard.bool(forKey: ActivityList.Keys.on) }
+        set {
+            guard newValue != activityOn else { return }
+            UserDefaults.standard.set(newValue, forKey: ActivityList.Keys.on)
+            settingsChanged()
+        }
+    }
+
+    /// Activity folds chats under way (working, or waiting on work that
+    /// will wake them) into Working.
+    var activityWorkingShelf: Bool {
+        get { UserDefaults.standard.object(forKey: ActivityList.Keys.workingShelf) as? Bool ?? true }
+        set {
+            guard newValue != activityWorkingShelf else { return }
+            UserDefaults.standard.set(newValue, forKey: ActivityList.Keys.workingShelf)
+            settingsChanged()
+        }
+    }
+
+    /// Days a chat may sit idle before Activity archives it (0: never).
+    var activityArchiveAfter: Int {
+        get { UserDefaults.standard.integer(forKey: ActivityList.Keys.archiveAfter) }
+        set {
+            guard newValue != activityArchiveAfter else { return }
+            UserDefaults.standard.set(newValue, forKey: ActivityList.Keys.archiveAfter)
+            settingsChanged()
+        }
+    }
+
+    /// A view setting changed: redraw, and sweep at once rather than a
+    /// minute on.
+    private func settingsChanged() {
+        lastSweep = nil
+        refreshWorkspace()
+        observers.values.forEach { $0() }
+    }
+
+    /// Chats on screen now (a session page): never archived for being idle.
+    var openChatIds = Set<String>()
+    private var lastSweep: Date?
+    /// The archived chats the last sweep saw (nil until the first: it only
+    /// looks).
+    private var sweptArchived: Set<String>?
+
     struct LiveCounts: Equatable {
         var working = 0
         var awaiting = 0
@@ -44,8 +88,7 @@ final class AppModel {
     @MainActor lazy var voice = RemoteVoiceController(app: self)
     /// Every chat's terminals (shells on their hosts).
     @MainActor lazy var terminals = TerminalStore(app: self)
-    /// Retained for the shared upstream ABI. Crew does not expose Cloud,
-    /// billing, or WorkOS product surfaces.
+    /// Cloud for this account (status, GitHub, agent logins, billing).
     @MainActor lazy var cloud = CloudStore(app: self)
     private(set) var client: CoreClient?
     private(set) var frontPage = FrontPage()
@@ -66,27 +109,21 @@ final class AppModel {
     /// The network path's shape last seen (interfaces in order), so only a
     /// real change re-pairs direct connections.
     private var pathShape: String?
-    private var profileKey: String?
-    private(set) var restoreError: String?
-    private var restoreInFlight = false
-    private var authGeneration: UInt64 = 0
-    private var restoreSuppressed = false
-    var crewStorageKey: String? { profileKey }
 
     var onSignedIn: (() -> Void)?
     var onSignOut: (() -> Void)?
     /// The new-session page's options (project, host, branch, model,
     /// effort), kept across launches.
     var lastDraft: NewSessionDraft = {
-        var d = NewSessionDraft()
+        var d = !AppModel.persistsNewSession ? NewSessionDraft() : UserDefaults.standard.data(forKey: "newSessionDraft").flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
         // `-harness mock`: live-stack tests must never start a real agent.
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "-harness"), i + 1 < args.count { d.harness = args[i + 1] }
         return d
     }() {
         didSet {
-            guard Self.persistsNewSession, let profileKey else { return }
-            UserDefaults.standard.set(try? JSONEncoder().encode(lastDraft), forKey: "newSessionDraft.\(profileKey)")
+            guard Self.persistsNewSession else { return }
+            UserDefaults.standard.set(try? JSONEncoder().encode(lastDraft), forKey: "newSessionDraft")
         }
     }
 
@@ -108,19 +145,6 @@ final class AppModel {
 
     private static let newSessionDraftKey = "new-session"
 
-    /// The new session starting in a Scaffold sandbox, if any (one at a
-    /// time; see ScaffoldLaunch.swift).
-    var scaffoldLaunch: ScaffoldLaunch? {
-        didSet { if scaffoldLaunch != oldValue { observers.values.forEach { $0() } } }
-    }
-    /// The desktop controller sandboxes start through, as last resolved.
-    var scaffoldController: (id: String, at: Date)?
-    /// Shows a finished launch's outcome; without one, a toast does.
-    weak var scaffoldLaunchPresenter: ScaffoldLaunchPresenter?
-    /// Why the last launch failed, kept for the new-session page when it
-    /// finished while that page was closed.
-    var scaffoldFailure: String?
-
     var isSignedIn: Bool { client != nil }
     var isDemo: Bool { client?.isDemo() ?? false }
 
@@ -136,17 +160,19 @@ final class AppModel {
                 : ""
             DispatchQueue.main.async {
                 guard let self else { return }
+                #if DEBUG
+                // A simulator shares its Mac's network, so a rig plays airplane mode
+                // with this and an edge URL it can take away.
+                if ProcessInfo.processInfo.arguments.contains("-network-offline") {
+                    self.client?.setNetworkOnline(online: false)
+                    return
+                }
+                #endif
                 self.client?.setNetworkOnline(online: p.status == .satisfied)
                 if let last = self.pathShape, last != shape, !shape.isEmpty {
                     self.client?.networkPathChanged()
                 }
                 self.pathShape = shape
-                if p.status == .satisfied {
-                    self.restoreSavedAccount()
-                    if self.isSignedIn, !self.isDemo {
-                        PushNotifications.shared.signedIn()
-                    }
-                }
             }
         }
         path.start(queue: DispatchQueue(label: "sh.zeron.path"))
@@ -162,10 +188,23 @@ final class AppModel {
             return
         }
         #endif
+        if args.contains("-demo") {
+            // The demo (and its UI tests) start Activity as asked (`-activity
+            // on`), off otherwise: one run's choice must not seed the next.
+            let i = args.firstIndex(of: "-activity")
+            let on = i.map { $0 + 1 < args.count && args[$0 + 1] == "on" } ?? false
+            UserDefaults.standard.set(on, forKey: ActivityList.Keys.on)
+            for key in [ActivityList.Keys.workingShelf, ActivityList.Keys.archiveAfter, ActivityList.Keys.unarchived, ActivityList.Keys.openShelves] {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            // A test that says how Activity starts says how the list folds
+            // too: nothing folded.
+            if i != nil { UserDefaults.standard.removeObject(forKey: "collapsedSections") }
+        }
         if args.contains("-demo") || args.contains("-route") && Credentials.stored() == nil {
             start(.demo(options: Self.demoOptions()))
-        } else {
-            Task { @MainActor in restoreSavedAccount() }
+        } else if let stored = Credentials.stored() {
+            start(stored)
         }
     }
 
@@ -182,25 +221,35 @@ final class AppModel {
 
     // MARK: Lifecycle
 
-    static var profilesDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("profiles/scaffold", isDirectory: true)
+    private static var coreDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core", isDirectory: true)
+    }
+
+    /// Local docs belong to one identity: another account/org starts from an
+    /// empty store (it must never see — or sync — the last one's cache).
+    private static func claimCoreDir(for credentials: Credentials) {
+        let owner: String
+        switch credentials {
+        case let .workOs(userId, orgId, _), let .dev(userId, orgId): owner = "\(userId)/\(orgId)"
+        case .demo: return
+        }
+        let marker = coreDir.appendingPathComponent(".owner")
+        if (try? String(contentsOf: marker, encoding: .utf8)) != owner {
+            try? FileManager.default.removeItem(at: coreDir)
+        }
+        try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
+        try? owner.write(to: marker, atomically: true, encoding: .utf8)
     }
 
     @discardableResult
     private func start(_ credentials: Credentials) -> Bool {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir: URL
-        if credentials.isDemo {
-            dir = support.appendingPathComponent("demo", isDirectory: true)
-        } else if let profileKey {
-            dir = Self.profilesDir.appendingPathComponent(profileKey, isDirectory: true)
-        } else if case let .dev(userId, orgId) = credentials {
-            let identity = SHA256.hash(data: Data("\(Self.edgeURL)/\(userId)/\(orgId)".utf8))
-                .map { String(format: "%02x", $0) }.joined()
-            dir = Self.profilesDir.appendingPathComponent(identity, isDirectory: true)
-        } else {
-            return false
+        let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
+        if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
+        // `-fresh-demo`: the demo from its fixtures alone, none of an earlier
+        // run's writes (sleeps, archives) carried over.
+        if credentials.isDemo, ProcessInfo.processInfo.arguments.contains("-fresh-demo") {
+            try? FileManager.default.removeItem(at: dir)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let config = CoreConfig(
@@ -209,145 +258,83 @@ final class AppModel {
             deviceId: Self.deviceId,
             deviceName: UIDevice.current.name,
             platform: "ios",
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0",
+            relayLayer: Self.runsRelayLayer
         )
         do {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
             // Only real accounts persist; dev bearers come from launch args
             // (and would be rejected by the production edge next launch).
-            if case .scaffold = credentials, !Credentials.store(credentials) {
-                throw CoreError.Storage(message: "Could not save Crew credentials to Keychain.")
-            }
+            if case .workOs = credentials { Credentials.store(credentials) }
             refreshWorkspace()
             client?.preloadSessions()
-            Drafts.profile = profileKey ?? (credentials.isDemo ? "demo" : dir.lastPathComponent)
-            if let profileKey {
-                lastDraft = UserDefaults.standard.data(forKey: "newSessionDraft.\(profileKey)")
-                    .flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
-            }
+            backfillProfile()
             clock?.invalidate()
             // Relative times ("4m") and 45s staleness age without events.
             clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
             return true
         } catch {
             NSLog("core start failed: \(error)")
-            client?.shutdown()
             client = nil
             return false
         }
     }
 
-    /// `-edge <url>` points at a local development edge; otherwise Crew Staging.
+    /// Whether this build follows relayed chats (docs/design/relay-mobile.md). The
+    /// room's answer decides the rest, so an edge with the flag off changes nothing.
+    /// `-no-relay-layer` behaves as a shipped build does, for testing an old phone in
+    /// an account of new devices.
+    static var runsRelayLayer: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-no-relay-layer") { return false }
+        #endif
+        return true
+    }
+
+    /// `-edge <url>` points at a local `wrangler dev` edge; otherwise production.
     static var edgeURL: String {
         #if DEBUG
-        let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of: "-edge"), i + 1 < args.count { return args[i + 1] }
+        if let edge = Endpoints.debugOverride("-edge", key: "debugEdgeURL") { return edge }
         #endif
-        return Endpoints.edgeURL?.absoluteString ?? ""
+        return Endpoints.edgeURL.absoluteString
     }
 
     static var deviceId: String {
-        if let id = UserDefaults.standard.string(forKey: "deviceId"), !id.isEmpty { return id }
+        if let id = UserDefaults.standard.string(forKey: "deviceId") { return id }
         let id = "ios-" + UUID().uuidString.lowercased().prefix(8)
         UserDefaults.standard.set(id, forKey: "deviceId")
         return id
     }
 
-    @MainActor func cancelPendingRestore() {
-        authGeneration &+= 1
-        restoreSuppressed = true
+    /// WorkOS code → tokens → org (the first, or the only one) → client.
+    func signIn(code: String, chooseOrg: @escaping ([AuthOrg]) async -> AuthOrg?) async throws {
+        let edge = Self.edgeURL
+        let exchange = try await authExchangeCode(edgeUrl: edge, code: code)
+        let orgs = try await authListOrgs(edgeUrl: edge, accessToken: exchange.tokens.accessToken)
+        guard !orgs.isEmpty else { throw CoreError.Auth(message: "This account isn't in an organization yet.") }
+        guard let org = orgs.count == 1 ? orgs[0] : await chooseOrg(orgs) else { return }
+        let tokens = try await authRefresh(edgeUrl: edge, refreshToken: exchange.tokens.refreshToken, organizationId: org.organizationId)
+        let user = exchange.user
+        let name = [user.firstName, user.lastName].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+        AccountProfile(name: name.nonEmpty, email: user.email, orgName: org.name).save()
+        let started = await MainActor.run { start(.workOs(userId: exchange.user.id, orgId: org.organizationId, tokens: tokens)) }
+        guard started else { throw CoreError.Auth(message: "Couldn't open your workspace. Try signing in again.") }
+        await MainActor.run { onSignedIn?() }
     }
 
-    @MainActor private func restoreSavedAccount() {
-        guard client == nil, !restoreInFlight, !restoreSuppressed else { return }
-        var sessionJson: String?
-        if case let .scaffold(_, _, _, saved)? = Credentials.stored() { sessionJson = saved }
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("-import-staging-session") {
-            // Consume once; path changes must not retry or fall back to another account.
-            restoreSuppressed = true
-            do {
-                sessionJson = try Self.consumeSimulatorSession(at: FileManager.default.temporaryDirectory
-                    .appendingPathComponent("crew-scaffold-session.json"))
-            } catch {
-                restoreError = error.localizedDescription
-                observers.values.forEach { $0() }
-                return
-            }
-        }
-        #endif
-        guard let sessionJson else { return }
-        let discardRejectedCredential = !restoreSuppressed
-        restoreInFlight = true
-        let generation = authGeneration
-        Task { @MainActor in
-            defer { restoreInFlight = false }
-            do {
-                let account = try await Endpoints.login().restore(sessionJson: sessionJson)
-                guard generation == authGeneration, client == nil else { return }
-                try await signIn(account: account)
-            } catch {
-                guard generation == authGeneration else { return }
-                restoreError = error.localizedDescription
-                // Rejecting an import must not discard a previously saved account.
-                if case CoreError.Auth = error, discardRejectedCredential { Credentials.clearStored() }
-                observers.values.forEach { $0() }
-            }
-        }
-    }
-
-    #if DEBUG && targetEnvironment(simulator)
-    static func consumeSimulatorSession(at url: URL) throws -> String {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard fd >= 0 else { throw CoreError.Storage(message: "Cannot open the private simulator session file.") }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            throw CoreError.Storage(message: "Simulator session import requires a regular file.")
-        }
-        // Remove the transfer file before parsing, network access or Keychain storage.
-        guard unlink(url.path) == 0 else { throw CoreError.Storage(message: "Cannot remove the simulator session transfer file.") }
-        guard info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o777 == 0o600,
-              info.st_size > 0, info.st_size <= 65_536 else {
-            throw CoreError.Storage(message: "Simulator session file must be private (0600), owned, unlinked and at most 64 KB.")
-        }
-        guard let data = try file.read(upToCount: 65_537), data.count == info.st_size,
-              let session = String(data: data, encoding: .utf8) else {
-            throw CoreError.Storage(message: "Simulator session file is incomplete or not UTF-8.")
-        }
-        return session
-    }
-    #endif
-
-    @MainActor func signIn(account: CrewAccount) async throws {
-        if let client { PushNotifications.shared.signingOut(client: client) }
-        client?.shutdown()
-        client = nil
-        // The legacy app's `CometDocs` cache stays untouched and is not
-        // imported: this rollout is fresh-only, and the importer holds the
-        // whole cache in memory, so phones updated in place were killed at
-        // their memory limit right after sign-in. Sessions re-sync from their
-        // hosts. `crewPrepareLegacyBackup` remains for an authorized migration.
-        profileKey = account.profileKey
-        AccountProfile(name: account.name, email: account.email, orgName: account.projectScope).save()
-        guard start(account.credentials) else {
-            throw CoreError.Storage(message: "Could not open this Crew profile. Its local data was retained.")
-        }
-        authGeneration &+= 1
-        restoreError = nil
-        onSignedIn?()
-    }
-
-    /// Signing out forgets credentials, never cached-only history or an outbox.
+    /// The user signing out: this device forgets the account's local docs.
     @MainActor func signOut() {
         voice.stop()
+        forgetOnSignOut = true
         onSignOut?()
     }
 
+    /// Set only by a sign-out the user asked for. An expired session keeps its
+    /// store (the outbox may hold unsent messages); the `.owner` marker still
+    /// keeps a different account out of it.
+    private var forgetOnSignOut = false
+
     @MainActor func signOutLocally() {
-        PushNotifications.shared.signingOut(client: client)
-        authGeneration &+= 1
         voice.stop()
         terminals.signOut()
         endDeliveryBackgroundTask()
@@ -357,8 +344,9 @@ final class AppModel {
         Credentials.clearStored()
         AccountProfile.clear()
         clock?.invalidate()
-        profileKey = nil
-        Drafts.profile = "signed-out"
+        if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
+        cloud.reset()
+        forgetOnSignOut = false
         // Nothing of the account stays in memory.
         frontPage = FrontPage()
         archived = []
@@ -371,9 +359,6 @@ final class AppModel {
         lastDraft = NewSessionDraft()
         newSessionText = ""
         newSessionImages = []
-        scaffoldLaunch = nil
-        scaffoldController = nil
-        scaffoldFailure = nil
     }
 
     private var lastDeliveryActivity = Date.distantPast
@@ -410,7 +395,6 @@ final class AppModel {
         endDeliveryBackgroundTask()
         client?.onForeground()
         refreshWorkspace()
-        Task { @MainActor in restoreSavedAccount() }
     }
 
     /// Pull to refresh: redial the registry and rooms and re-probe health (the
@@ -526,11 +510,9 @@ final class AppModel {
             if row.status == .working { counts.working += 1 }
             if row.status == .awaiting { counts.awaiting += 1 }
         }
-        // Open session chrome also reads fields from the row itself, so a
-        // content revision is observable even when list membership is stable.
-        let rowsChanged = all.count != rows.count || all.contains {
-            rows[$0.key]?.revision != $0.value.revision
-        }
+        // A row's own content (its model, say) counts even when the lists
+        // don't show it: open sessions read their chips from it.
+        let rowsChanged = all.count != rows.count || all.contains { rows[$0.key]?.revision != $0.value.revision }
         rows = all
         // Devices coming and going (Settings, host pickers) count as changes.
         let hosts = hostOptions
@@ -541,6 +523,46 @@ final class AppModel {
         frontPage = page
         archived = archivedVMs
         if changed { observers.values.forEach { $0() } }
+        sweepIdle(pinsReady: ws.pinsReady)
+    }
+
+    /// Activity's auto-archive, at most once a minute: each chat idle longer
+    /// than the days set goes to Archived. Never one that's pinned, open now,
+    /// asleep, woken, under way or needing you; nothing until the pins are
+    /// known (or a pinned chat could look unpinned). A chat brought back
+    /// from Archived counts as just moved, so being old doesn't send it
+    /// straight back. (As the desktop's sweep: screens/shell/activity.)
+    private func sweepIdle(pinsReady: Bool, now: Date = Date()) {
+        if let last = lastSweep, now.timeIntervalSince(last) < 60 { return }
+        guard pinsReady else { return }
+        lastSweep = now
+        let active = frontPage.sessions + frontPage.sectionSessions.values.flatMap { $0 }
+        let archivedNow = Set(archived.map(\.id))
+        var back = UserDefaults.standard.dictionary(forKey: ActivityList.Keys.unarchived) as? [String: Double] ?? [:]
+        let was = sweptArchived
+        sweptArchived = archivedNow
+        let here = Set(active.map(\.id))
+        var changed = false
+        if let was {
+            for id in here where was.contains(id) {
+                back[id] = now.timeIntervalSince1970
+                changed = true
+            }
+        }
+        for id in back.keys where !here.contains(id) {
+            back[id] = nil
+            changed = true
+        }
+        if changed { UserDefaults.standard.set(back, forKey: ActivityList.Keys.unarchived) }
+        guard was != nil, activityOn, activityArchiveAfter > 0 else { return }
+        let cutoff = now.addingTimeInterval(-Double(activityArchiveAfter) * 86_400)
+        var seen = Set<String>()
+        for vm in active where seen.insert(vm.id).inserted {
+            let idleSince = max(vm.lastActivity, back[vm.id].map { Date(timeIntervalSince1970: $0) } ?? .distantPast)
+            if ActivityList.archivesWhenIdle(vm, open: openChatIds.contains(vm.id)), idleSince < cutoff {
+                attempt("auto-archive") { try client?.archiveSession(chatId: vm.id) }
+            }
+        }
     }
 
     /// Like the desktop's project grouping: checkouts of one repository
@@ -573,7 +595,9 @@ final class AppModel {
 
     static func status(_ i: ChatIndicator) -> SessionRowVM.Status {
         switch i {
-        case .working: .working
+        // Waiting is drawn exactly as Working (`SessionRowVM.waiting` tells
+        // them apart).
+        case .working, .waiting: .working
         case .awaitingInput: .awaiting
         case .errored: .errored
         case .completed: .completed
@@ -603,7 +627,12 @@ final class AppModel {
             timeLabel: r.timeLabel,
             unseen: r.unseen,
             pinned: r.pinned,
-            sendFailed: r.sendState == .failed
+            sendFailed: r.sendState == .failed,
+            waiting: r.indicator == .waiting,
+            canStopWaiting: r.waitsOnProcess,
+            sleepUntil: r.sleepUntilMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) },
+            wokeAt: r.wokeAtMs.map { Date(timeIntervalSince1970: TimeInterval($0) / 1000) },
+            lastActivity: Date(timeIntervalSince1970: TimeInterval(r.lastActivityMs) / 1000)
         )
     }
 
@@ -642,26 +671,58 @@ final class AppModel {
         Toast.show("Archived", action: "Undo", in: window) { [weak self] in self?.unarchive(id) }
     }
     func unarchive(_ id: String) { attempt("unarchive") { try client?.unarchiveSession(chatId: id) } }
+
+    /// Activity's Sleep: asleep until `until`, on every device.
+    func sleep(_ id: String, until: Date) {
+        do {
+            try client?.sleepSession(chatId: id, untilMs: Int64((until.timeIntervalSince1970 * 1000).rounded()))
+        } catch {
+            NSLog("sleep failed: \(error)")
+            Self.toast("Couldn't put this chat to sleep")
+        }
+    }
+
+    /// Activity's Wake: awake now.
+    func wake(_ id: String) {
+        do {
+            try client?.sleepSession(chatId: id, untilMs: nil)
+        } catch {
+            NSLog("wake failed: \(error)")
+            Self.toast("Couldn't wake this chat")
+        }
+    }
+
+    /// Stop waiting on the background process its agent said it waits on
+    /// (asked of the chat's host): its turn then reads as finished.
+    func stopWaiting(_ id: String) {
+        guard let client else { return }
+        Task { @MainActor in
+            do {
+                _ = try await client.stopWaiting(chatId: id)
+            } catch {
+                NSLog("stop waiting failed: \(error)")
+                Self.toast("Couldn't stop waiting")
+            }
+        }
+    }
+
+    private static func toast(_ text: String) {
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        Toast.show(text, in: window)
+    }
+    /// Permanently: the row on every device (a Cloud chat's machine too).
     func delete(_ id: String) { attempt("delete") { try client?.deleteSession(chatId: id) } }
     func move(_ id: String, toSection section: String?) { attempt("assign") { try client?.assignSection(chatId: id, sectionId: section) } }
     func movePin(_ id: String, after: String?, before: String?) {
         attempt("move pin") { try client?.movePin(chatId: id, after: after, before: before) }
     }
-    /// Pin between neighbouring rows (`nil` at either edge), preserving the
-    /// exact drop position chosen in the Threads list.
+    /// Pin between neighbours (`nil` at either end), as a drop into Pinned does.
     func pin(_ id: String, after: String?, before: String?) {
         attempt("pin") { try client?.pinSessionAt(chatId: id, after: after, before: before) }
     }
-    /// Move into a custom section between its neighbouring rows.
+    /// Move into a section between its members (`nil` at either end).
     func place(_ id: String, inSection section: String, after: String?, before: String?) {
-        attempt("assign") {
-            try client?.placeSession(
-                chatId: id,
-                sectionId: section,
-                after: after,
-                before: before
-            )
-        }
+        attempt("assign") { try client?.placeSession(chatId: id, sectionId: section, after: after, before: before) }
     }
     func renameSection(_ id: String, _ name: String) { attempt("rename section") { try client?.renameSection(sectionId: id, name: name) } }
     func deleteSection(_ id: String) { attempt("delete section") { try client?.deleteSection(sectionId: id) } }
@@ -682,46 +743,47 @@ final class AppModel {
         }
     }
 
-    // MARK: Companions
+    // MARK: Companions (side chats, subagents)
 
+    /// A session's side chats, newest first.
     func sideChats(of chatId: String) -> [SessionRowVM] {
-        (client?.childSessions(parentId: chatId) ?? [])
-            .filter { !$0.archived }
-            .map(Self.vm)
+        (client?.childSessions(parentId: chatId) ?? []).filter { !$0.archived }.map(Self.vm)
     }
 
+    /// The subagents a session's agent spawned (its open transcript).
     func sessionSubagents(_ chatId: String) -> [SubagentRow] {
         guard let client, !chatId.contains("--sub--") else { return [] }
-        return (client.session(chatId: chatId) ?? (try? client.openSession(chatId: chatId)))?
-            .subagents() ?? []
+        return (client.session(chatId: chatId) ?? (try? client.openSession(chatId: chatId)))?.subagents() ?? []
     }
 
-    private(set) var freshSideChats = Set(
-        UserDefaults.standard.stringArray(forKey: "freshSideChats") ?? []
-    ) {
-        didSet {
-            UserDefaults.standard.set(Array(freshSideChats), forKey: "freshSideChats")
-        }
+    /// Side chats started here that nothing has been sent in yet: closed
+    /// unused, they go (the desktop only writes one at its first send).
+    /// Kept across launches, so one left open when the app was killed goes
+    /// too.
+    private(set) var freshSideChats = Set(UserDefaults.standard.stringArray(forKey: "freshSideChats") ?? []) {
+        didSet { UserDefaults.standard.set(Array(freshSideChats), forKey: "freshSideChats") }
     }
 
     func forgetFreshSideChat(_ id: String) {
         freshSideChats.remove(id)
     }
 
+    /// Fresh side chats nobody has open: empty a minute on, they go; one
+    /// that got a message (from any device) is just a side chat now.
     private func sweepFreshSideChats() {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for id in freshSideChats {
             guard let row = rows[id] ?? client?.sessionRow(chatId: id) else { continue }
             if row.preview != nil {
                 freshSideChats.remove(id)
-            } else if SessionViewController.live(id) == nil,
-                      now - row.createdAtMs > 60_000 {
+            } else if SessionViewController.live(id) == nil, now - row.createdAtMs > 60_000 {
                 freshSideChats.remove(id)
                 delete(id)
             }
         }
     }
 
+    /// A fresh side chat under `parentId`; nil when it couldn't be made.
     func createSideChat(parentId: String) -> String? {
         do {
             let id = try client?.createSideChat(parentId: parentId)
@@ -734,6 +796,7 @@ final class AppModel {
         }
     }
 
+    /// Fork `sourceId` into a side chat (its host copies the conversation).
     func forkSideChat(sourceId: String) async throws -> String {
         guard let client else { throw CoreError.Closed }
         let id = try await client.forkSideChat(sourceId: sourceId)
@@ -754,12 +817,29 @@ final class AppModel {
     var accountDetail: String {
         if isDemo { return "Offline demo workspace" }
         let p = AccountProfile.load()
-        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Crew account"
+        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Zeron account"
     }
 
+    /// Logins from before profiles were saved: recover the org name (the
+    /// user's name comes back at the next sign-in).
+    private func backfillProfile() {
+        guard case let .workOs(_, orgId, tokens)? = Credentials.stored(), AccountProfile.load().orgName == nil else { return }
+        let edge = Self.edgeURL
+        Task { @MainActor [weak self] in
+            guard let orgs = try? await authListOrgs(edgeUrl: edge, accessToken: tokens.accessToken),
+                  let org = orgs.first(where: { $0.organizationId == orgId })
+            else { return }
+            var p = AccountProfile.load()
+            p.orgName = org.name
+            p.save()
+            self?.observers.values.forEach { $0() }
+        }
+    }
 
-    var projectOptions: [ProjectOption] {
-        rawProjects.map { ProjectOption(id: $0.id, name: $0.name, path: $0.path, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, groupKey: $0.groupKey, groupName: $0.groupName, colorIndex: Int($0.colorIndex)) }
+    @MainActor var projectOptions: [ProjectOption] {
+        // A Cloud project runs only on Cloud: hidden when this account isn't
+        // offered Cloud (or no longer is).
+        rawProjects.filter { !$0.isCloud || isDemo || cloud.available }.map { ProjectOption(id: $0.id, name: $0.name, path: $0.path, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, groupKey: $0.groupKey, groupName: $0.groupName, colorIndex: Int($0.colorIndex), isCloud: $0.isCloud, githubRepo: $0.githubRepo) }
     }
 
     var hostOptions: [HostOption] {
@@ -777,9 +857,38 @@ final class AppModel {
         var out: [ModelChoice] = []
         for h in harnesses where h.offered {
             let models = (try? await client.listModels(deviceId: deviceId, harness: h.id)) ?? fallbackModels(harness: h.id)
-            out += models.map { ModelChoice(harness: h.id, harnessLabel: h.label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels) }
+            out += models.map { ModelChoice(harness: h.id, harnessLabel: h.label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels, detail: $0.description) }
         }
         return out
+    }
+
+    /// A Cloud chat created whose first message didn't go out yet.
+    private var unsentCloudChat: (key: String, chatId: String)?
+
+    /// The agents Cloud runs: every built-in one (mirrors
+    /// `zeron_proto::CLOUD_HARNESSES`).
+    static let cloudHarnesses = [
+        "claude-code", "codex", "cursor", "devin", "grok", "hermes", "fx", "pi", "opencode", "antigravity", "muse",
+    ]
+
+    /// Cloud's models, as the edge lists them (no computer or Cloud machine
+    /// is asked).
+    func cloudModels() async -> [ModelChoice] {
+        guard let client else { return [] }
+        // One request per agent, all at once; the list keeps the agents' order.
+        let lists = await withTaskGroup(of: (Int, [ModelChoice]).self) { group in
+            for (i, h) in Self.cloudHarnesses.enumerated() {
+                group.addTask {
+                    let label = HarnessNames.label(h)
+                    let models = await client.cloudModels(harness: h).map { ModelChoice(harness: h, harnessLabel: label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels, detail: $0.description) }
+                    return (i, models)
+                }
+            }
+            var byIndex: [Int: [ModelChoice]] = [:]
+            for await (i, models) in group { byIndex[i] = models }
+            return byIndex
+        }
+        return Self.cloudHarnesses.indices.flatMap { lists[$0] ?? [] }
     }
 
     func listFolders(deviceId: String, path: String?) async -> FolderListing? {
@@ -810,6 +919,48 @@ final class AppModel {
         return refs.sorted { $0.current && !$1.current }.map(\.name)
     }
 
+    /// A session on its own Cloud machine in `draft.projectId` (a Cloud
+    /// project, or any project whose repository Cloud reaches): the edge
+    /// mints the machine, then the first message is sent as usual — it
+    /// waits in the chat until the machine is up.
+    @MainActor
+    func createCloudSession(draft: NewSessionDraft, text: String, images: [StagedImage]) async throws -> String {
+        guard let client, let spaceId = draft.projectId else { throw CoreError.Closed }
+        let config = ChatConfig(harness: draft.harness, model: draft.model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
+        // A retry after a failed first send reuses that chat (and machine)
+        // instead of starting a second one.
+        let chatId: String
+        // Only while nothing the chat was made with changed (its project,
+        // branch, provider, model): otherwise that's a different chat.
+        let key = "\(spaceId)|\(draft.branch ?? "")|\(draft.harness)|\(draft.model ?? "")"
+        if let unsent = unsentCloudChat, unsent.key == key, client.sessionRow(chatId: unsent.chatId) != nil {
+            chatId = unsent.chatId
+        } else {
+            chatId = try await client.createCloudSession(spaceId: spaceId, config: config, branch: draft.branch, title: nil)
+            unsentCloudChat = (key, chatId)
+        }
+        let handle = try client.openSession(chatId: chatId)
+        _ = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: nil, busy: .queue))
+        unsentCloudChat = nil
+        noteDeliveryActivity()
+        refreshWorkspace()
+        return chatId
+    }
+
+    /// Branches of a Cloud project's repository (GitHub's, through Cloud).
+    func cloudBranches(repo: String) async -> [String] {
+        (try? await client?.githubBranches(repo: repo)) ?? []
+    }
+
+    /// The worktree a new session starts in. Only a git project can make one:
+    /// the pick outlives a switch to a plain folder (where its chip is hidden)
+    /// and the host would refuse the run, so there it's left for the next git
+    /// project rather than sent.
+    static func worktreeSpec(draft: NewSessionDraft, project: ProjectView?) -> WorktreeSpec? {
+        guard draft.worktree, let project, project.gitDetected else { return nil }
+        return WorktreeSpec(repoPath: project.path, base: draft.branch ?? "HEAD", spaceId: project.id)
+    }
+
     /// Create the chat, open it, and send the first message.
     func createSession(draft: NewSessionDraft, text: String, images: [StagedImage]) -> String? {
         guard let client else { return nil }
@@ -823,10 +974,9 @@ final class AppModel {
         }
         let config = ChatConfig(harness: draft.harness, model: draft.model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
         do {
-            let chatId = try client.createSession(newSession: NewSession(target: target, config: config, branch: draft.worktree ? nil : draft.branch, cwd: nil, title: nil))
+            let worktree = Self.worktreeSpec(draft: draft, project: rawProjects.first { $0.id == draft.projectId })
+            let chatId = try client.createSession(newSession: NewSession(target: target, config: config, branch: worktree == nil ? draft.branch : nil, cwd: nil, title: nil))
             let handle = try client.openSession(chatId: chatId)
-            let project = rawProjects.first { $0.id == draft.projectId }
-            let worktree = draft.worktree ? project.map { WorktreeSpec(repoPath: $0.path, base: draft.branch ?? "HEAD", spaceId: $0.id) } : nil
             _ = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: worktree, busy: .queue))
             noteDeliveryActivity()
             refreshWorkspace()
@@ -861,18 +1011,14 @@ extension Credentials {
         return false
     }
 
-    private static let service = "ai.ashler.crew.staging"
-    private static var account: String { "credentials.\(Endpoints.storageScope)" }
+    private static let service = "sh.zeron.ios"
+    private static let account = "credentials"
 
     static func stored() -> Credentials? {
         guard let data = Keychain.load(service: service, account: account),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String]
         else { return nil }
         switch dict["kind"] {
-        case "scaffold":
-            guard let u = dict["userId"], let o = dict["orgId"],
-                  let origin = dict["controlOrigin"], let session = dict["session"] else { return nil }
-            return .scaffold(userId: u, orgId: o, controlOrigin: origin, sessionJson: session)
         case "workos":
             guard let u = dict["userId"], let o = dict["orgId"], let a = dict["access"], let r = dict["refresh"] else { return nil }
             return .workOs(userId: u, orgId: o, tokens: AuthTokens(accessToken: a, refreshToken: r))
@@ -884,25 +1030,23 @@ extension Credentials {
         }
     }
 
-    @discardableResult static func store(_ c: Credentials) -> Bool {
+    static func store(_ c: Credentials) {
         var dict: [String: String] = [:]
         switch c {
-        case let .scaffold(userId, orgId, controlOrigin, sessionJson):
-            dict = ["kind": "scaffold", "userId": userId, "orgId": orgId,
-                    "controlOrigin": controlOrigin, "session": sessionJson]
         case let .workOs(userId, orgId, tokens):
             dict = ["kind": "workos", "userId": userId, "orgId": orgId, "access": tokens.accessToken, "refresh": tokens.refreshToken]
         case let .dev(userId, orgId):
             dict = ["kind": "dev", "userId": userId, "orgId": orgId]
         case .demo:
-            return true
+            return
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return false }
-        return Keychain.save(data, service: service, account: account)
+        if let data = try? JSONSerialization.data(withJSONObject: dict) {
+            Keychain.save(data, service: service, account: account)
+        }
     }
 
     static func updateTokens(_ tokens: AuthTokens) {
-        guard case let .workOs(userId, orgId, _)? = stored() else { return }
+        guard case let .workOs(userId, orgId, _) = stored() else { return }
         store(.workOs(userId: userId, orgId: orgId, tokens: tokens))
     }
 
@@ -912,21 +1056,16 @@ extension Credentials {
 }
 
 enum Keychain {
-    @discardableResult static func save(_ data: Data, service: String, account: String) -> Bool {
-        var query: [String: Any] = [
+    static func save(_ data: Data, service: String, account: String) {
+        delete(service: service, account: account)
+        let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-        ]
-        let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        let result = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if result == errSecSuccess { return true }
-        guard result == errSecItemNotFound else { return false }
-        query.merge(attributes) { _, value in value }
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        SecItemAdd(q as CFDictionary, nil)
     }
 
     static func load(service: String, account: String) -> Data? {
@@ -958,8 +1097,8 @@ struct AccountProfile: Codable {
     var email: String?
     var orgName: String?
 
-    private static let service = "ai.ashler.crew.staging"
-    private static var account: String { "profile.\(Endpoints.storageScope)" }
+    private static let service = "sh.zeron.ios"
+    private static let account = "profile"
 
     static func load() -> AccountProfile {
         Keychain.load(service: service, account: account).flatMap { try? JSONDecoder().decode(AccountProfile.self, from: $0) } ?? AccountProfile()

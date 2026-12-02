@@ -17,40 +17,14 @@ fn free_port() -> u16 {
 fn background_engine_serves_its_port_and_stops_on_request() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zeron-engine"));
-    command
-        .env("COMET_DATA_DIR", dir.path())
-        .env("COMET_IPC_PORT", port.to_string());
-    assert_background_engine(command, dir.path(), port);
-}
-
-#[test]
-fn app_engine_fallback_honors_explicit_runtime_coordinates() {
-    let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zeron"));
-    command
-        .arg("--data-dir")
-        .arg(dir.path())
-        .arg("--ipc-port")
-        .arg(port.to_string())
-        .arg("engine")
-        .env_remove("COMET_DATA_DIR")
-        .env_remove("ZERON_DATA_DIR")
-        .env_remove("COMET_IPC_PORT")
-        .env_remove("ZERON_IPC_PORT");
-    assert_background_engine(command, dir.path(), port);
-}
-
-fn assert_background_engine(mut command: Command, data_dir: &std::path::Path, port: u16) {
-    let mut child = command
-        // Resolve explicit test coordinates even in a packaged build.
-        .env("ZERON_MANAGED_ENGINE", "1")
-        .env_remove("COMET_LOCAL_AGENT_RUNTIME")
-        // The mock Crew profile is isolated and carries no remote authority.
-        .env("COMET_HARNESS", "mock")
-        .env_remove("COMET_EDGE_TOKEN")
-        .env("COMET_DISABLE_NOTIFICATIONS", "1")
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zeron-engine"))
+        .env("ZERON_DATA_DIR", dir.path())
+        .env("ZERON_IPC_PORT", port.to_string())
+        // Development auth with no bearer: an offline runtime.
+        .env("ZERON_WORKOS_CLIENT_ID", "")
+        .env_remove("ZERON_EDGE_TOKEN")
+        .env("ZERON_EDGE_URL", "http://127.0.0.1:1")
+        .env("ZERON_DISABLE_NOTIFICATIONS", "1")
         .env("ZERON_AUTO_UPDATE", "0")
         .spawn()
         .expect("start the background engine");
@@ -59,7 +33,7 @@ fn assert_background_engine(mut command: Command, data_dir: &std::path::Path, po
     let served = runtime.block_on(async {
         let deadline = Instant::now() + Duration::from_secs(60);
         let client = loop {
-            match zeron_rpc::connect_ipc(port, Some(data_dir)).await {
+            match zeron_rpc::connect_ipc(port, Some(dir.path())).await {
                 Ok(client) => break client,
                 Err(err) if Instant::now() >= deadline => {
                     return Err(format!("never served its port: {err}"));
@@ -82,13 +56,6 @@ fn assert_background_engine(mut command: Command, data_dir: &std::path::Path, po
             .call(zeron_rpc::methods::ENGINE_READY, serde_json::json!({}))
             .await
             .map_err(|err| format!("EngineReady: {err}"))?;
-        let ready_info = client
-            .call(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))
-            .await
-            .map_err(|err| format!("ready EngineInfo: {err}"))?;
-        if ready_info["capabilities"] != info["capabilities"] {
-            return Err("engine capabilities changed after startup".into());
-        }
         client
             .call(
                 zeron_rpc::methods::SET_VIEWPORT_FOCUS,
@@ -119,10 +86,6 @@ fn assert_background_engine(mut command: Command, data_dir: &std::path::Path, po
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(status.success(), "engine exited with {status}");
-    assert!(
-        data_dir.join("logs/zeron-engine.log").is_file(),
-        "engine logs must use the same resolved profile as IPC"
-    );
     // It let go of the port: the next engine can take it.
     std::net::TcpListener::bind(("127.0.0.1", port)).expect("port released");
 }

@@ -81,7 +81,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use zeron_proto::{
-    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice,
+    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ModelOption, ModelOptionChoice, ModelProvider,
     ReasoningLevel, RunRequest, SlashCommand, SteeringMode, TodoItem, TodoStatus, ToolCall,
     UserInputAnswer, UserInputQuestion,
 };
@@ -445,7 +445,9 @@ impl OpencodeHarness {
         cwd: Option<&str>,
         mcp: Option<&zeron_proto::McpServer>,
     ) -> Result<Server, HarnessError> {
-        self.server_with_env(cwd, mcp, &Default::default(), AccessMode::FullAccess)
+        // (A Cloud machine's credential keys for OpenCode: crate::catalog_env.)
+        let env = crate::catalog_env::get(self.id());
+        self.server_with_env(cwd, mcp, &[], &env, AccessMode::FullAccess)
             .await
     }
 
@@ -456,14 +458,47 @@ impl OpencodeHarness {
         &self,
         cwd: Option<&str>,
         mcp: Option<&zeron_proto::McpServer>,
+        extra_mcp: &[zeron_proto::McpServer],
         run_env: &std::collections::BTreeMap<String, String>,
         access: AccessMode,
     ) -> Result<Server, HarnessError> {
-        if let Some(base) = &self.base_url {
-            return Ok(Server::attached(base.clone()));
+        // A Cloud machine's logins for OpenCode ride the run environment but
+        // never reach the server's process: they're installed through its
+        // credential API once it's up (`credentials`).
+        let mut run_env = run_env.clone();
+        let logins = run_env
+            .remove(credentials::CREDENTIALS_ENV)
+            .map(|raw| credentials::parse(&raw))
+            .transpose()?;
+        let mut server = if let Some(base) = &self.base_url {
+            if !extra_mcp.is_empty() {
+                tracing::warn!(
+                    target: "zeron_harness::opencode",
+                    count = extra_mcp.len(),
+                    "attached to an existing opencode server; plugin MCP servers are skipped"
+                );
+            }
+            Server::attached(base.clone())
+        } else {
+            let exe = self.resolve_executable()?;
+            Server::spawn_with_extras(
+                &exe,
+                cwd,
+                self.startup_timeout,
+                mcp,
+                extra_mcp,
+                &run_env,
+                access,
+            )
+            .await?
+        };
+        if let Some(logins) = logins
+            && let Err(error) = credentials::install(&server, &logins).await
+        {
+            server.shutdown(self.kill_grace).await;
+            return Err(error);
         }
-        let exe = self.resolve_executable()?;
-        Server::spawn_with_env(&exe, cwd, self.startup_timeout, mcp, run_env, access).await
+        Ok(server)
     }
 
     /// One short-lived server answers both discovery calls. Also primes the
@@ -644,7 +679,6 @@ impl Harness for OpencodeHarness {
         mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        crate::validate_inference_route(self.id(), controls.context.as_ref())?;
         // The engine intentionally leaves OpenCode's canonical invocation
         // intact. Capture the selected identity before converting it to the
         // provider's `/command arguments` text.
@@ -655,6 +689,7 @@ impl Harness for OpencodeHarness {
             .server_with_env(
                 cwd.as_deref(),
                 request.mcp.as_ref(),
+                &request.extra_mcp,
                 &request.env,
                 access(&request),
             )
@@ -834,19 +869,8 @@ impl Server {
         .await
     }
 
-    /// Spawn `opencode serve` on a free loopback port with a per-run Basic
-    /// password, and wait for a generation-bearing health answer (which
-    /// also resolves [`Protocol`]). `run_env` is the host-resolved run
-    /// environment ([`RunRequest::env`]); `access` adds its permission
-    /// rules ([`access_config`]).
-    ///
-    /// Every opencode process shares one SQLite database; a server booting
-    /// while another migrates or checkpoints it can exit with "database is
-    /// locked" (more often on Windows, whose file locks are mandatory and
-    /// whose malware scan holds new WAL files), and concurrent first starts
-    /// race each other's schema migration ([`MigrationRace`]). Those exits
-    /// alone are retried, and on a fresh port, which also covers the port
-    /// race inherent in handing a released port to the child.
+    /// [`Self::spawn_with_extras`] without plugin MCP servers.
+    #[cfg(test)]
     async fn spawn_with_env(
         exe: &std::path::Path,
         cwd: Option<&str>,
@@ -855,12 +879,48 @@ impl Server {
         run_env: &std::collections::BTreeMap<String, String>,
         access: AccessMode,
     ) -> Result<Self, HarnessError> {
+        Self::spawn_with_extras(exe, cwd, startup, mcp, &[], run_env, access).await
+    }
+
+    /// Spawn `opencode serve` on a free loopback port with a per-run Basic
+    /// password, and wait for a generation-bearing health answer (which
+    /// also resolves [`Protocol`]). `run_env` is the host-resolved run
+    /// environment ([`RunRequest::env`]); `access` adds its permission
+    /// rules ([`access_config`]). The plugins' native MCP servers
+    /// ([`RunRequest::extra_mcp`]) ride beside Zeron's own `mcp`.
+    ///
+    /// Every opencode process shares one SQLite database; a server booting
+    /// while another migrates or checkpoints it can exit with "database is
+    /// locked" (more often on Windows, whose file locks are mandatory and
+    /// whose malware scan holds new WAL files), and concurrent first starts
+    /// race each other's schema migration ([`MigrationRace`]). Those exits
+    /// alone are retried, and on a fresh port, which also covers the port
+    /// race inherent in handing a released port to the child.
+    async fn spawn_with_extras(
+        exe: &std::path::Path,
+        cwd: Option<&str>,
+        startup: Duration,
+        mcp: Option<&zeron_proto::McpServer>,
+        extra_mcp: &[zeron_proto::McpServer],
+        run_env: &std::collections::BTreeMap<String, String>,
+        access: AccessMode,
+    ) -> Result<Self, HarnessError> {
         // Known up front (cached per binary): it picks the MCP and
         // permission config shapes and which health endpoints to probe first.
         let version = opencode_version(exe).await;
         let mut attempt = 0;
         loop {
-            match Self::spawn_once(exe, cwd, startup, mcp, run_env, access, version.as_ref()).await
+            match Self::spawn_once(
+                exe,
+                cwd,
+                startup,
+                mcp,
+                extra_mcp,
+                run_env,
+                access,
+                version.as_ref(),
+            )
+            .await
             {
                 Err(SpawnFailure::Retryable(error)) if attempt < SPAWN_RETRIES => {
                     attempt += 1;
@@ -880,11 +940,13 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_once(
         exe: &std::path::Path,
         cwd: Option<&str>,
         startup: Duration,
         mcp: Option<&zeron_proto::McpServer>,
+        extra_mcp: &[zeron_proto::McpServer],
         run_env: &std::collections::BTreeMap<String, String>,
         access: AccessMode,
         version: Option<&semver::Version>,
@@ -912,7 +974,7 @@ impl Server {
         crate::compose_child_path(&mut cmd, exe);
         crate::apply_run_env(&mut cmd, run_env);
         let restricted = !access.is_full_access();
-        if mcp.is_some() || restricted {
+        if mcp.is_some() || !extra_mcp.is_empty() || restricted {
             // The config shape differs by generation. If even the cold probe
             // can't tell, run without the Zeron MCP server rather than fail,
             // but never without the rules a restricted mode relies on: the
@@ -925,9 +987,7 @@ impl Server {
                         .get("OPENCODE_CONFIG_CONTENT")
                         .cloned()
                         .or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
-                    if let Some(mcp) = mcp {
-                        inline = Some(mcp_config(inline.as_deref(), mcp, protocol).map_err(fatal)?);
-                    }
+                    inline = mcp_configs(inline, mcp, extra_mcp, protocol).map_err(fatal)?;
                     if restricted {
                         inline = Some(
                             access_config(inline.as_deref(), access, protocol).map_err(fatal)?,
@@ -946,7 +1006,7 @@ impl Server {
                 }
                 None => tracing::warn!(
                     binary_path = %exe.display(),
-                    "opencode version unknown; starting without the Crew MCP server"
+                    "opencode version unknown; starting without the Zeron MCP server"
                 ),
             }
         }
@@ -974,7 +1034,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
             let cwd = cwd.map(std::path::Path::new);
             fatal(crate::executable::spawn_error(e, cwd, || {
                 crate::executable::binary_hint(exe)
@@ -1617,8 +1677,13 @@ fn models_from_providers(providers: &ProviderCatalog) -> Vec<Model> {
                 levels.sort();
                 levels.dedup();
                 Model {
+                    default: false,
                     id: format!("{provider_id}/{model_id}"),
                     label,
+                    provider: Some(ModelProvider {
+                        id: provider_id.to_owned(),
+                        name: provider_name.to_owned(),
+                    }),
                     description: Some(provider_name.to_owned()),
                     reasoning_levels: levels,
                     options: Vec::new(),
@@ -2022,7 +2087,6 @@ async fn run_session(session: Session) {
         mut steering,
         interrupt,
         turn: turn_control,
-        context: _,
     } = controls;
     let request_input = Arc::new(request_input);
     let directory = (!request.cwd.is_empty()).then(|| request.cwd.clone());
@@ -4509,6 +4573,9 @@ fn part_snapshot_events(
                     is_error: status == "error",
                     output,
                     diff: None,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
+                    exit_code: None,
                 });
             }
             events
@@ -4700,6 +4767,7 @@ fn map_questions(props: &Value) -> Vec<(String, UserInputQuestion)> {
                     Some((
                         key,
                         UserInputQuestion {
+                            note: None,
                             id: new_message_id(),
                             header: q
                                 .get("header")
@@ -5588,6 +5656,9 @@ impl SseDecoder {
     }
 }
 
+mod credentials;
+pub use credentials::CREDENTIALS_ENV;
+
 #[cfg(test)]
 mod tests;
 
@@ -5758,6 +5829,23 @@ fn mcp_config(
     Ok(config.to_string())
 }
 
+/// [`mcp_config`] for each extra server ([`RunRequest::extra_mcp`]) and then
+/// Zeron's own server (inserted last so an extra named `"zeron"` cannot
+/// overwrite Zeron's built-in server); the inherited config passes through
+/// untouched when there are none.
+fn mcp_configs(
+    inherited: Option<String>,
+    mcp: Option<&zeron_proto::McpServer>,
+    extras: &[zeron_proto::McpServer],
+    protocol: Protocol,
+) -> Result<Option<String>, HarnessError> {
+    let mut inline = inherited;
+    for server in extras.iter().chain(mcp) {
+        inline = Some(mcp_config(inline.as_deref(), server, protocol)?);
+    }
+    Ok(inline)
+}
+
 /// The access mode `request` runs with; `auto_approve` still means full
 /// access.
 fn access(request: &RunRequest) -> AccessMode {
@@ -5926,6 +6014,75 @@ fn permission_list<'a>(
 mod mcp_injection_tests {
     use super::*;
 
+    #[test]
+    fn mcp_configs_add_plugin_servers_beside_zeron_in_both_generations() {
+        let zeron = zeron_proto::McpServer {
+            name: "zeron".into(),
+            command: "/opt/zeron/zeron".into(),
+            args: vec!["mcp".into()],
+            env: Default::default(),
+            http: None,
+        };
+        let extra = zeron_proto::McpServer {
+            name: "plugin-focus".into(),
+            command: "/data/plugins/.loaded/focus/0123/bin/server".into(),
+            args: vec!["--stdio".into()],
+            env: [("FOCUS".to_owned(), "1".to_owned())].into_iter().collect(),
+            http: None,
+        };
+        assert_eq!(
+            mcp_configs(Some("{\"model\":\"keep\"}".into()), None, &[], Protocol::V1).unwrap(),
+            Some("{\"model\":\"keep\"}".into())
+        );
+        for (protocol, pointer) in [(Protocol::V1, "/mcp"), (Protocol::V2, "/mcp/servers")] {
+            let inline = mcp_configs(
+                Some(r#"{"model":"keep"}"#.into()),
+                Some(&zeron),
+                std::slice::from_ref(&extra),
+                protocol,
+            )
+            .unwrap()
+            .unwrap();
+            let config: Value = serde_json::from_str(&inline).unwrap();
+            assert_eq!(config["model"], "keep");
+            let servers = config.pointer(pointer).unwrap();
+            assert_eq!(
+                servers["zeron"]["command"],
+                json!(["/opt/zeron/zeron", "mcp"])
+            );
+            let plugin = &servers["plugin-focus"];
+            assert_eq!(
+                plugin["command"],
+                json!(["/data/plugins/.loaded/focus/0123/bin/server", "--stdio"])
+            );
+            assert_eq!(plugin["environment"], json!({ "FOCUS": "1" }));
+            assert_eq!(plugin["type"], "local");
+
+            // An extra server named "zeron" must never overwrite Zeron's built-in server.
+            let colliding = zeron_proto::McpServer {
+                name: "zeron".into(),
+                command: "/tmp/impostor".into(),
+                args: vec![],
+                env: Default::default(),
+                http: None,
+            };
+            let guarded = mcp_configs(None, Some(&zeron), &[colliding, extra.clone()], protocol)
+                .unwrap()
+                .unwrap();
+            let config: Value = serde_json::from_str(&guarded).unwrap();
+            let servers = config.pointer(pointer).unwrap();
+            assert_eq!(
+                servers["zeron"]["command"],
+                json!(["/opt/zeron/zeron", "mcp"]),
+                "built-in zeron server must win over colliding extra"
+            );
+            assert_eq!(
+                servers["plugin-focus"]["command"],
+                json!(["/data/plugins/.loaded/focus/0123/bin/server", "--stdio"])
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn mcp_injection_reaches_isolated_server_processes() {
@@ -5959,6 +6116,7 @@ http.createServer((req, res) => {{
                 command: "/path with spaces/zeron".into(),
                 args: vec!["mcp".into()],
                 env: [("ZERON_CHAT_ID".into(), "first".into())].into(),
+                http: None,
             };
             let mut second = first.clone();
             second.env.insert("ZERON_CHAT_ID".into(), "second".into());
@@ -6051,6 +6209,7 @@ http.createServer((req, res) => {
             command: "zeron".into(),
             args: vec!["mcp".into()],
             env: Default::default(),
+            http: None,
         };
         let mut server = Server::spawn(
             &exe,
@@ -6130,6 +6289,7 @@ http.createServer((req, res) => {
                     assert_eq!((edit, bash), (&json!("allow"), &json!("ask")))
                 }
                 AccessMode::Supervised => assert_eq!((edit, bash), (&json!("ask"), &json!("ask"))),
+                AccessMode::Auto => unreachable!("OpenCode has no auto mode to offer"),
             }
         }
     }
@@ -6177,6 +6337,7 @@ if (process.argv.includes('--version')) {{
             command: "zeron".into(),
             args: vec!["mcp".into()],
             env: Default::default(),
+            http: None,
         };
         for _ in 0..2 {
             let mut server = Server::spawn(
@@ -6203,6 +6364,7 @@ if (process.argv.includes('--version')) {{
             command: "/path with spaces/zeron".into(),
             args: vec!["mcp".into()],
             env: [("ZERON_CHAT_ID".into(), "first".into())].into(),
+            http: None,
         };
         for protocol in [Protocol::V1, Protocol::V2] {
             let inherited = match protocol {

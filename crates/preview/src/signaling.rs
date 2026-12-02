@@ -7,14 +7,13 @@ use crate::{
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tokio_util::sync::CancellationToken;
-use zeron_proto::{AccessToken, PreviewService};
+use zeron_proto::PreviewService;
 #[async_trait::async_trait]
 pub trait TokenSource: Send + Sync {
-    async fn token(&self) -> anyhow::Result<AccessToken>;
-    fn invalidate(&self, generation: u64);
+    async fn token(&self) -> anyhow::Result<String>;
 }
 pub struct Config {
     pub edge_url: String,
@@ -79,6 +78,29 @@ pub async fn run_with_wake(
     .await
 }
 
+/// [`run_with_wake`] for a phone that lets go of its socket while nobody's using it.
+pub async fn run_unless_resting(
+    config: Config,
+    catalog: Catalog,
+    peers: Peers,
+    outgoing: mpsc::Receiver<OutgoingSignal>,
+    stop: CancellationToken,
+    wake: Arc<Notify>,
+    resting: watch::Receiver<bool>,
+) {
+    run_signing_in_unless_resting(
+        config,
+        catalog,
+        peers,
+        outgoing,
+        stop,
+        wake,
+        Arc::new(|| false),
+        resting,
+    )
+    .await
+}
+
 /// Whether this device is in the middle of a provider sign-in whose
 /// callback rides the direct connection.
 pub type SigningIn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -91,12 +113,39 @@ pub async fn run_signing_in(
     config: Config,
     catalog: Catalog,
     peers: Peers,
-    mut outgoing: mpsc::Receiver<OutgoingSignal>,
+    outgoing: mpsc::Receiver<OutgoingSignal>,
     stop: CancellationToken,
     wake: Arc<Notify>,
     signing_in: SigningIn,
 ) {
+    let (_awake, resting) = watch::channel(false);
+    run_signing_in_unless_resting(config, catalog, peers, outgoing, stop, wake, signing_in, resting).await
+}
+
+/// Resolves once `resting` reads `state`. False: its sender is gone.
+async fn resting_is(resting: &mut watch::Receiver<bool>, state: bool) -> bool {
+    resting.wait_for(|rest| *rest == state).await.is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_signing_in_unless_resting(
+    config: Config,
+    catalog: Catalog,
+    peers: Peers,
+    mut outgoing: mpsc::Receiver<OutgoingSignal>,
+    stop: CancellationToken,
+    wake: Arc<Notify>,
+    signing_in: SigningIn,
+    mut resting: watch::Receiver<bool>,
+) {
     loop {
+        if *resting.borrow() {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = resting_is(&mut resting, false) => {}
+            }
+            continue;
+        }
         let connected = connect(
             &config,
             &catalog,
@@ -105,20 +154,43 @@ pub async fn run_signing_in(
             &wake,
             signing_in(),
         );
-        tokio::select! { _ = stop.cancelled() => break, result = connected => {
-            if let Err(error) = result { tracing::debug!(%error, "preview coordinator disconnected"); }
-        } }
+        let mut rest = resting.clone();
+        let refused = tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = resting_is(&mut rest, true) => false,
+            result = connected => {
+                let refused = result.as_ref().is_err_and(credentials_refused);
+                if let Err(error) = result { tracing::debug!(%error, "preview coordinator disconnected"); }
+                refused
+            }
+        };
         catalog.clear_remote();
-        peers.clear().await;
+        // Open connections were admitted by credentials that may have ended since, and
+        // one kept at rest would keep the radio up.
+        if refused || *resting.borrow() || config.tokens.token().await.is_err() {
+            peers.clear().await;
+        } else {
+            peers.clear_unopened().await;
+        }
         while outgoing.try_recv().is_ok() {} // signaling from the old lease is stale
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
             _ = wake.notified() => {}
+            _ = resting_is(&mut resting, true) => {}
         }
     }
     catalog.clear_remote();
     peers.clear().await;
+}
+
+/// The coordinator turned these credentials away, as opposed to a socket that ended.
+fn credentials_refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+        Some(tokio_tungstenite::tungstenite::Error::Http(response))
+            if matches!(response.status().as_u16(), 401 | 403)
+    )
 }
 
 fn coordinator_url(
@@ -155,21 +227,15 @@ async fn connect(
     let mut request = url.as_str().into_client_request()?;
     request
         .headers_mut()
-        .insert("authorization", format!("Bearer {}", token.value).parse()?);
+        .insert("authorization", format!("Bearer {token}").parse()?);
     let mut websocket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     websocket_config.max_message_size = Some(1024 * 1024);
     websocket_config.max_frame_size = Some(1024 * 1024);
-    let handshake = tokio::time::timeout(
+    let (socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
         tokio_tungstenite::connect_async_with_config(request, Some(websocket_config), false),
     )
-    .await?;
-    if let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = &handshake
-        && response.status() == 401
-    {
-        config.tokens.invalidate(token.generation);
-    }
-    let (socket, _) = handshake?;
+    .await??;
     let (mut write, mut read) = socket.split();
     let mut changes = catalog.subscribe();
     let mut advertised = catalog.local_services();
@@ -178,7 +244,7 @@ async fn connect(
             serde_json::json!({"type":"catalog", "services":advertised}).to_string(),
         ))
         .await?;
-    let mut ping = tokio::time::interval(Duration::from_secs(10));
+    let mut ping = beat_interval(Duration::from_secs(10));
     let mut last_message = tokio::time::Instant::now();
     // A woken socket's probe: it must hear something by this deadline.
     let mut probe: Option<tokio::time::Instant> = None;
@@ -215,7 +281,7 @@ async fn connect(
                         anyhow::ensure!(text.len() <= 1024*1024, "oversized preview coordinator message");
                         match serde_json::from_str::<Incoming>(&text)? {
                             Incoming::Catalog { device, services } => catalog.set_remote(&device, services)?,
-                            Incoming::Gone { device } => { catalog.remove_remote(&device); peers.remove(&device).await; }
+                            Incoming::Gone { device } => { catalog.remove_remote(&device); peers.gone(&device).await; }
                             Incoming::Signal { from, signal } => {
                                 anyhow::ensure!(negotiations.len() < 16, "too many concurrent preview negotiations");
                                 let peers = peers.clone();
@@ -224,12 +290,7 @@ async fn connect(
                         }
                     }
                     Message::Ping(bytes) => write.send(Message::Pong(bytes)).await?,
-                    Message::Close(frame) => {
-                        if frame.is_some_and(|frame| u16::from(frame.code) == 4401) {
-                            config.tokens.invalidate(token.generation);
-                        }
-                        anyhow::bail!("preview coordinator closed");
-                    }
+                    Message::Close(_) => anyhow::bail!("preview coordinator closed"),
                     Message::Binary(_) => anyhow::bail!("application traffic is not allowed on preview signaling"),
                     _ => {}
                 }
@@ -241,153 +302,28 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mux::{BoxIo, Connector};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::{io::AsyncReadExt, net::TcpListener};
-    use tokio_tungstenite::tungstenite::{
-        handshake::server::{Request, Response},
-        protocol::{CloseFrame, frame::coding::CloseCode},
-    };
-
-    struct Tokens {
-        generation: AtomicU64,
-        invalidated: AtomicU64,
-    }
-
-    #[async_trait::async_trait]
-    impl TokenSource for Tokens {
-        async fn token(&self) -> anyhow::Result<AccessToken> {
-            let generation = self.generation.load(Ordering::SeqCst);
-            Ok(AccessToken { value: format!("lease-{generation}"), generation })
-        }
-
-        fn invalidate(&self, generation: u64) {
-            assert_eq!(self.invalidated.swap(generation, Ordering::SeqCst), 0);
-            let _ = self.generation.compare_exchange(
-                generation, generation + 1, Ordering::SeqCst, Ordering::SeqCst,
-            );
-        }
-    }
-
-    struct NoServices;
-
-    #[async_trait::async_trait]
-    impl Connector for NoServices {
-        async fn connect(&self, _: &str) -> anyhow::Result<BoxIo> {
-            panic!("signaling must not open application traffic");
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Outcome {
-        Http(u16),
-        Close(u16),
-        Timeout,
-    }
-
-    #[tokio::test]
-    async fn only_explicit_auth_rejections_invalidate_the_dialed_generation() {
-        for outcome in [
-            Outcome::Http(401),
-            Outcome::Http(403),
-            Outcome::Http(429),
-            Outcome::Http(503),
-            Outcome::Close(4401),
-            Outcome::Close(4403),
-            Outcome::Close(1013),
-            Outcome::Close(1000),
-            Outcome::Timeout,
-        ] {
-            let tokens = Arc::new(Tokens {
-                generation: AtomicU64::new(7),
-                invalidated: AtomicU64::new(0),
-            });
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server_tokens = tokens.clone();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                if matches!(outcome, Outcome::Timeout) {
-                    let mut headers = Vec::new();
-                    while !headers.ends_with(b"\r\n\r\n") {
-                        headers.push(socket.read_u8().await.unwrap());
-                    }
-                    assert!(String::from_utf8(headers).unwrap().to_lowercase()
-                        .contains("authorization: bearer lease-7\r\n"));
-                    server_tokens.generation.store(8, Ordering::SeqCst);
-                    // Keep the handshake unanswered until the client times out.
-                    socket.read_to_end(&mut Vec::new()).await.unwrap();
-                    return;
-                }
-                let handshake = tokio_tungstenite::accept_hdr_async(
-                    socket,
-                    move |request: &Request, response: Response| {
-                        assert_eq!(request.headers()["authorization"], "Bearer lease-7");
-                        // Simulate another transport refreshing before this response.
-                        server_tokens.generation.store(8, Ordering::SeqCst);
-                        if let Outcome::Http(status) = outcome {
-                            let mut rejection = response.map(|_| Some(String::new()));
-                            *rejection.status_mut() = status.try_into().unwrap();
-                            return Err(rejection);
-                        }
-                        Ok(response)
-                    },
-                ).await;
-                if let Outcome::Close(code) = outcome {
-                    let mut socket = handshake.unwrap();
-                    assert!(socket.next().await.unwrap().unwrap().is_text());
-                    socket.send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::from(code),
-                        reason: "test outcome".into(),
-                    }))).await.unwrap();
-                    // Leave the TCP connection open until the client reads the close.
-                    while let Some(Ok(message)) = socket.next().await {
-                        if message.is_close() { break; }
-                    }
-                } else {
-                    assert!(handshake.is_err());
-                }
-            });
-            let temp = tempfile::tempdir().unwrap();
-            let catalog = Catalog::open(
-                temp.path().join("catalog.json"), "device".into(), "Device".into(),
-            ).unwrap();
-            let stop = CancellationToken::new();
-            let (peers, mut outgoing) = Peers::new(
-                "device".into(), Arc::new(NoServices), stop.clone(),
-            );
-            let config = Config {
-                edge_url: format!("http://{address}"),
-                org_id: "org".into(),
-                tokens: tokens.clone(),
-            };
-            let error = tokio::time::timeout(
-                Duration::from_secs(15),
-                connect(&config, &catalog, &peers, &mut outgoing, &Notify::new(), false),
-            ).await.expect("signaling did not finish").unwrap_err();
-            if matches!(outcome, Outcome::Timeout) {
-                assert!(error.downcast_ref::<tokio::time::error::Elapsed>().is_some());
-            }
-            server.await.unwrap();
-            let expected = if matches!(outcome, Outcome::Http(401) | Outcome::Close(4401)) {
-                7
-            } else {
-                0
-            };
-            assert_eq!(tokens.invalidated.load(Ordering::SeqCst), expected, "{outcome:?}");
-            assert_eq!(tokens.generation.load(Ordering::SeqCst), 8, "{outcome:?}");
-            stop.cancel();
-        }
-    }
 
     struct NoToken;
     #[async_trait::async_trait]
     impl TokenSource for NoToken {
-        async fn token(&self) -> anyhow::Result<AccessToken> {
+        async fn token(&self) -> anyhow::Result<String> {
             anyhow::bail!("unused")
         }
+    }
 
-        fn invalidate(&self, _: u64) {}
+    #[test]
+    fn only_a_refusal_counts_as_losing_credentials() {
+        use tokio_tungstenite::tungstenite::{Error, http::Response};
+        let refusal = |status: u16| {
+            anyhow::Error::from(Error::Http(
+                Response::builder().status(status).body(None).unwrap(),
+            ))
+        };
+        assert!(credentials_refused(&refusal(401)));
+        assert!(credentials_refused(&refusal(403)));
+        assert!(!credentials_refused(&refusal(429)), "the device limit");
+        assert!(!credentials_refused(&refusal(503)));
+        assert!(!credentials_refused(&anyhow::anyhow!("preview coordinator closed")));
     }
 
     #[test]
@@ -406,4 +342,21 @@ mod tests {
             "wss://edge.example/preview/org/ws?device=laptop&signIn=1"
         );
     }
+}
+
+/// `zeron_sync::wake::beat_interval`, which this crate doesn't link: ticks on
+/// whole multiples of `period` of wall-clock time, so this ping wakes the
+/// engine at the same instants as its other sockets' pings. The first tick is
+/// the next such instant, not at once (the socket was just proven by its
+/// opening catalog frame).
+fn beat_interval(period: Duration) -> tokio::time::Interval {
+    let period_ns = period.as_nanos().max(1);
+    let wall_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    let wait = Duration::from_nanos((period_ns - wall_ns % period_ns).min(u64::MAX as u128) as u64);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + wait, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
 }

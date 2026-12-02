@@ -6,20 +6,31 @@
  * a WebRTC fast path could slot in under the same frames).
  *
  * Frame encoding (binary): uleb128 header-length ‖ UTF-8 JSON header ‖ payload.
- * Header: { s: streamId, k: kind, to?: connId, from?: connId }.
- * - client → DO: DO stamps `from = connId` and forwards to the host socket.
+ * Header: { s: streamId, k: kind, to?: connId, from?: connId, fromDevice?: id }.
+ * - client → DO: DO stamps `from = connId` and forwards to the host socket,
+ *   with `fromDevice` when the Worker verified the client's device at dial
+ *   time (device-link.ts). The DO builds that header itself: nothing a client
+ *   puts in its own header reaches the host.
  * - host → DO: must carry `to = connId`; DO strips routing keys and delivers.
  *
  * Also holds small "sidecar" JSON slots the host publishes (repos/branches
  * snapshot for instant new-chat pickers §8.1; capability metadata) so pickers
  * render last-known state while the live RPC happens at confirm time.
+ *
+ * Crew (docs/crew/zgx-thin-port.md): sockets keep the Worker's verified
+ * authority (crew/authority.ts), revalidated before each frame in and out.
+ * Every client RPC reaches the host with the relay's own `__crewAuthority`
+ * envelope (callers' copies are dropped); a session-scoped credential may send
+ * only its session's typed commands (scopedRpcAllowed), and the typed peer
+ * relay (crew/peer-route.ts) only `DeliverPeerMessage` between Crew sessions.
  */
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_PAGE } from "./device-nudges";
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
-import { AUTH_USER_HEADER, type Env } from "./env";
-import { requestAuthority, socketAuthorized, sendAuthorized, scopedRpcAllowed, stampRpcAuthority, type SocketAuthority } from "./authority";
-import { peerMessageAuthority, peerSessionDevice, type PeerAuthority } from "./peer-route";
+import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
+import { requestAuthority, socketAuthorized, sendAuthorized, scopedRpcAllowed, stampRpcAuthority, type SocketAuthority } from "./crew/authority";
+import { peerMessageAuthority, peerSessionDevice, type PeerAuthority } from "./crew/peer-route";
+import { RUNNER_DROP_PATH, admittedRunner, applyDrop, parseDrop, revoked, runnerDroppedKey, type RunnerDrop } from "./runner-revocation";
 
 export interface DeviceFrameHeader {
   /** Stream id, unique per (connId, logical stream). */
@@ -30,6 +41,9 @@ export interface DeviceFrameHeader {
   to?: string;
   /** Routing: client→host origin (stamped by the relay). */
   from?: string;
+  /** The client's verified device (stamped by the relay, never relayed from
+   * a client's frame). Absent when the dial didn't prove one. */
+  fromDevice?: string;
 }
 
 export const encodeDeviceFrame = (header: DeviceFrameHeader, payload: Uint8Array): Uint8Array => {
@@ -49,14 +63,21 @@ export const decodeDeviceFrame = (
 };
 
 interface SocketState {
+  /** Crew: the Worker's verified authority, revalidated per frame. */
   authority?: SocketAuthority;
   userId: string;
   role: "host" | "client";
   connId: string;
+  /** Clients: the device the Worker verified at dial time, if any. */
+  callerDevice?: string;
+  /** A Cloud runner's client its session's reach admitted, revocably
+   * (runner-revocation.ts). */
+  runner?: RunnerDrop;
   /** Accept time — the liveness floor until the socket's first auto-pong. */
   joinedAt?: number;
   nudgeAck?: boolean;
   nudgeInflight?: string[];
+  /** Crew: a typed peer link (crew/peer-route.ts), and the session it targets. */
   peer?: Pick<PeerAuthority, "targetSessionId" | "targetDeviceId"> & { reply: boolean };
 }
 
@@ -163,6 +184,11 @@ export class DeviceRoom implements DurableObject {
       } else {
         if (!owner || owner !== userId) return new Response("forbidden", { status: 403 });
       }
+      // Admitted before its session was isolated, arriving after: refused.
+      const runner = role === "client" ? admittedRunner(request) : undefined;
+      if (runner && revoked(runner, this.getMeta(runnerDroppedKey(runner.device)))) {
+        return new Response("forbidden", { status: 403 });
+      }
       const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
       const pair = new WebSocketPair();
       if (role === "host") {
@@ -179,17 +205,50 @@ export class DeviceRoom implements DurableObject {
       } else {
         this.ctx.acceptWebSocket(pair[1], [clientTag(connId)]);
       }
-      const state: SocketState = { userId, role, connId, authority: requestAuthority(request), joinedAt: Date.now(), nudgeAck: url.searchParams.get("nudgeAck") === "1", nudgeInflight: [] };
+      const callerDevice = role === "client" ? request.headers.get(CALLER_DEVICE_HEADER) ?? undefined : undefined;
+      const authority = requestAuthority(request);
+      const state: SocketState = {
+        userId,
+        role,
+        connId,
+        ...(authority ? { authority } : {}),
+        ...(callerDevice ? { callerDevice } : {}),
+        ...(runner ? { runner } : {}),
+        joinedAt: Date.now(),
+        nudgeAck: url.searchParams.get("nudgeAck") === "1",
+        nudgeInflight: []
+      };
+      // Crew: only crew/peer-route.ts builds these queries (the Worker's
+      // ordinary dial replaces the caller's whole query).
       if (role === "client" && ["peer", "peer-reply"].includes(url.searchParams.get("purpose") ?? "")) {
         state.peer = { targetSessionId: url.searchParams.get("peerSessionId") ?? "",
           targetDeviceId: url.searchParams.get("targetDeviceId") ?? "", reply: url.searchParams.get("purpose") === "peer-reply" };
       }
       pair[1].serializeAttachment(state);
-      if (role === "host" && state.authority?.credential === "device") {
+      if (role === "host" && authority?.credential === "device") {
+        // Crew: auto-pongs never wake this object; the alarm revalidates a
+        // sandbox host's grant while it stays connected.
         await this.ctx.storage.setAlarm(Date.now() + 15_000);
       }
       if (role === "host") this.replayNudges(pair[1]);
-      return new Response(null, { status: 101, webSocket: pair[0] });
+      // Tells the dialer its device was stamped (device-link.ts).
+      const headers = callerDevice ? { [CALLER_DEVICE_HEADER]: callerDevice } : undefined;
+      return new Response(null, { status: 101, webSocket: pair[0], headers });
+    }
+
+    // A Cloud runner isolated: close its clients its reach admitted
+    // (internal: the registry sends it; the Worker never routes here).
+    if (url.pathname === RUNNER_DROP_PATH && request.method === "POST") {
+      if (owner && owner !== userId) return new Response("forbidden", { status: 403 });
+      const drop = parseDrop(await request.json().catch(() => null));
+      if (!drop) return json({ error: "bad_request" }, 400);
+      const closed = applyDrop(
+        drop,
+        { get: (key) => this.getMeta(key), set: (key, value) => this.setMeta(key, value) },
+        this.ctx.getWebSockets(),
+        (socket) => (socket.deserializeAttachment() as SocketState | null)?.runner
+      );
+      return json({ closed });
     }
 
     // Sidecar slots (host-published JSON, e.g. repos snapshot §8.1).
@@ -218,6 +277,16 @@ export class DeviceRoom implements DurableObject {
       });
     }
 
+    // Internal only (CloudAccount; index.ts forwards just /ws, /sidecar,
+    // /status and /nudge): a Cloud session device belongs to its user from
+    // the moment the edge mints it, so a send made while its machine is
+    // still booting queues here instead of 404ing on an unclaimed room.
+    if (url.pathname === "/claim" && request.method === "POST") {
+      if (!owner) this.setMeta("owner", userId);
+      else if (owner !== userId) return json({ error: "forbidden" }, 403);
+      return json({ ok: true });
+    }
+
     // Durable command nudge (§7). Any authenticated device of the owner may
     // nudge; the payload is only a chat id — the host validates against its
     // own doc before executing anything.
@@ -241,6 +310,7 @@ export class DeviceRoom implements DurableObject {
     const inflight = new Set(state.nudgeInflight ?? []);
     let sent = 0;
     for (const row of pendingNudges(this.ctx.storage.sql)) {
+      // Crew: a session-scoped host hears only its own session's nudges.
       if (state.authority?.sessionId && row.chat_id !== state.authority.sessionId) continue;
       if (state.nudgeAck && inflight.has(row.token)) continue;
       if (state.nudgeAck ? inflight.size >= NUDGE_PAGE : sent >= NUDGE_PAGE) break;
@@ -256,13 +326,12 @@ export class DeviceRoom implements DurableObject {
     if (sent || inflight.size) this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + 5000));
   }
 
-
   async alarm(): Promise<void> {
     const host = this.liveHost();
     if (!host) return; // Next join replays durable receipts.
     const state = host.deserializeAttachment() as SocketState;
     if (state.authority?.credential === "device") {
-      // Auto-pongs do not wake this object; renew only while the bound host is live.
+      // Crew: auto-pongs do not wake this object; renew only while the bound host is live.
       await this.ctx.storage.setAlarm(Date.now() + 15_000);
       if (!(await socketAuthorized(this.env, host))) return;
     }
@@ -286,6 +355,8 @@ export class DeviceRoom implements DurableObject {
       // Upstream probes the complete host path before admitting an RPC link.
       const echo = frame.header.k === "echo" && frame.header.s === "echo" && frame.payload.length === 0;
       if (state.peer) {
+        // Crew: a typed peer link carries DeliverPeerMessage (or the dial's
+        // LocalDevice probe and echoes) between two live Crew sessions only.
         try {
           const authority = state.authority;
           const value = frame.header.k === "rpc" ? JSON.parse(new TextDecoder().decode(frame.payload)) : undefined;
@@ -320,6 +391,7 @@ export class DeviceRoom implements DurableObject {
         }
         return;
       }
+      // Crew: RPC, terminal and empty echo frames only, within the caller's scope.
       if ((!echo && !["rpc", "term"].includes(frame.header.k)) ||
           !scopedRpcAllowed(frame.header.k, frame.payload, state.authority)) {
         this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
@@ -332,6 +404,7 @@ export class DeviceRoom implements DurableObject {
         this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("host_offline"));
         return;
       }
+      // Crew: a session-scoped host takes only its session's typed commands.
       const hostState = host.deserializeAttachment() as SocketState;
       if (!scopedRpcAllowed(frame.header.k, frame.payload, hostState.authority)) {
         this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
@@ -345,7 +418,11 @@ export class DeviceRoom implements DurableObject {
         }
         frame.payload = payload;
       }
-      this.deliver(host, { s: frame.header.s, k: frame.header.k, from: state.connId }, frame.payload);
+      this.deliver(
+        host,
+        { s: frame.header.s, k: frame.header.k, from: state.connId, ...(state.callerDevice ? { fromDevice: state.callerDevice } : {}) },
+        frame.payload
+      );
       return;
     }
     if (frame.header.k === NUDGE_ACK_KIND && state.nudgeAck) {
@@ -399,6 +476,7 @@ export class DeviceRoom implements DurableObject {
     this.webSocketClose(ws);
   }
 
+  /** Every frame out goes past its socket's authority (crew/authority.ts). */
   private deliver(ws: WebSocket, header: DeviceFrameHeader, payload: Uint8Array): void {
     try {
       sendAuthorized(this.env, this.ctx, ws, encodeDeviceFrame(header, payload));

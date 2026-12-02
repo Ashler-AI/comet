@@ -10,16 +10,10 @@
 //!    replica, nudges A's device room, A's host executor drains and runs it;
 //! 5. waits on **B** until the assistant entry lands `complete` with the mock
 //!    transcript (A → edge → B), and the session-status row round-trips.
-//! 6. stages a deterministic 5,357,034-byte file on B, queues its pending ref,
-//!    waits for A's mock completion, then verifies A's bytes and SHA-256 by RPC.
 //!
 //! Prints `PASS`/`FAIL` lines; exits nonzero on failure.
 
 use std::time::{Duration, Instant};
-
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use sha2::{Digest, Sha256};
 
 use zeron_rpc::{RpcClient, connect_ipc, methods};
 
@@ -111,162 +105,279 @@ fn apply_transcript_item(
     zeron_doc::apply_transcript_frame(current, frame).map_err(|err| err.to_string())
 }
 
-async fn attachment_smoke(
+/// The chat's row on `client` reaching `generation`.
+async fn wait_for_generation(client: &RpcClient, chat_id: &str, generation: u64, label: &str) {
+    wait_stream(client, methods::WATCH_CHATS, serde_json::json!({}), label, |item| {
+        item.as_array()?.iter().find(|chat| {
+            chat.get("id").and_then(|v| v.as_str()) == Some(chat_id)
+                && chat.get("roomGen").and_then(|v| v.as_u64()) == Some(generation)
+        })?;
+        Some(())
+    })
+    .await;
+}
+
+async fn queue_run(client: &RpcClient, chat_id: &str, prompt: &str) {
+    client
+        .call(
+            methods::QUEUE_COMMAND,
+            serde_json::json!({
+                "chatId": chat_id,
+                "command": {
+                    "kind": "run",
+                    "messageId": uuid::Uuid::new_v4().to_string(),
+                    "request": {
+                        "prompt": prompt,
+                        "model": null,
+                        "reasoning": null,
+                        "cwd": "/tmp",
+                        "sandbox": "workspace-write",
+                        "autoApprove": true,
+                        "resume": null,
+                    },
+                },
+            }),
+        )
+        .await
+        .unwrap_or_else(|err| fail(&format!("QueueCommand: {err}")));
+}
+
+/// `client`'s transcript reaching `count` finished assistant entries.
+async fn wait_for_replies(client: &RpcClient, chat_id: &str, count: usize, label: &str) {
+    let mut transcript = Vec::new();
+    wait_stream(
+        client,
+        methods::WATCH_DOC_MESSAGES,
+        serde_json::json!({ "chatId": chat_id }),
+        label,
+        |item| {
+            apply_transcript_item(&mut transcript, item)
+                .unwrap_or_else(|err| fail(&format!("{label}: {err}")));
+            let done = transcript
+                .iter()
+                .filter(|entry| {
+                    entry.role == zeron_doc::MessageRole::Assistant
+                        && entry.status == Some(zeron_doc::MessageStatus::Complete)
+                })
+                .count();
+            (done >= count).then_some(())
+        },
+    )
+    .await;
+}
+
+fn room_stats(chat_id: &str) -> serde_json::Value {
+    let edge = std::env::var("ZERON_E2E_EDGE_URL").unwrap_or_else(|_| fail("ZERON_E2E_EDGE_URL unset"));
+    let token = std::env::var("ZERON_E2E_TOKEN").unwrap_or_else(|_| fail("ZERON_E2E_TOKEN unset"));
+    let output = std::process::Command::new("curl")
+        .args(["-sf", "-m", "5", "-H", &format!("authorization: Bearer {token}")])
+        .arg(format!("{edge}/chat2/{chat_id}/stats"))
+        .output()
+        .unwrap_or_else(|err| fail(&format!("curl: {err}")));
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| fail(&format!("stats: {err}")))
+}
+
+/// Relay layer on in both engines (docs/design/relay-layer.md): the chat moves to
+/// generation 3, a turn stores nothing, and, with `ZERON_E2E_RESTART_B` set, device B
+/// coming back on a build without the layer gets everything it missed: the chat stays
+/// on 3 and the host stores for B only while it's here.
+async fn relay_layer(
     a: &RpcClient,
     b: &RpcClient,
     chat_id: &str,
-    a_dev: &str,
-    transcript: &mut Vec<zeron_doc::SessionMessageEntry>,
+    b_port: u16,
+    b_dir: Option<&std::path::Path>,
 ) {
-    let payload: Vec<u8> = (0..5_357_034u32)
-        .map(|i| (i.wrapping_mul(31) % 251) as u8)
-        .collect();
-    let expected_sha = format!("{:x}", Sha256::digest(&payload));
-    let upload_id = uuid::Uuid::new_v4().to_string();
-    let file_name = "queued-throughput.bin";
-    let pending_ref = format!("pending://{upload_id}/{file_name}");
-    let mut staged_chunks = 0;
-    for (seq, bytes) in payload.chunks(510_000).enumerate() {
-        b.call(
-            methods::UPLOAD_CHUNK,
-            serde_json::json!({ "uploadId": upload_id, "seq": seq, "data": BASE64.encode(bytes) }),
+    wait_for_generation(b, chat_id, 3, "chat on generation 3").await;
+    pass("host moved the chat to generation 3; B sees it");
+    // Long enough for both engines' next refresh to act on it.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+
+    let before = room_stats(chat_id);
+    queue_run(b, chat_id, "a turn with nothing stored").await;
+    wait_for_replies(b, chat_id, 2, "second reply on B").await;
+    pass("a turn on generation 3 reached B");
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    let after = loop {
+        let stats = room_stats(chat_id);
+        if stats["relayQueue"] == 0 {
+            break stats;
+        }
+        if Instant::now() > deadline {
+            fail(&format!("the queue never emptied: {stats}"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    if after["headSeq"] != before["headSeq"] || after["checkpointSeq"] != before["checkpointSeq"] {
+        fail(&format!("a generation 3 turn stored rows: before {before}, after {after}"));
+    }
+    pass("the turn stored no rows, and its queued command left the room");
+
+    let Ok(restart) = std::env::var("ZERON_E2E_RESTART_B") else {
+        return;
+    };
+    let stop = std::process::Command::new("bash").arg(&restart).arg("stop").status();
+    if !stop.is_ok_and(|status| status.success()) {
+        fail("couldn't stop B");
+    }
+    queue_run(a, chat_id, "only ever relayed; B is away").await;
+    wait_for_replies(a, chat_id, 3, "third reply on A").await;
+    pass("a turn ran on A while B was away");
+    let start = std::process::Command::new("bash").arg(&restart).arg("start-old").status();
+    if !start.is_ok_and(|status| status.success()) {
+        fail("couldn't restart B");
+    }
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    let old_b = loop {
+        match connect_ipc(b_port, b_dir).await {
+            Ok(client) => break client,
+            Err(_) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+            Err(err) => fail(&format!("reconnecting to B: {err}")),
+        }
+    };
+    wait_for_replies(&old_b, chat_id, 3, "B, without the layer, catching up").await;
+    pass("B came back without the layer and got the relayed turn");
+    if chat_generation(a, chat_id).await != Some(3) {
+        fail("an old client on the account moved the chat off generation 3");
+    }
+    pass("the chat stays on generation 3 with an old client here");
+    let while_here = room_stats(chat_id);
+    queue_run(&old_b, chat_id, "from the old client").await;
+    wait_for_replies(&old_b, chat_id, 4, "fourth reply on B").await;
+    pass("B, without the layer, can still send and follow a turn");
+    wait_for_replies(a, chat_id, 4, "fourth reply on A").await;
+    let stored = room_stats(chat_id);
+    if stored["headSeq"] == while_here["headSeq"] && stored["checkpointSeq"] == while_here["checkpointSeq"] {
+        fail(&format!("nothing was stored for the old client: {stored}"));
+    }
+    pass("the host stored for the old client while it was here");
+
+    // It leaves: once its hold is over, turns store nothing again.
+    drop(old_b);
+    let stop = std::process::Command::new("bash").arg(&restart).arg("stop").status();
+    if !stop.is_ok_and(|status| status.success()) {
+        fail("couldn't stop the old B");
+    }
+    let settle: u64 = std::env::var("ZERON_E2E_OLD_GONE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    tokio::time::sleep(Duration::from_secs(settle)).await;
+    let before = room_stats(chat_id);
+    queue_run(a, chat_id, "the old client has gone").await;
+    wait_for_replies(a, chat_id, 5, "fifth reply on A").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = room_stats(chat_id);
+    if after["headSeq"] != before["headSeq"] {
+        fail(&format!("a turn stored rows after the old client left: before {before}, after {after}"));
+    }
+    if chat_generation(a, chat_id).await != Some(3) {
+        fail("the chat left generation 3");
+    }
+    pass("the old client left, and turns store nothing again");
+}
+
+/// Text a snapshot can't compress much: its size is what it says.
+fn incompressible(len: usize) -> String {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            char::from(b'a' + ((seed >> 58) as u8 % 26))
+        })
+        .collect()
+}
+
+/// The chat's row on `client`, by id.
+async fn chat_generation(client: &RpcClient, chat_id: &str) -> Option<u64> {
+    wait_stream(client, methods::WATCH_CHATS, serde_json::json!({}), "chat list", |item| {
+        let chat = item
+            .as_array()?
+            .iter()
+            .find(|chat| chat.get("id").and_then(|v| v.as_str()) == Some(chat_id))?;
+        Some(chat.get("roomGen").and_then(|v| v.as_u64()))
+    })
+    .await
+}
+
+async fn create_chat(client: &RpcClient, space_id: &str) -> String {
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    client
+        .call(
+            methods::MUTATE,
+            serde_json::json!({
+                "op": "createChat",
+                "chatId": chat_id,
+                "spaceId": space_id,
+                "config": { "harness": "mock", "model": null, "reasoning": null, "sandbox": "workspace-write" },
+            }),
         )
         .await
-        .unwrap_or_else(|err| fail(&format!("stage attachment chunk {seq} on B: {err}")));
-        staged_chunks += 1;
+        .unwrap_or_else(|err| fail(&format!("createChat: {err}")));
+    chat_id
+}
+
+/// A chat too big to relay never moves to generation 3: not after its first save,
+/// and not when its host restarts and reopens it, before any save. The engines run
+/// with a 64 KiB relay limit, so a 100 KB message makes a whale.
+async fn whale_chat(a: &RpcClient, b: &RpcClient, space_id: &str, a_port: u16, a_dir: Option<&std::path::Path>) {
+    let chat_id = create_chat(a, space_id).await;
+    queue_run(a, &chat_id, &incompressible(100_000)).await;
+    wait_for_replies(b, &chat_id, 1, "whale reply on B").await;
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    if chat_generation(a, &chat_id).await != Some(2) {
+        fail("a chat over the relay limit moved to generation 3");
     }
-    let committed = b.call(
-        methods::UPLOAD_COMMIT,
-        serde_json::json!({ "uploadId": upload_id, "fileName": file_name }),
-    )
-    .await
-    .unwrap_or_else(|err| fail(&format!("commit local attachment on B: {err}")));
-    let local_path = committed["path"].as_str()
-        .unwrap_or_else(|| fail("B UploadCommit reply missing path"));
-    pass(&format!("staged {} bytes on B ({staged_chunks} acknowledged local chunks)", payload.len()));
-
-    // Snapshots may coalesce and acknowledgements may arrive out of order.
-    // Log observed bytes without inferring chunk geometry or a throughput bound.
-    let mut progress = b.subscribe_scoped(methods::WATCH_TRANSFERS, serde_json::json!({}))
-        .await
-        .unwrap_or_else(|err| fail(&format!("WatchTransfers on B: {err}")));
-    let watched_id = upload_id.clone();
-    let progress_task = tokio::spawn(async move {
-        while let Some(item) = progress.recv().await {
-            let transfers: Vec<zeron_proto::TransferProgress> = serde_json::from_value(item)
-                .unwrap_or_else(|err| fail(&format!("decode WatchTransfers: {err}")));
-            for transfer in transfers.iter().filter(|t| t.upload_id == watched_id) {
-                println!("INFO: remote attachment progress observed: {}/{} bytes acknowledged", transfer.done, transfer.total);
-            }
+    pass("a chat over the relay limit stays on stored rows");
+    let Ok(restart) = std::env::var("ZERON_E2E_RESTART_A") else {
+        return;
+    };
+    let restarted = std::process::Command::new("bash").arg(&restart).status();
+    if !restarted.is_ok_and(|status| status.success()) {
+        fail("couldn't restart A");
+    }
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    let a = loop {
+        match connect_ipc(a_port, a_dir).await {
+            Ok(client) => break client,
+            Err(_) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+            Err(err) => fail(&format!("reconnecting to A: {err}")),
         }
-    });
-    let previous_assistants: Vec<String> = transcript.iter()
-        .filter(|e| e.role == zeron_doc::MessageRole::Assistant)
-        .map(|e| e.id.clone())
-        .collect();
-    let message_id = uuid::Uuid::new_v4().to_string();
-    let started = Instant::now();
-    b.call(
-        methods::QUEUE_COMMAND,
-        serde_json::json!({
-            "chatId": chat_id,
-            "transfers": [{ "uploadId": upload_id, "fileName": file_name }],
-            "command": {
-                "kind": "run",
-                "messageId": message_id,
-                "request": {
-                    "prompt": format!("e2e smoke: queued file\n\nAttached files (local files):\n- {pending_ref}"),
-                    "attachments": [pending_ref],
-                    "model": null,
-                    "reasoning": null,
-                    "cwd": "/tmp",
-                    "sandbox": "workspace-write",
-                    "autoApprove": true,
-                    "resume": null,
-                },
-            },
-        }),
-    )
-    .await
-    .unwrap_or_else(|err| fail(&format!("QueueCommand with attachment on B: {err}")));
-    pass("attachment run queued on B with pending ref and transfers (no targetDeviceId)");
+    };
+    // Reopened, with nothing new to save: its size is known only from the load.
+    wait_for_replies(&a, &chat_id, 1, "whale on A after its restart").await;
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    if chat_generation(&a, &chat_id).await != Some(2) {
+        fail("a reopened chat over the relay limit moved to generation 3 before its first save");
+    }
+    pass("reopened, it still stays on stored rows");
+}
 
-    let remote_path = wait_stream(
+/// A message too big for a stored row is rejected, and reaches the other device
+/// through the host's checkpoint. The turns after it depend on it: the other
+/// device must take them in, not wait on history it can't get.
+async fn rejected_push(a: &RpcClient, b: &RpcClient, space_id: &str) {
+    let chat_id = create_chat(a, space_id).await;
+    queue_run(a, &chat_id, "before").await;
+    wait_for_replies(b, &chat_id, 1, "first reply on B").await;
+    queue_run(a, &chat_id, &incompressible(1_100_000)).await;
+    wait_for_replies(a, &chat_id, 2, "the oversized turn on A").await;
+    queue_run(a, &chat_id, "after").await;
+    wait_for_replies(b, &chat_id, 3, "the turns after a rejected push, on B").await;
+    let mut transcript = Vec::new();
+    let longest = wait_stream(
         b,
         methods::WATCH_DOC_MESSAGES,
         serde_json::json!({ "chatId": chat_id }),
-        "attachment run completed by A and synced to B",
+        "the oversized message on B",
         |item| {
-            apply_transcript_item(transcript, item)
-                .unwrap_or_else(|err| fail(&format!("attachment transcript: {err}")));
-            let mut completed = transcript.iter().filter(|entry| {
-                entry.role == zeron_doc::MessageRole::Assistant
-                    && entry.status == Some(zeron_doc::MessageStatus::Complete)
-                    && !previous_assistants.contains(&entry.id)
-            });
-            let assistant = completed.next()?;
-            if completed.next().is_some() {
-                fail("attachment run produced multiple completed assistant entries");
-            }
-            if assistant.device_id != a_dev {
-                fail("attachment run completed on a device other than host A");
-            }
-            let text = serde_json::to_string(assistant)
-                .unwrap_or_else(|err| fail(&format!("serialize attachment assistant: {err}")));
-            if !text.contains(MOCK_TEXT) {
-                fail("attachment run lacks the mock transcript");
-            }
-            let user = transcript.iter().find(|entry| entry.id == message_id
-                && entry.role == zeron_doc::MessageRole::User)?;
-            let path = user.parts.iter().find_map(|part| match part {
-                zeron_doc::MessagePart::Text { text, .. } => text.lines()
-                    .find_map(|line| line.strip_prefix("- ").filter(|path| path.ends_with(file_name)))
-                    .map(str::to_owned),
-                _ => None,
-            })?;
-            if path.starts_with("pending://") || path == local_path {
-                fail("attachment user entry did not resolve to host A's local file");
-            }
-            Some(path)
+            apply_transcript_item(&mut transcript, item).ok()?;
+            let longest = transcript
+                .iter()
+                .map(|entry| serde_json::to_string(entry).map_or(0, |text| text.len()))
+                .max()?;
+            (longest > 1_000_000).then_some(longest)
         },
-    ).await;
-    progress_task.abort();
-    let _ = progress_task.await;
-    pass(&format!("attachment mock run completed on A and synced to B in {:.3}s since queueing", started.elapsed().as_secs_f64()));
-
-    let mut received = Vec::with_capacity(payload.len());
-    let mut read_chunks = 0;
-    tokio::time::timeout(STEP_TIMEOUT, async {
-        loop {
-            let chunk = a.call(
-                methods::READ_ATTACHMENT_CHUNK,
-                serde_json::json!({ "path": remote_path, "offset": received.len() }),
-            ).await.unwrap_or_else(|err| fail(&format!("read committed attachment on A: {err}")));
-            let data = chunk["data"].as_str()
-                .unwrap_or_else(|| fail("ReadAttachmentChunk missing data"));
-            received.extend(BASE64.decode(data)
-                .unwrap_or_else(|err| fail(&format!("decode A attachment chunk: {err}"))));
-            read_chunks += 1;
-            if chunk["nextOffset"].as_u64() != Some(received.len() as u64)
-                || received.len() > payload.len()
-            {
-                fail("A attachment readback returned an invalid offset or excess bytes");
-            }
-            match chunk["done"].as_bool() {
-                Some(true) => break,
-                Some(false) if !data.is_empty() => {},
-                _ => fail("A attachment readback made no progress or omitted done"),
-            }
-        }
-    }).await.unwrap_or_else(|_| fail("A attachment readback timed out"));
-    if received != payload {
-        fail("A committed attachment differs byte-for-byte from the synthetic payload");
-    }
-    let received_sha = format!("{:x}", Sha256::digest(&received));
-    if received_sha != expected_sha {
-        fail("A committed attachment SHA-256 mismatch");
-    }
-    pass(&format!("A attachment byte-exact: {} bytes, SHA-256 {received_sha} ({read_chunks} RPC readback chunks)", received.len()));
+    )
+    .await;
+    pass(&format!("a rejected push reached B by checkpoint ({longest} bytes), and the turns after it too"));
 }
 
 #[tokio::main]
@@ -457,7 +568,14 @@ async fn main() {
     .await;
     pass("session status (A working -> idle) round-tripped to B");
 
-    attachment_smoke(&a, &b, &chat_id, &a_dev, &mut transcript).await;
+    if std::env::var("ZERON_E2E_RELAY").as_deref() == Ok("1") {
+        relay_layer(&a, &b, &chat_id, b_port, b_dir.as_deref()).await;
+        if std::env::var("ZERON_E2E_RESTART_B").is_err() {
+            whale_chat(&a, &b, &space_id, a_port, a_dir.as_deref()).await;
+        }
+    } else {
+        rejected_push(&a, &b, &space_id).await;
+    }
 
     println!("PASS: two-device e2e smoke complete");
 }

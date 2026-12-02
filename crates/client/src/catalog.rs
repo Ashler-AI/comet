@@ -147,6 +147,12 @@ const CODEX_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 
 /// Static fallback = the engine's `default_enabled()` pair. ACP agents
 /// appear only through a device's live catalog (opt-in per device).
+/// A device's agents, when they're known without asking it: a Cloud device's
+/// (the account's, or a session's machine) are Claude Code and Codex.
+pub fn harnesses_without_asking(device_id: &str) -> Option<Vec<HarnessInfo>> {
+    zeron_proto::is_cloud_device(device_id, "").then(fallback_harnesses)
+}
+
 pub fn fallback_harnesses() -> Vec<HarnessInfo> {
     vec![
         HarnessInfo::fallback("claude-code", "Claude Code"),
@@ -163,7 +169,6 @@ pub fn harness_label(id: &str) -> String {
         "grok" => "Grok",
         "hermes" => "Hermes",
         "pi" => "Pi",
-        "omp" => "OMP",
         "cursor" => "Cursor",
         "opencode" => "OpenCode",
         "antigravity" => "Antigravity",
@@ -185,8 +190,6 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
         )]
     };
     match harness {
-        // OMP provider-qualified choices must come from the execution host.
-        "omp" => Vec::new(),
         "grok" => vec![model(
             "grok-4.5",
             "Grok 4.5",
@@ -286,34 +289,19 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // As Codex 0.163 reports them; the GPT-6.2 rows and the two rows they
-        // supersede use the live catalog's wording (2026-11-17).
+        // As Codex 0.163 reports them.
         "codex" => vec![
-            model(
-                "gpt-6.2-sol",
-                "GPT-6.2-Sol",
-                "Fast, go-to model for coding and everyday work.",
-                CODEX_ULTRA,
-                service_tier(),
-            ),
-            model(
-                "gpt-6.2-astra",
-                "GPT-6.2-Astra",
-                "Our most capable model for complex coding and professional work.",
-                CODEX_ULTRA,
-                service_tier(),
-            ),
             model(
                 "gpt-6.1-sol",
                 "GPT-6.1-Sol",
-                "Previous generation model for coding and everyday work.",
+                "Latest workhorse model for coding and everyday work.",
                 CODEX_ULTRA,
                 service_tier(),
             ),
             model(
                 "gpt-6-astra",
                 "GPT-6-Astra",
-                "Previous generation model for complex coding and professional work.",
+                "Frontier intelligence for the most demanding work.",
                 CODEX_ULTRA,
                 service_tier(),
             ),
@@ -360,8 +348,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // claude-code (mock shares it), as Claude Code 2.1.307 reports them,
-        // with Fable 5.2 (and its fast mode) from Claude Code 2.1.321.
+        // claude-code (mock shares it), as Claude Code 2.1.307 reports them.
         _ => vec![
             model(
                 "claude-opus-5-5",
@@ -371,11 +358,11 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
             ),
             model(
-                "claude-fable-5-2",
-                "Fable 5.2",
+                "claude-fable-5-1",
+                "Fable 5.1",
                 "Most intelligent model for building agents",
                 FULL_LADDER,
-                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-sonnet-5-5",
@@ -392,16 +379,9 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
             model(
-                "claude-fable-5-1",
-                "Fable 5.1",
-                "Previous generation Fable",
-                FULL_LADDER,
-                vec![context_window("200k")],
-            ),
-            model(
                 "claude-fable-5",
                 "Fable 5",
-                "Older generation Fable",
+                "Previous generation Fable",
                 FULL_LADDER,
                 vec![context_window("200k")],
             ),
@@ -684,6 +664,14 @@ impl DiskCatalog {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_cloud_device_s_agents_are_known_without_asking_it() {
+        let ids = |d: &str| super::harnesses_without_asking(d).map(|l| l.into_iter().map(|h| h.id).collect::<Vec<_>>());
+        assert_eq!(ids("cloud-s-chat-1"), Some(vec!["claude-code".to_string(), "codex".to_string()]));
+        assert_eq!(ids("mac-123"), None);
+    }
+
     use super::*;
 
     #[test]
@@ -740,7 +728,7 @@ mod tests {
         assert_eq!(cache.harnesses("dev/mac").unwrap().len(), 2);
         assert_eq!(
             cache.models("dev/mac", "codex").unwrap()[0].id,
-            "gpt-6.2-sol"
+            "gpt-6.1-sol"
         );
         assert!(cache.models("dev/mac", "grok").is_none());
     }

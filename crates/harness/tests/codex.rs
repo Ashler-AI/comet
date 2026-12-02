@@ -93,7 +93,6 @@ async fn execution_lease_outlives_dropped_run_and_title_streams_until_child_is_r
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
-        env: Default::default(),
         mcp: None,
         prompt: prompt.into(),
         harness: None,
@@ -105,9 +104,13 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
+        env: Default::default(),
+        extra_mcp: Vec::new(),
     }
 }
 
@@ -117,22 +120,25 @@ fn controls(
 ) -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let token = CancellationToken::new();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(move |questions| {
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<UserInputAnswer> = questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: vec![answer_label.into()],
-            })
-            .collect();
-        let _ = tx.send(answers);
-        rx
-    }),
-    steering: steer_rx,
-    interrupt: token.clone(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions| {
+            let (tx, rx) = oneshot::channel();
+            let answers: Vec<UserInputAnswer> = questions
+                .iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec![answer_label.into()],
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: token.clone(),
+        turn: Default::default(),
+    };
     (controls, steer_tx, token)
 }
 
@@ -236,6 +242,9 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         is_error: true,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: Some(1),
     }));
 
     // fileChange (single add): WriteFile, refreshed at completion.
@@ -258,6 +267,9 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         is_error: false,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: None,
     }));
 
     // mcpToolCall with failed status.
@@ -274,6 +286,9 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         is_error: true,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: None,
     }));
 
     // webSearch lifecycle.
@@ -288,6 +303,9 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         is_error: false,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: None,
     }));
 
     // Completion-only todoList still opens and closes the lifecycle.
@@ -305,6 +323,9 @@ async fn happy_path_maps_deltas_items_usage_and_done() {
         is_error: false,
         output: None,
         diff: None,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
+        exit_code: None,
     }));
 
     // Streamed agentMessage must not re-emit its completed text…
@@ -542,6 +563,50 @@ async fn open_commands_report_background_work_and_killed_ones_do_not() {
     assert!(!turn.background_live(), "nothing left running");
 }
 
+/// A command that outlived its turn is listed as the person typed it, with
+/// its output; stopping it terminates its exec session.
+#[tokio::test]
+async fn a_background_command_is_listed_read_and_terminated() {
+    use zeron_harness::TurnControl;
+    let (mut controls, _steer, _token) = controls("Yes");
+    let turn = TurnControl::default();
+    controls.turn = turn.clone();
+    let mut processes = turn.watch_background_processes();
+    let mut stream = harness()
+        .run(request("scenario:background-terminate"), controls)
+        .await
+        .expect("run starts");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event.expect("event"), AgentEvent::Done { .. }) {
+                return;
+            }
+        }
+        panic!("stream ended without Done");
+    })
+    .await
+    .expect("turn ends");
+
+    let listed = processes.borrow_and_update().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, "bg");
+    assert_eq!(listed[0].command, "npm run dev");
+    assert_eq!(
+        turn.background_output("bg").expect("listed").text,
+        "ready on :3000"
+    );
+
+    assert!(turn.stop_background_process("bg"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !processes.borrow_and_update().is_empty() {
+            processes.changed().await.expect("runtime alive");
+        }
+    })
+    .await
+    .expect("the terminated command leaves the list");
+    assert!(!turn.background_live());
+}
+
 #[tokio::test]
 async fn rejected_steer_falls_back_to_a_follow_up_turn() {
     let (controls, steer, _token) = controls("Yes");
@@ -607,23 +672,26 @@ async fn approvals_round_trip_as_input_requests() {
     let _steer = steer_tx;
     let token = CancellationToken::new();
     let seen = asked.clone();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(move |questions| {
-        seen.lock().unwrap().extend(questions.iter().cloned());
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<UserInputAnswer> = questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: vec!["Yes".into()],
-            })
-            .collect();
-        let _ = tx.send(answers);
-        rx
-    }),
-    steering: steer_rx,
-    interrupt: token.clone(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions| {
+            seen.lock().unwrap().extend(questions.iter().cloned());
+            let (tx, rx) = oneshot::channel();
+            let answers: Vec<UserInputAnswer> = questions
+                .iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec!["Yes".into()],
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: token.clone(),
+        turn: Default::default(),
+    };
     let mut req = request("scenario:approve");
     req.auto_approve = false;
     req.access = AccessMode::Supervised;
@@ -886,6 +954,246 @@ async fn turn_failed_maps_to_errored_done() {
     );
 }
 
+/// A missing rollout, and an empty one (unreadable for good), both resume
+/// as a fresh thread with a plain-words notice.
+#[tokio::test]
+async fn resume_falls_back_to_fresh_thread() {
+    for (resume, reason) in [
+        ("resume-fail", "it isn't saved on this device"),
+        ("resume-empty", "its saved history is empty"),
+    ] {
+        let (controls, _steer, _token) = controls("Yes");
+        let mut req = request("scenario:resumed");
+        req.resume = Some(resume.into());
+        let events = run_to_end(&harness(), req, controls).await;
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::SessionStarted { session_id, .. } if session_id == "th-fresh"
+            )),
+            "fresh thread expected: {events:?}"
+        );
+        // The lost context is said out loud, once, in the new reply.
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Error { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{events:?}");
+        assert_eq!(
+            notices[0],
+            format!(
+                "Couldn't restore the earlier Codex conversation ({reason}), so this reply \
+                 starts a new one without its context."
+            )
+        );
+        assert_eq!(zeron_proto::run_errors::provider_problem(notices[0]), None);
+        assert_eq!(
+            events.last(),
+            Some(&AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: Some("th-fresh".into()),
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_archived_thread_is_unarchived_and_resumed() {
+    let (controls, _steer, _token) = controls("Yes");
+    let mut req = request("scenario:resumed");
+    req.resume = Some("resume-archived".into());
+    let events = run_to_end(&harness(), req, controls).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::SessionStarted { session_id, .. } if session_id == "th-unarchived"
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+}
+
+/// A resume failure a fresh thread would share (bad configuration, a dead
+/// process) fails the run instead of silently dropping the conversation.
+#[tokio::test]
+async fn a_resume_refusal_fails_the_run_instead_of_starting_fresh() {
+    let (controls, _steer, _token) = controls("Yes");
+    let mut req = request("scenario:resumed");
+    req.resume = Some("resume-broken".into());
+    let events = run_to_end(&harness(), req, controls).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionStarted { .. })),
+        "{events:?}"
+    );
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(error),
+            ..
+        }) => assert!(error.contains("failed to load configuration"), "{error}"),
+        other => panic!("expected an errored Done, got {other:?}"),
+    }
+}
+
+/// An app-server that dies under `thread/start` reports its exit and what it
+/// printed, not a bare "exited before responding".
+#[tokio::test]
+async fn a_crash_during_thread_setup_reports_its_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("crash-on-thread-start");
+    std::fs::create_dir(&cwd).unwrap();
+    let (controls, _steer, _token) = controls("Yes");
+    let mut req = request("scenario:happy");
+    req.cwd = cwd.display().to_string();
+    let events = run_to_end(&harness(), req, controls).await;
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(error),
+            ..
+        }) => {
+            assert!(error.contains("exit code 3"), "{error}");
+            assert!(error.contains("bad toml in mcp_servers"), "{error}");
+        }
+        other => panic!("expected an errored Done, got {other:?}"),
+    }
+}
+
+/// Codex's own retries ("Reconnecting… 2/5") are progress, not transcript
+/// errors, and the final error is reported once — by the Done — in the
+/// sign-in/limit vocabulary the UI acts on.
+#[tokio::test]
+async fn retry_notices_stay_out_of_the_transcript_and_the_final_error_lands_once() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:retry-errors"), controls).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    let dones: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Done { status, error, .. } => Some((*status, error.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dones.len(), 1, "{events:?}");
+    let (status, error) = &dones[0];
+    assert_eq!(*status, DoneStatus::Errored);
+    let error = error.as_deref().unwrap();
+    assert!(
+        error.starts_with("Codex usage limit reached — it resets in 2h 1"),
+        "{error}"
+    );
+    assert_eq!(
+        zeron_proto::run_errors::provider_problem(error),
+        Some(zeron_proto::run_errors::ProviderProblem::LimitReached)
+    );
+}
+
+/// A final error the app-server reported before dying mid-turn is not lost
+/// with the turn's end: the crash Done carries it, ahead of the exit and
+/// the stderr it printed.
+#[tokio::test]
+async fn a_crash_after_a_final_error_reports_both() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:crash-after-error"), controls).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(error),
+            ..
+        }) => {
+            assert!(
+                error.starts_with("Codex's credentials were rejected. Run codex login"),
+                "{error}"
+            );
+            assert!(
+                error.contains("codex app-server exited unexpectedly")
+                    && error.contains("lost the model client"),
+                "{error}"
+            );
+            assert_eq!(
+                zeron_proto::run_errors::provider_problem(error),
+                Some(zeron_proto::run_errors::ProviderProblem::SignedOut)
+            );
+        }
+        other => panic!("expected an errored Done, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_turn_interrupted_elsewhere_is_not_a_completed_answer() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:foreign-interrupt"), controls).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Interrupted,
+                error: None,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+/// Permission approvals grant what was asked; MCP elicitations are asked
+/// (a flat form) or declined (a URL flow) — never refused with a JSON-RPC
+/// error, which failed the MCP tool call. Unknown requests still are.
+#[tokio::test]
+async fn permission_and_elicitation_requests_get_valid_replies() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:server-requests"), controls).await;
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: Some("th-1".into()),
+        }),
+        "{events:?}"
+    );
+}
+
+/// An app-server that predates notification opt-outs refuses the handshake
+/// capability; the run asks again without it instead of failing.
+#[tokio::test]
+async fn a_refused_notification_opt_out_is_retried_without_it() {
+    let (controls, _steer, _token) = controls("Yes");
+    let mut req = request("scenario:resumed");
+    req.env
+        .insert("FAKE_CODEX_REJECT_OPT_OUT".into(), "1".into());
+    let events = run_to_end(&harness(), req, controls).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn resume_reuses_the_existing_thread() {
     let (controls, _steer, _token) = controls("Yes");
@@ -899,41 +1207,6 @@ async fn resume_reuses_the_existing_thread() {
             AgentEvent::SessionStarted { session_id, .. } if session_id == "th-resumed"
         )),
         "resumed thread expected: {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn failed_resume_does_not_replace_the_native_conversation() {
-    let temp = tempfile::tempdir().unwrap();
-    let (controls, _steer, _token) = controls("Yes");
-    let mut req = request("scenario:resumed");
-    req.cwd = temp.path().display().to_string();
-    req.resume = Some("resume-fail".into());
-    let events = run_to_end(&harness(), req, controls).await;
-
-    // Consumers persist SessionStarted identities; a rejected resume must not
-    // replace the stored conversation or report a successful turn.
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::SessionStarted { .. })),
-        "failed resume published a new conversation: {events:?}"
-    );
-    assert!(
-        matches!(
-            events.last(),
-            Some(AgentEvent::Done {
-                status: DoneStatus::Errored,
-                result: None,
-                error: Some(error),
-                session_id: None,
-            }) if error.contains("rollout not found")
-        ),
-        "failed resume must surface an error without a replacement identity: {events:?}"
-    );
-    assert!(
-        !temp.path().join("rejected-resume-request.json").exists(),
-        "no request may follow a rejected resume"
     );
 }
 
@@ -978,8 +1251,8 @@ async fn models_discovers_visible_catalog_with_pagination() {
         .models()
         .await
         .expect("fallback models");
-    assert_eq!(fallback.len(), 11);
-    assert_eq!(fallback[0].id, "gpt-6.2-sol");
+    assert_eq!(fallback.len(), 9);
+    assert_eq!(fallback[0].id, "gpt-6-astra");
 
     let missing = CodexHarness::new().with_executable("/nonexistent/codex-nowhere");
     // models() requires a resolvable binary… but with_executable trusts the
@@ -1238,6 +1511,9 @@ async fn child_thread_routing_tags_and_never_settles_parent() {
             is_error: false,
             output: None,
             diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: Some(0),
         }),
     }));
     // The parent's steer (a userMessage item on the CHILD thread) arrives as
@@ -1615,6 +1891,57 @@ async fn image_generation_fake_lifecycle_reaches_done_without_inline_payload() {
                 .contains("INLINE_IMAGE_SENTINEL")
         );
     }
+}
+
+/// `view_image` used to leave no trace: the model saw the image, the
+/// transcript showed nothing between its messages (#962). It reads as a
+/// file read, so the chip opens and previews the image.
+#[tokio::test]
+async fn view_image_reads_as_a_file_read() {
+    let (controls, _steer, _token) = controls("Yes");
+    let events = run_to_end(&harness(), request("scenario:view-image"), controls).await;
+    let read = ToolCall::ReadFile {
+        path: "/Users/me/Documents/Codex/mockup.png".into(),
+    };
+    let tools: Vec<AgentEvent> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        tools,
+        vec![
+            AgentEvent::ToolCall {
+                id: "exec-view-1".into(),
+                call: read.clone(),
+            },
+            AgentEvent::ToolCall {
+                id: "exec-view-1".into(),
+                call: read,
+            },
+            AgentEvent::ToolResult {
+                id: "exec-view-1".into(),
+                is_error: false,
+                output: None,
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            },
+        ]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        }
+    )));
 }
 
 /// Opt-in provider smoke; the engine integration test verifies the subsequent
@@ -2005,6 +2332,7 @@ async fn idle_voice_runtime_has_no_initial_turn_and_preserves_mcp() {
         command: "zeron".into(),
         args: vec!["mcp".into()],
         env: Default::default(),
+        http: None,
     });
     let (mut controls, steer, token) = controls("Yes");
     let (voice, bridge, _events) = zeron_harness::codex::realtime::channel();
@@ -2054,6 +2382,218 @@ async fn idle_voice_runtime_has_no_initial_turn_and_preserves_mcp() {
     drop(stream);
 }
 
+/// A run whose Zeron server is side-chats-only starts its thread without
+/// Codex's agent tools, as a title run does; any other run keeps them.
+#[tokio::test]
+async fn a_side_chats_only_thread_starts_without_agent_tools() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex-voice.py");
+    let driver = CodexHarness::new()
+        .with_executable(fixture)
+        .with_graces(Duration::from_millis(10), Duration::from_millis(100));
+    for side_chats_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request("delegate this");
+        req.cwd = dir.path().display().to_string();
+        let mut server = zeron_proto::McpServer {
+            name: "zeron".into(),
+            command: "zeron".into(),
+            args: vec!["mcp".into()],
+            env: Default::default(),
+            http: None,
+        };
+        if side_chats_only {
+            server.env.insert(
+                zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV.into(),
+                "1".into(),
+            );
+        }
+        req.mcp = Some(server);
+        let (controls, _steer, token) = controls("Yes");
+        let mut stream = driver.run(req, controls).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                if matches!(event.unwrap(), AgentEvent::Done { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        token.cancel();
+        drop(stream);
+        let wire = std::fs::read_to_string(dir.path().join("voice-wire.jsonl")).unwrap();
+        let start = wire
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|frame| frame["method"] == "thread/start")
+            .expect("a thread starts");
+        let config = &start["params"]["config"];
+        assert_eq!(config["mcp_servers.zeron.command"], "zeron", "{config}");
+        for key in [
+            "features.multi_agent",
+            "features.multi_agent_v2",
+            "agents.enabled",
+        ] {
+            assert_eq!(
+                config.get(key) == Some(&serde_json::Value::Bool(false)),
+                side_chats_only,
+                "{key}: {config}"
+            );
+        }
+    }
+}
+
+/// A Codex run with Code Mode enabled passes `features.code_mode = true` on
+/// `thread/start`; off, the key is omitted so older CLIs stay untouched.
+#[tokio::test]
+async fn code_mode_thread_starts_with_feature_flag() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex-voice.py");
+    let driver = CodexHarness::new()
+        .with_executable(fixture)
+        .with_graces(Duration::from_millis(10), Duration::from_millis(100));
+    for code_mode in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request("use code mode");
+        req.cwd = dir.path().display().to_string();
+        req.code_mode = code_mode;
+        let (controls, _steer, token) = controls("Yes");
+        let mut stream = driver.run(req, controls).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                if matches!(event.unwrap(), AgentEvent::Done { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        token.cancel();
+        drop(stream);
+        let wire = std::fs::read_to_string(dir.path().join("voice-wire.jsonl")).unwrap();
+        let start = wire
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|frame| frame["method"] == "thread/start")
+            .expect("a thread starts");
+        let config = start["params"].get("config");
+        if code_mode {
+            assert_eq!(
+                config.and_then(|c| c.get("features.code_mode")),
+                Some(&serde_json::Value::Bool(true)),
+                "{start}"
+            );
+        } else {
+            assert_eq!(
+                config.and_then(|c| c.get("features.code_mode")),
+                None,
+                "{start}"
+            );
+        }
+    }
+}
+
+/// "Only Zeron's MCP servers": the thread starts with ChatGPT's apps off
+/// and each of the user's configured servers (as the run's folder sees
+/// them) switched off by name, never a server Zeron itself passes (even one
+/// named alike). Off, none of that is sent.
+#[tokio::test]
+async fn zeron_mcp_only_hides_apps_and_configured_servers() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-codex-voice.py");
+    let driver = CodexHarness::new()
+        .with_executable(fixture)
+        .with_graces(Duration::from_millis(10), Duration::from_millis(100));
+    for only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config-read.json"),
+            r#"{"config": {"mcp_servers": {"github": {"url": "https://x"}, "linear": {"command": "npx"}}}}"#,
+        )
+        .unwrap();
+        // Codex's plugins: one bringing a server, one only skills, one
+        // turned off, and a remote one whose catalog never answers.
+        std::fs::write(
+            dir.path().join("plugins-installed.json"),
+            r#"{"marketplaces": [
+                {"name": "bundled", "path": "/m/bundled.json", "plugins": [
+                    {"id": "computer@bundled", "name": "computer", "installed": true, "enabled": true},
+                    {"id": "docs@bundled", "name": "docs", "installed": true, "enabled": true},
+                    {"id": "off@bundled", "name": "off", "installed": true, "enabled": false}]},
+                {"name": "remote", "path": null, "plugins": [
+                    {"id": "slow@remote", "name": "slow", "installed": true, "enabled": true}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("plugin-computer.json"), r#"{"mcpServers": ["cua_repl"]}"#).unwrap();
+        std::fs::write(dir.path().join("plugin-off.json"), r#"{"mcpServers": ["off_server"]}"#).unwrap();
+        std::fs::write(dir.path().join("plugin-slow.json"), r#"{"silent": true}"#).unwrap();
+        let mut req = request("only zeron's");
+        req.cwd = dir.path().display().to_string();
+        req.zeron_mcp_only = only;
+        // Zeron's own managed Linear, named as the user's is.
+        req.extra_mcp = vec![zeron_proto::McpServer {
+            name: "linear".into(),
+            command: "zeron".into(),
+            ..Default::default()
+        }];
+        let (controls, _steer, token) = controls("Yes");
+        let mut stream = driver.run(req, controls).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                if matches!(event.unwrap(), AgentEvent::Done { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        token.cancel();
+        drop(stream);
+        let wire = std::fs::read_to_string(dir.path().join("voice-wire.jsonl")).unwrap();
+        let frames: Vec<serde_json::Value> = wire
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let start = frames
+            .iter()
+            .find(|frame| frame["method"] == "thread/start")
+            .expect("a thread starts");
+        let config = &start["params"]["config"];
+        if only {
+            assert_eq!(config["features.apps"], false, "{start}");
+            assert_eq!(config["mcp_servers.github.enabled"], false, "{start}");
+            assert!(config.get("mcp_servers.linear.enabled").is_none(), "{start}");
+            // Read as the run's folder sees it.
+            let read = frames
+                .iter()
+                .find(|frame| frame["method"] == "config/read")
+                .expect("the config is read");
+            assert_eq!(read["params"]["cwd"], dir.path().display().to_string());
+            // A plugin's servers alone, overlaid on the user's `plugins`
+            // table; the remote catalog that never answered held nothing up.
+            assert_eq!(
+                config["plugins"],
+                serde_json::json!({"computer@bundled": {"mcp_servers": {"cua_repl": {"enabled": false}}}}),
+                "{start}"
+            );
+            let reads: Vec<_> = frames
+                .iter()
+                .filter(|frame| frame["method"] == "plugin/read")
+                .map(|frame| frame["params"].clone())
+                .collect();
+            assert!(reads.contains(&serde_json::json!({"pluginName": "computer", "marketplacePath": "/m/bundled.json"})));
+            assert!(reads.contains(&serde_json::json!({"pluginName": "slow", "remoteMarketplaceName": "remote"})));
+            assert!(!reads.iter().any(|read| read["pluginName"] == "off"), "{reads:?}");
+        } else {
+            assert!(config.get("features.apps").is_none(), "{start}");
+            assert!(config.get("mcp_servers.github.enabled").is_none(), "{start}");
+            assert!(config.get("plugins").is_none(), "{start}");
+            assert!(!frames.iter().any(|frame| frame["method"] == "plugin/installed"));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn external_voice_keeps_canonical_events_without_any_local_helper() {
@@ -2077,6 +2617,7 @@ async fn external_voice_keeps_canonical_events_without_any_local_helper() {
         command: "zeron".into(),
         args: vec!["mcp".into()],
         env: Default::default(),
+        http: None,
     });
     let (mut controls, _steer, token) = controls("Yes");
     let (voice, bridge, mut events) = channel();
@@ -2136,4 +2677,201 @@ async fn external_voice_keeps_canonical_events_without_any_local_helper() {
     assert!(!wire.contains("appendAudio"));
     token.cancel();
     pump.abort();
+}
+
+/// A wrapper around the fake app-server that dies (printing `reason`) on its
+/// first `fail` launches, then runs the fake. Counts launches in `count`.
+fn flaky_app_server(dir: &std::path::Path, fail: u32, reason: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let count = dir.join("launches");
+    let script = dir.join("codex");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nn=$(cat '{count}' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '{count}'\n\
+             if [ \"$n\" -le {fail} ]; then echo '{reason}' >&2; exit 1; fi\nexec '{fake}' \"$@\"\n",
+            count = count.display(),
+            fake = fixture_path().display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, count)
+}
+
+#[tokio::test]
+async fn an_app_server_that_dies_before_answering_is_relaunched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (script, count) = flaky_app_server(dir.path(), 1, "cold start: not ready");
+    let (controls, _steer, _token) = controls("Yes");
+    let harness = CodexHarness::new().with_executable(script);
+    // As the happy-path test asks for it (the fake checks both).
+    let mut req = request("scenario:happy");
+    req.cwd = "/tmp".into();
+    req.model_options.insert(
+        "serviceTier".into(),
+        serde_json::Value::String("fast".into()),
+    );
+    let events = run_to_end(&harness, req, controls).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionStarted { .. })),
+        "the second launch runs the turn: {events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{:?}",
+        events.last()
+    );
+    assert_eq!(std::fs::read_to_string(count).unwrap().trim(), "2");
+}
+
+#[tokio::test]
+async fn an_app_server_that_keeps_dying_reports_what_it_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (script, count) = flaky_app_server(dir.path(), 99, "missing libssl.so.3");
+    let (controls, _steer, _token) = controls("Yes");
+    let harness = CodexHarness::new().with_executable(script);
+    let stream = harness
+        .run(request("scenario:happy"), controls)
+        .await
+        .expect("run starts");
+    // Three relaunches, 1 + 3 + 8 s apart.
+    let events = tokio::time::timeout(
+        Duration::from_secs(30),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("gives up in time");
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(error),
+            ..
+        }) => {
+            assert!(error.starts_with("initialize:"), "{error}");
+            assert!(
+                error.contains("missing libssl.so.3"),
+                "the stderr tail: {error}"
+            );
+        }
+        other => panic!("expected an errored Done, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(count).unwrap().trim(),
+        "4",
+        "one launch + three relaunches"
+    );
+}
+
+// ---- warm starts (a new chat's agent launched before its first message) ----
+
+fn launches(log: &std::path::Path) -> Vec<i32> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("launch ")?.trim().parse().ok())
+        .collect()
+}
+
+fn warm_alive(pid: i32) -> bool {
+    // A zombie (`Z`) has exited; `ps` prints nothing for a reaped pid.
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map(|o| {
+            let stat = String::from_utf8_lossy(&o.stdout);
+            !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+        })
+        .unwrap_or(false)
+}
+
+async fn warm_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}");
+}
+
+async fn warm_run(harness: &CodexHarness, key: &str, req: RunRequest) -> Vec<AgentEvent> {
+    let (controls, _steer, _token) = controls("Yes");
+    let stream = harness.run_warm(key, req, controls).await.expect("run starts");
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("run finished in time")
+}
+
+/// A warm start launches the agent before its message, and the run takes
+/// that very process.
+#[tokio::test]
+async fn a_warm_start_is_taken_by_its_run() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let harness = harness();
+    let mut req = request("scenario:happy");
+    req.cwd = "/tmp".into();
+    // (The happy scenario checks every param the turn must carry, and the
+    // warm handshake's notification opt-outs.)
+    req.model_options.insert("serviceTier".into(), serde_json::Value::String("fast".into()));
+    req.env.insert("FAKE_LAUNCH_LOG".into(), log.path().to_string_lossy().into_owned());
+    let mut early = req.clone();
+    early.prompt.clear();
+    harness.prewarm("chat-w#1", early).await.expect("prewarms");
+    warm_until("the warm launch", || launches(log.path()).len() == 1).await;
+    let events = warm_run(&harness, "chat-w#1", req).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })), "{events:?}");
+    assert_eq!(launches(log.path()).len(), 1, "the warm process ran it");
+}
+
+/// Launched in another folder or environment than its run: ended, and the
+/// run starts its own.
+#[tokio::test]
+async fn a_warm_start_launched_otherwise_is_not_used() {
+    for what in ["folder", "environment"] {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let harness = harness();
+        let mut req = request("scenario:happy");
+        req.cwd = "/tmp".into();
+        req.env.insert("FAKE_LAUNCH_LOG".into(), log.path().to_string_lossy().into_owned());
+        let mut early = req.clone();
+        early.prompt.clear();
+        match what {
+            "folder" => early.cwd = "/".into(),
+            _ => {
+                early.env.insert("GH_TOKEN".into(), "another".into());
+            }
+        }
+        harness.prewarm("chat-x#1", early).await.expect("prewarms");
+        warm_until("the warm launch", || launches(log.path()).len() == 1).await;
+        warm_run(&harness, "chat-x#1", req).await;
+        let pids = launches(log.path());
+        assert_eq!(pids.len(), 2, "{what}: a fresh launch ran it");
+        warm_until(&format!("{what}: the unused one ends"), || !warm_alive(pids[0])).await;
+    }
+}
+
+/// Discarded, the warm process has ended by the time the discard returns.
+#[tokio::test]
+async fn a_discarded_warm_start_is_ended() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let harness = harness();
+    let mut req = request("");
+    req.cwd = "/tmp".into();
+    req.env.insert("FAKE_LAUNCH_LOG".into(), log.path().to_string_lossy().into_owned());
+    harness.prewarm("chat-y#1", req).await.expect("prewarms");
+    warm_until("the warm launch", || launches(log.path()).len() == 1).await;
+    harness.discard_warm("chat-y#1").await;
+    assert!(!warm_alive(launches(log.path())[0]));
 }

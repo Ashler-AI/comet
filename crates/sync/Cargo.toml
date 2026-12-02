@@ -7,24 +7,23 @@ publish.workspace = true
 
 [dependencies]
 zeron-doc.workspace = true
-zeron-proto.workspace = true
 loro.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
 loro-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-reqwest.workspace = true
-sha2.workspace = true
-base64.workspace = true
+# Crew's Scaffold sign-in (scaffold_auth.rs): PKCE challenges and Retry-After dates.
+base64 = "0.22"
 chrono.workspace = true
-percent-encoding.workspace = true
-tempfile.workspace = true
 
 # NWPathMonitor bridge (net_path.rs) — the update handler is an ObjC block.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -36,7 +35,7 @@ block2 = "0.6"
 mock-server = []
 
 [dev-dependencies]
-# chat2_live example only (live checkpoint fetch against a deployed worker).
-reqwest.workspace = true
+zeron-proto.workspace = true
+tempfile.workspace = true
 # `start_paused` virtual-clock tests (the 2026-07-30 sync-stall regressions).
 tokio = { workspace = true, features = ["test-util"] }

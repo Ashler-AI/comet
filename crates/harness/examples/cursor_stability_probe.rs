@@ -19,15 +19,18 @@ async fn turn(
 ) -> (String, String) {
     let (tx, steering) = mpsc::channel(8);
     let token = CancellationToken::new();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: token.clone(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(vec![]);
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: token.clone(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(vec![]);
+            rx
+        }),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt,
@@ -42,10 +45,13 @@ async fn turn(
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: session.clone(),
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = harness
         .run(request, controls)
@@ -140,15 +146,18 @@ async fn parked(harness: &CursorHarness, count: usize) {
     let workspace = tempfile::tempdir().unwrap();
     let nonce = format!("PARKED-STABILITY-{}", uuid::Uuid::new_v4());
     let (tx, steering) = mpsc::channel(8);
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: CancellationToken::new(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(vec![]);
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: CancellationToken::new(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(vec![]);
+            rx
+        }),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt: format!(
@@ -165,10 +174,13 @@ async fn parked(harness: &CursorHarness, count: usize) {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let mut id = String::new();
@@ -253,15 +265,18 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
     };
     let (tx, steering) = mpsc::channel(8);
     let token = CancellationToken::new();
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: token.clone(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(vec![]);
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: token.clone(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(vec![]);
+            rx
+        }),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt: if cancel {
@@ -282,10 +297,13 @@ async fn burst(harness: &CursorHarness, count: usize, cancel: bool) {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: seed,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let producer = tokio::spawn(async move {
@@ -394,15 +412,18 @@ async fn history(harness: &CursorHarness, count: usize) {
         .map(|i| format!("MEMORY-{i}-{}", uuid::Uuid::new_v4()))
         .collect();
     let (tx, steering) = mpsc::channel(8);
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    steering,
-    interrupt: CancellationToken::new(),
-    request_input: Box::new(|_| {
-        let (tx, rx) = oneshot::channel();
-        let _ = tx.send(vec![]);
-        rx
-    }),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        steering,
+        interrupt: CancellationToken::new(),
+        request_input: Box::new(|_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(vec![]);
+            rx
+        }),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt: format!(
@@ -420,10 +441,13 @@ async fn history(harness: &CursorHarness, count: usize) {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: vec![],
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let (start_tx, start_rx) = oneshot::channel();

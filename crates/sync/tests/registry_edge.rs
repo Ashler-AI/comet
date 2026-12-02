@@ -23,24 +23,29 @@ fn ts(ms: i64) -> DateTime<Utc> {
 }
 
 fn chat(id: &str, device_id: &str) -> Chat {
-    Chat { id: id.into(), crew: None, device_id: device_id.into(),
-    title: Some("live chat".into()),
-    archived: false,
-    cwd: Some("/tmp".into()),
-    branch: None,
-    checkout_id: None,
-    source_context: None,
-    config: None,
-    last_message_preview: None,
-    last_message_at: None,
-    created_at: ts(2_000),
-    harness_session_id: None,
-    harness_session_harness: None,
-    harness_session_cwd: None,
-    parent_chat_id: None,
-    space_id: None,
-    last_seen_at: None,
-    room_gen: None, }
+    Chat {
+        id: id.into(),
+        device_id: device_id.into(),
+        title: Some("live chat".into()),
+        archived: false,
+        cwd: Some("/tmp".into()),
+        branch: None,
+        checkout_id: None,
+        source_context: None,
+        config: None,
+        last_message_preview: None,
+        last_message_at: None,
+        created_at: ts(2_000),
+        harness_session_id: None,
+        harness_session_cwd: None,
+        harness_session_harness: None,
+        parent_chat_id: None,
+        child_kind: None,
+        space_id: None,
+        last_seen_at: None,
+        room_gen: None,
+        sleep: None,
+    }
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -81,11 +86,13 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
             last_turn_outcome: None,
             terminal_activity: None,
             running_subagents: 0,
+            background_tasks: Vec::new(),
             chat_id: "chat-live".into(),
             device_id: "dev-live-a".into(),
             status: SessionStatus::Working,
             started_at: Some(ts(3_000)),
             updated_at: ts(3_500),
+            waiting: None,
         })
         .unwrap();
     }
@@ -201,6 +208,7 @@ async fn cursor_delta_and_churn_stay_bounded_on_a_real_do() {
                 last_turn_outcome: None,
                 terminal_activity: None,
                 running_subagents: 0,
+                background_tasks: Vec::new(),
                 chat_id: "chat-churn".into(),
                 device_id: "dev-churn".into(),
                 status: if i % 2 == 0 {
@@ -210,6 +218,7 @@ async fn cursor_delta_and_churn_stay_bounded_on_a_real_do() {
                 },
                 started_at: Some(ts(i)),
                 updated_at: ts(i + 1),
+                waiting: None,
             })
             .unwrap();
         }

@@ -1,11 +1,29 @@
 //! Resource-bound Scaffold OAuth shared by desktop and the engine-free mobile client.
 //! User bearers are permanent/revocable; device sessions rotate; join grants never persist.
+//!
+//! Crew's file (Ashler-AI/comet `crates/sync/src/scaffold_auth.rs`), as is but
+//! for [`AccessToken`]: Crew keeps that lease in `zeron_proto`, where upstream
+//! has none. Threading it through upstream's token sources is the rejection
+//! fence this port defers (docs/crew/zgx-thin-port.md, slice 2).
 use std::{collections::HashMap, path::Path, sync::Mutex, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use reqwest::Url;
-use zeron_proto::AccessToken;
+
+/// A verified credential and the verification generation it was read at,
+/// which fences rejection feedback from stale requests ([`ScaffoldAuth::invalidate`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccessToken {
+    pub value: String,
+    pub generation: u64,
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessToken").field("value", &"<redacted>").field("generation", &self.generation).finish()
+    }
+}
 
 const TTL: Duration = Duration::from_secs(900);
 const RETRY_BASE: Duration = Duration::from_secs(1);
@@ -27,10 +45,13 @@ pub struct ScaffoldConfig {
     pub project_scope: String,
     pub oauth_scopes: String,
     pub deployment_id: Option<String>,
+    /// Crew zgx port: the sandbox region whose Edge is this one
+    /// (`crew-runtime.json` `sandboxRegion`); none, no sandbox is created.
+    pub sandbox_region: Option<String>,
 }
 impl ScaffoldConfig {
     pub fn new(control_origin: impl Into<String>, edge_origin: impl Into<String>, project_scope: impl Into<String>) -> Self {
-        Self { control_origin: control_origin.into(), edge_origin: edge_origin.into(), project_scope: project_scope.into(), oauth_scopes: DEFAULT_OAUTH_SCOPES.into(), deployment_id: None }
+        Self { control_origin: control_origin.into(), edge_origin: edge_origin.into(), project_scope: project_scope.into(), oauth_scopes: DEFAULT_OAUTH_SCOPES.into(), deployment_id: None, sandbox_region: None }
     }
 }
 

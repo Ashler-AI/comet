@@ -18,13 +18,9 @@ use zeron_preview::{
 struct Token(String);
 #[async_trait::async_trait]
 impl TokenSource for Token {
-    async fn token(&self) -> anyhow::Result<zeron_proto::AccessToken> {
-        Ok(zeron_proto::AccessToken {
-            value: self.0.clone(),
-            generation: 0,
-        })
+    async fn token(&self) -> anyhow::Result<String> {
+        Ok(self.0.clone())
     }
-    fn invalidate(&self, _: u64) {}
 }
 struct Backend(Catalog);
 #[async_trait::async_trait]
@@ -55,7 +51,7 @@ async fn authenticated_coordinator_pairs_devices_for_large_http_preview() {
             for _ in 0..512 { socket.write_all(&[42;8192]).await.unwrap(); }
             socket.shutdown().await.unwrap();
         });
-        host.replace_local(vec![("/work/project".into(),Listener { pid:std::process::id(),parent:1,cwd:"/work/project".into(),args:vec!["node".into(),"vite".into()],started_at:1,address,zeron_owned:true,origin:Some("chat:chat".into()),chat_id:Some("chat".into()) })]).unwrap();
+        host.replace_local(vec![("/work/project".into(),Listener { pid:std::process::id(),parent:1,cwd:"/work/project".into(),args:vec!["node".into(),"vite".into()],started_at:1,address,zeron_owned:true,origin:Some("chat:chat".into()),chat_id:Some("chat".into()),signing_in:false,test_run:false })]).unwrap();
         let host_backend = Arc::new(Backend(host.clone())); let viewer_backend = Arc::new(Backend(viewer.clone()));
         let (host_peers, host_output) = Peers::new("host".into(),host_backend,stop.child_token());
         let (viewer_peers, viewer_output) = Peers::new("viewer".into(),viewer_backend.clone(),stop.child_token());

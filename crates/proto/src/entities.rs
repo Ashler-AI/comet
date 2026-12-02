@@ -72,54 +72,12 @@ impl SidebarPreferencesState {
     }
 }
 
-/// Longest one explicit devbox wake may take, end to end:
-/// - provider lookup (30 s);
-/// - resume (180 s);
-/// - the channel's start command (180 s);
-/// - the Crew peer becoming ready (180 s).
-///
-/// A cold Boat wake took 167 s on 2026-11-03, too close to the 180 s the
-/// whole wake used to get. The engine enforces this budget. Callers wait
-/// [`DEVBOX_WAKE_REPLY_GRACE_SECS`] longer so that the engine's own error
-/// reaches them first.
-pub const DEVBOX_WAKE_TIMEOUT_SECS: u64 = 30 + 180 + 180 + 180;
-/// See [`DEVBOX_WAKE_TIMEOUT_SECS`].
-pub const DEVBOX_WAKE_REPLY_GRACE_SECS: u64 = 15;
-
-/// Immutable host provider identity, independent of OS and peer routing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DeviceEnvironment {
-    Namespace,
-    Boat,
-}
-
-impl DeviceEnvironment {
-    pub fn valid_devbox_id(&self, id: &str) -> bool {
-        match self {
-            Self::Namespace => {
-                id.len() == 13
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            }
-            Self::Boat => valid_boat_sandbox_id(id),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,
     pub name: String,
     pub platform: String,
-    /// Absent on ordinary hosts and older registry rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub devbox_provider: Option<DeviceEnvironment>,
-    /// Immutable provider ID; display names never authorize execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub devbox_id: Option<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
     /// First registration time (zeron devices.created_at — the Devices page
     /// "Added …" fragment). Optional so pre-existing docs stay readable.
@@ -139,83 +97,8 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn devbox_binding(&self) -> Option<(DeviceEnvironment, &str)> {
-        let provider = self.devbox_provider?;
-        let id = self.devbox_id.as_deref()?;
-        provider.valid_devbox_id(id).then_some((provider, id))
-    }
-
     pub fn supports(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|value| value == capability)
-    }
-}
-
-/// Boat's immutable sandbox ID, not a display name or another provider's ID.
-pub fn valid_boat_sandbox_id(id: &str) -> bool {
-    id.strip_prefix("bx_").is_some_and(|suffix| {
-        suffix.len() == 8
-            && suffix
-                .bytes()
-                .all(|byte| b"23456789abcdefghjkmnpqrstuvwxyz".contains(&byte))
-    })
-}
-
-#[cfg(test)]
-mod device_binding_tests {
-    use super::*;
-
-    #[test]
-    fn boat_binding_is_optional_and_round_trips_without_name_inference() {
-        let mut device: Device = serde_json::from_value(serde_json::json!({
-            "id": "remote", "name": "bx_jdyh7avc", "platform": "linux",
-            "lastSeenAt": null, "futureMetadata": {"provider": "boat"}
-        }))
-        .unwrap();
-        assert_eq!(device.devbox_binding(), None);
-        assert!(
-            serde_json::to_value(&device)
-                .unwrap()
-                .get("devboxId")
-                .is_none()
-        );
-        device.devbox_provider = Some(DeviceEnvironment::Boat);
-        device.devbox_id = Some("bx_jdyh7avc".into());
-        let wire = serde_json::to_value(&device).unwrap();
-        assert_eq!(wire["devboxProvider"], "boat");
-        assert_eq!(wire["devboxId"], "bx_jdyh7avc");
-        assert_eq!(serde_json::from_value::<Device>(wire).unwrap(), device);
-    }
-
-    #[test]
-    fn boat_ids_require_the_immutable_provider_alphabet_and_exact_length() {
-        for id in [
-            "bx_jdyh7avc",
-            "bx_23456789",
-            "bx_abcdefgh",
-            "bx_jkmnpqrs",
-            "bx_tuvwxyz2",
-        ] {
-            assert!(valid_boat_sandbox_id(id), "{id}");
-        }
-        for id in [
-            "",
-            "jdyh7avc",
-            "bx_jdyh7av",
-            "bx_jdyh7avcc",
-            "bx_jdyh7av0",
-            "bx_jdyh7av1",
-            "bx_jdyh7avi",
-            "bx_jdyh7avl",
-            "bx_jdyh7avo",
-            "bx_jdyh7avA",
-            " bx_jdyh7avc",
-            "bx_jdyh7avc\n",
-            "BX_jdyh7avc",
-            "bx_jdyh7avé",
-            "ofpf7g22n4412",
-        ] {
-            assert!(!valid_boat_sandbox_id(id), "{id:?}");
-        }
     }
 }
 
@@ -232,7 +115,9 @@ pub struct Space {
     pub device_id: String,
     /// Absolute folder path on the owning device.
     pub path: String,
-    /// User rename; absent ⇒ display = basename(path).
+    /// User rename; absent ⇒ display = basename(path). As read from the
+    /// registry, its repository's: the same on every copy with a shared
+    /// `repository_id` (any but `local:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Owner-stamped: is `path` inside a git work tree?
@@ -258,7 +143,66 @@ pub struct Space {
     /// project can run on its own Cloud machine (the checkout picker's Cloud).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
+    /// The picture its people chose for it (LWW, from any device); absent ⇒
+    /// its default tile (its repository's artwork, else its initial). Shared
+    /// by a repository's copies like `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<SpaceIcon>,
     pub created_at: DateTime<Utc>,
+}
+
+/// A project's own picture: an emoji, or an image its people uploaded (an
+/// https URL), on an optional palette hue. Written whole, as one field, so a
+/// switch from one kind to another never mixes them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceIcon {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// A palette hue's name (`violet`, `amber`…) for the tile behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<String>,
+}
+
+impl SpaceIcon {
+    /// The longest emoji kept (a ZWJ family with skin tones is ~35 bytes).
+    pub const MAX_EMOJI_BYTES: usize = 64;
+    pub const MAX_IMAGE_URL_BYTES: usize = 1024;
+    pub const MAX_HUE_BYTES: usize = 24;
+
+    /// Trimmed, each part checked: an emoji short and without control
+    /// characters, an image an https URL, a hue a lowercase word. `None`
+    /// when nothing is left (the default tile); `Err` names the bad part.
+    pub fn normalized(self) -> Result<Option<SpaceIcon>, &'static str> {
+        let trim = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let (emoji, image, hue) = (trim(self.emoji), trim(self.image), trim(self.hue));
+        if let Some(e) = &emoji
+            && (e.len() > Self::MAX_EMOJI_BYTES || e.chars().any(char::is_control))
+        {
+            return Err("emoji");
+        }
+        if let Some(i) = &image
+            && (i.len() > Self::MAX_IMAGE_URL_BYTES
+                || !i.starts_with("https://")
+                || i.chars().any(|c| c.is_control() || c.is_whitespace()))
+        {
+            return Err("image");
+        }
+        if let Some(h) = &hue
+            && (h.len() > Self::MAX_HUE_BYTES || !h.chars().all(|c| c.is_ascii_lowercase()))
+        {
+            return Err("hue");
+        }
+        if emoji.is_some() && image.is_some() {
+            return Err("both");
+        }
+        if emoji.is_none() && image.is_none() && hue.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(SpaceIcon { emoji, image, hue }))
+    }
 }
 
 impl Space {
@@ -375,10 +319,92 @@ pub struct Chat {
     /// deleted) is tolerated rather than cascaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_chat_id: Option<String>,
-    /// Credential-free, host-verified Crew identity. The personal registry
-    /// remains the index; disconnected environments never delete this row.
+    /// What a child (`parent_chat_id`) is to its parent: a side chat the
+    /// person treats as a conversation of its own, or a subagent the
+    /// parent's agent delegated to (listed under the parent's Subagents).
+    /// Recorded when an agent creates the child through the Zeron MCP
+    /// server; `None` on top-level chats, on side chats a person started or
+    /// forked, and on rows written before the field existed (all read as
+    /// side chats). A value from a newer peer this build doesn't know
+    /// decodes to `None` rather than costing the row.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_child_kind"
+    )]
+    pub child_kind: Option<ChildKind>,
+    /// Put to sleep by the person until a time (the Activity sidebar's
+    /// Asleep): synced, so every device shows it asleep, and the engine that
+    /// hosts the chat wakes it early the moment it starts asking for the
+    /// person or fails (an ask already open when it was put to sleep is no
+    /// such moment). Read it through [`Chat::sleep_state`]. Missing on older
+    /// peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crew: Option<crate::CrewChatMetadata>,
+    pub sleep: Option<ChatSleep>,
+}
+
+/// A chat put to sleep ([`Chat::sleep`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSleep {
+    /// When it wakes on its own.
+    pub until: DateTime<Utc>,
+    /// When it was put to sleep.
+    pub at: DateTime<Utc>,
+    /// Woken early (it asked for the person, or failed): when. Its time
+    /// passing needs no write; [`Chat::sleep_state`] reads that from `until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woke_at: Option<DateTime<Utc>>,
+}
+
+/// Where a chat stands with its sleep at a moment ([`Chat::sleep_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepState {
+    /// Never put to sleep, or woken and seen since.
+    Awake,
+    /// Asleep until then.
+    Asleep { until: DateTime<Utc> },
+    /// Woke then (its time came, or it asked for the person), and nobody
+    /// has looked at it since.
+    Woke { at: DateTime<Utc> },
+}
+
+/// A child chat's relation to its parent ([`Chat::child_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildKind {
+    /// A side conversation: shown under the parent's side chats.
+    Side,
+    /// Delegated work: shown under the parent's subagents.
+    Subagent,
+}
+
+impl ChildKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChildKind::Side => "side",
+            ChildKind::Subagent => "subagent",
+        }
+    }
+
+    /// The kind a stored value names; `None` for one this build doesn't know.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "side" => Some(ChildKind::Side),
+            "subagent" => Some(ChildKind::Subagent),
+            _ => None,
+        }
+    }
+}
+
+/// Decode `childKind` leniently: an unknown kind (a newer peer's) or a
+/// non-string reads as `None`, never failing the row.
+pub fn lenient_child_kind<'de, D>(deserializer: D) -> Result<Option<ChildKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(serde_json::Value::as_str).and_then(ChildKind::parse))
 }
 
 impl Chat {
@@ -392,26 +418,65 @@ impl Chat {
     pub fn on_chat2(&self) -> bool {
         self.room_gen.unwrap_or(1) >= 2
     }
-
-    /// Whether `key` (already trimmed) could name this chat: its full id, an id
-    /// prefix, or its exact title ignoring ASCII case. The Zeron MCP resolves
-    /// references among exactly these candidates (`FindChats`).
-    pub fn matches_reference(&self, key: &str) -> bool {
-        self.id.starts_with(key)
-            || self
-                .title
-                .as_deref()
-                .is_some_and(|title| title.trim().eq_ignore_ascii_case(key))
-    }
 }
 
 impl Chat {
     /// True when the chat has activity the user hasn't seen on any device.
     pub fn unseen(&self) -> bool {
+        self.seen_marks().unseen()
+    }
+
+    /// What its display status reads from the chat itself.
+    pub fn seen_marks(&self) -> SeenMarks {
+        SeenMarks {
+            last_message_at: self.last_message_at,
+            last_seen_at: self.last_seen_at,
+        }
+    }
+
+    /// Its sleep at `now` ([`ChatSleep::state`]). Pure.
+    pub fn sleep_state(&self, now: DateTime<Utc>) -> SleepState {
+        self.sleep
+            .as_ref()
+            .map_or(SleepState::Awake, |sleep| sleep.state(self.last_seen_at, now))
+    }
+}
+
+/// What a chat's display status reads from the chat itself: when it last
+/// said something, and when it was last seen. A viewport that holds chats
+/// as raw rows reads these two and derives the status as every other does
+/// ([`crate::view::display_status_from`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeenMarks {
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+impl SeenMarks {
+    /// It said something since it was last seen.
+    pub fn unseen(&self) -> bool {
         match (self.last_message_at, self.last_seen_at) {
             (Some(msg), Some(seen)) => msg > seen,
             (Some(_), None) => true,
             (None, _) => false,
+        }
+    }
+}
+
+impl ChatSleep {
+    /// Where its chat stands at `now`, last seen at `last_seen_at`: asleep
+    /// until its time unless woken early; once woken, "woke" until the chat
+    /// is seen after it woke. Pure.
+    pub fn state(&self, last_seen_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> SleepState {
+        let woke = match self.woke_at {
+            Some(at) => at,
+            None if self.until > now => return SleepState::Asleep { until: self.until },
+            None => self.until,
+        };
+        if last_seen_at.is_some_and(|seen| seen >= woke) {
+            SleepState::Awake
+        } else {
+            SleepState::Woke { at: woke }
         }
     }
 }
@@ -423,6 +488,10 @@ impl Chat {
 pub enum ChatIndicator {
     Working,
     AwaitingInput,
+    /// Its turn ended, and the agent waits on background work it started (a
+    /// background agent, or a command it said it waits on) that will wake it
+    /// when it ends: not finished, not working, nothing for the person yet.
+    Waiting,
     Errored,
     /// Finished running (or errored out) but not seen yet on any device.
     Completed,
@@ -432,11 +501,11 @@ pub enum ChatIndicator {
 /// Derive display status from fresh evidence. Use `view::display_status` at
 /// presentation boundaries; it handles stale activity without inventing success.
 pub fn chat_indicator(chat: &Chat, live: Option<&Session>) -> ChatIndicator {
-    chat_indicator_inner(chat, live, true)
+    indicator_from(chat.seen_marks(), live, true)
 }
 
-pub(crate) fn chat_indicator_inner(
-    chat: &Chat,
+pub(crate) fn indicator_from(
+    chat: SeenMarks,
     live: Option<&Session>,
     terminal_activity: bool,
 ) -> ChatIndicator {
@@ -456,6 +525,9 @@ pub(crate) fn chat_indicator_inner(
     }) {
         Some(SessionStatus::Working) => ChatIndicator::Working,
         Some(SessionStatus::AwaitingInput) => ChatIndicator::AwaitingInput,
+        Some(SessionStatus::Idle) if live.is_some_and(|s| s.waiting.is_some()) => {
+            ChatIndicator::Waiting
+        }
         _ if live.is_some_and(|s| s.status == SessionStatus::Errored) && chat.unseen()
             || terminal_unseen
                 && terminal.is_some_and(|a| a.report.state == crate::ProgramState::Error) =>
@@ -526,6 +598,114 @@ pub struct Session {
     /// has not opened; read it through `view::running_subagents`.
     #[serde(default)]
     pub running_subagents: u32,
+    /// Processes the chat's agent started in the background that still run
+    /// (Claude's `run_in_background` shells, Codex commands that outlived
+    /// their turn). The runtime's own authoritative set, oldest first; read it
+    /// through `view::background_tasks`. Missing on older peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<BackgroundTask>,
+    /// Set while the turn has ended and the agent waits on background work
+    /// that wakes it when it ends (`status` stays `Idle`; the completion it
+    /// would mark is held back until the wait is over). Only the hosting
+    /// engine writes it, heartbeating the row while it holds; read it
+    /// through `view::waiting`, which drops a stale one. Missing on older
+    /// peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<SessionWaiting>,
+}
+
+/// What a chat's agent waits on after its turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWaiting {
+    /// When the turn ended into the wait.
+    pub since: DateTime<Utc>,
+    /// The work it waits on, oldest first (empty for a moment after the
+    /// last of it ended, while the wake turn starts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<WaitingOn>,
+}
+
+/// One piece of work a waiting agent will be woken by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingOn {
+    /// The runtime's id for it (a background process's `BackgroundTask::id`).
+    pub id: String,
+    pub kind: WaitingKind,
+    /// What it is, as the person would read it: a command, or an agent's task.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitingKind {
+    /// A background agent: it always reports back.
+    Agent,
+    /// A background process the agent said it waits on.
+    Process,
+    /// A kind from a newer peer.
+    #[serde(other)]
+    Other,
+}
+
+/// One background process of a chat's agent, as its runtime reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    /// The runtime's id for it: what `StopBackgroundTask` and
+    /// `ReadBackgroundTaskOutput` address.
+    pub id: String,
+    /// The command line, or the agent's description of it when the runtime
+    /// never said what it runs.
+    pub command: String,
+    /// The agent's one-line description, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// When the host first saw it running.
+    pub started_at: DateTime<Utc>,
+}
+
+/// The tail of a background process's output (`ReadBackgroundTaskOutput`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskOutput {
+    /// Plain text (terminal escapes stripped), ending with the latest line.
+    pub text: String,
+    /// Earlier output was cut off.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Bytes of a command's whole output its host serves (`ReadToolOutput`): the
+/// END of it, redacted. A run journal holds at most
+/// [`crate::COMMAND_OUTPUT_CAP`] per command today; this bounds a journal
+/// that holds more (an older build's, a harness without the cap).
+pub const TOOL_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+/// Bytes of text one `ReadToolOutput` reply carries (an attachment chunk's
+/// size, so a relayed reply stays as small as theirs).
+pub const TOOL_OUTPUT_CHUNK_BYTES: usize = 48 * 1024;
+
+/// One chunk of a command's whole output, read from its host's run journal
+/// (`ReadToolOutput {chatId, toolId, offset}`), redacted as the chat's tail
+/// is. Ask again from `next_offset` until `done`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputChunk {
+    /// The text from the asked-for byte offset, ending on a character.
+    pub text: String,
+    pub next_offset: u64,
+    pub done: bool,
+    /// Bytes in the whole (redacted, trimmed) text served.
+    pub bytes: u64,
+    /// Lines in it.
+    pub lines: u64,
+    /// Earlier output was trimmed to [`TOOL_OUTPUT_MAX_BYTES`].
+    #[serde(default)]
+    pub trimmed: bool,
+    /// The command's exit status, as its harness reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 impl Session {
@@ -1195,6 +1375,23 @@ pub struct ChangeRequestSummary {
     pub state: ChangeRequestState,
     pub base_ref: String,
     pub head_ref: String,
+    /// Where an open request's review and checks stand, when the provider
+    /// told it. Absent from older engines and closed requests; clients that
+    /// don't read it are unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signals: Option<ChangeRequestSignals>,
+}
+
+/// Where an open change request's review and checks stand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ChangeRequestSignals {
+    pub review_decision: ChangeRequestReviewDecision,
+    /// Whether a review is requested of the signed-in account; `None` when
+    /// the account can't be told.
+    pub review_requested_of_viewer: Option<bool>,
+    /// The checks' rollup.
+    pub ci: crate::change_request_assessment::CiState,
 }
 
 /// Relationship filter for one repository; never widens repository scope.
@@ -1464,6 +1661,8 @@ pub struct AgentAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reset_credits: Option<CodexResetCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization: Option<String>,
@@ -1487,6 +1686,28 @@ pub struct AgentAccount {
     /// most one of them is in use. `None` for single-login agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexResetCredits {
+    pub available_count: u64,
+    pub credits: Vec<CodexResetCredit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexResetCredit {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexResetOutcome {
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1553,6 +1774,10 @@ pub struct AgentLoginPoll {
     /// poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
+    /// A device code the sign-in showed, to check against the page it
+    /// opened (said as it is, apart from `message`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1562,6 +1787,19 @@ pub enum AgentLoginStatus {
     Done,
     Error,
 }
+
+/// Labels of Cursor's usage windows. The composer's plan ring picks between
+/// them by the selected model, so the engine (which writes them) and the UI
+/// (which reads them) share these.
+pub const CURSOR_USAGE_CURSOR: &str = "Cursor";
+pub const CURSOR_USAGE_GROK: &str = "Grok";
+pub const CURSOR_USAGE_OTHER: &str = "Other";
+
+/// The groups Antigravity's usage windows are labelled by ("Gemini Session",
+/// "Claude & GPT Week"): Google limits each group of models on its own, and
+/// the composer shows the group of the selected model.
+pub const ANTIGRAVITY_USAGE_GEMINI: &str = "Gemini";
+pub const ANTIGRAVITY_USAGE_OTHER: &str = "Claude & GPT";
 
 /// CLI plan rate-limit window (accounts settings meters) — NOT app token accounting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1649,6 +1887,16 @@ pub struct TerminalSession {
     pub host_replies: bool,
 }
 
+/// `TerminalStatus`: whether closing the terminal would end a program
+/// running in it (something other than its shell in the foreground), and
+/// whether its shell has exited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStatus {
+    pub busy: bool,
+    pub exited: bool,
+}
+
 /// One `SubscribeTerminal` stream item. `seq` is a per-terminal monotonic counter
 /// used for replay resumption (`afterSeq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1681,6 +1929,58 @@ pub struct TransferProgress {
     pub done: u64,
     /// Total raw bytes of the staged file.
     pub total: u64,
+}
+
+/// A send waiting for its attachment bytes to reach the edge's store before it
+/// enters the chat (`WatchHeldSends`). It survives restarts, so a restarted
+/// interface can still show the message and what it's waiting on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldSendStatus {
+    pub id: String,
+    pub chat_id: String,
+    /// The transcript message it becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// As the transcript would show it, attachment trailer included.
+    pub prompt: String,
+    /// It becomes a queue row, not a message going out now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_row: bool,
+    /// Epoch millis.
+    pub created_at: i64,
+    /// Why it stopped trying; it waits for the user's retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// A message on its way to a chat's agent and not yet taken (`WatchWaitingMessages`):
+/// in the chat's doc for its host to run, or held here while its files upload. A
+/// composer can say how old one is before it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingMessage {
+    /// The command's id, or the outbox row's.
+    pub id: String,
+    pub chat_id: String,
+    /// The transcript message it becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// As the transcript would show it, attachment trailer included.
+    pub prompt: String,
+    /// The device that sent it.
+    pub issued_by: String,
+    /// Epoch millis: when it went out to the chat (held: when it was sent).
+    pub sent_at: i64,
+    /// Epoch millis past which it won't run. Held sends have none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Still in this device's outbox, its files uploading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Why a held send stopped trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// Live edge-connectivity posture (the `WatchConnectivity` stream): the truth
@@ -1802,6 +2102,7 @@ mod tests {
                     state,
                     base_ref: "main".into(),
                     head_ref: "feature/change".into(),
+                    signals: None,
                 }),
                 updated_at: Utc.with_ymd_and_hms(2026, 8, 15, 12, 30, 0).unwrap(),
             };
@@ -2115,6 +2416,24 @@ pub struct WorkspaceMutationCapabilities {
     pub move_entry: bool,
     #[serde(default)]
     pub delete_entry: bool,
+    /// `CreateWorkspaceEntry`: an empty file or folder made at a new path.
+    #[serde(default)]
+    pub create_entry: bool,
+}
+
+/// An empty file or folder at a path where nothing is, never replacing
+/// anything (an entry already there is `DestinationExists`). Its parent
+/// folder must already be there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkspaceEntryRequest {
+    #[serde(flatten)]
+    pub target: WorkspaceTarget,
+    pub operation_id: String,
+    pub expected_checkout_id: String,
+    pub path: String,
+    /// `File` or `Directory`; links are never made.
+    pub kind: WorkspaceEntryKind,
 }
 
 /// Rename and move share the same no-replacement operation.
@@ -2211,6 +2530,15 @@ mod mutation_contract_tests {
             .unwrap(),
             delete
         );
+        let create: CreateWorkspaceEntryRequest = serde_json::from_value(serde_json::json!({"spaceId":"space", "operationId":"op", "expectedCheckoutId":"checkout", "path":"src/new.rs", "kind":"file"})).unwrap();
+        assert_eq!(create.kind, WorkspaceEntryKind::File);
+        assert_eq!(
+            serde_json::from_value::<CreateWorkspaceEntryRequest>(
+                serde_json::to_value(&create).unwrap()
+            )
+            .unwrap(),
+            create
+        );
         let outcome = WorkspaceMutationOutcome::Rejected {
             operation_id: "op".into(),
             reason: WorkspaceMutationRejection::DestinationExists,
@@ -2227,5 +2555,63 @@ mod mutation_contract_tests {
             serde_json::from_value::<WorkspaceMutationRejection>(serde_json::json!("overwrite"))
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod space_icon_tests {
+    use super::SpaceIcon;
+
+    fn icon(emoji: Option<&str>, image: Option<&str>, hue: Option<&str>) -> SpaceIcon {
+        SpaceIcon { emoji: emoji.map(Into::into), image: image.map(Into::into), hue: hue.map(Into::into) }
+    }
+
+    #[test]
+    fn a_space_icon_is_trimmed_checked_and_empty_is_none() {
+        assert_eq!(icon(Some(" 🚀 "), None, Some("violet")).normalized(), Ok(Some(icon(Some("🚀"), None, Some("violet")))));
+        assert_eq!(icon(Some("  "), Some(""), None).normalized(), Ok(None));
+        assert_eq!(icon(None, Some("https://e.test/auth/avatars/a"), None).normalized(), Ok(Some(icon(None, Some("https://e.test/auth/avatars/a"), None))));
+        // A family with skin tones fits; a paragraph doesn't.
+        assert!(icon(Some("👩🏽\u{200d}👩🏽\u{200d}👧🏽"), None, None).normalized().is_ok());
+        assert_eq!(icon(Some(&"x".repeat(65)), None, None).normalized(), Err("emoji"));
+        assert_eq!(icon(Some("a\nb"), None, None).normalized(), Err("emoji"));
+        assert_eq!(icon(None, Some("http://e.test/a.png"), None).normalized(), Err("image"));
+        assert_eq!(icon(None, Some("file:///etc/passwd"), None).normalized(), Err("image"));
+        assert_eq!(icon(None, None, Some("Violet")).normalized(), Err("hue"));
+        assert_eq!(icon(Some("🚀"), Some("https://e.test/a"), None).normalized(), Err("both"));
+        // A hue alone colours the default tile.
+        assert_eq!(icon(None, None, Some("amber")).normalized(), Ok(Some(icon(None, None, Some("amber")))));
+    }
+}
+
+#[cfg(test)]
+mod child_kind_tests {
+    use super::{Chat, ChildKind};
+
+    fn row(extra: serde_json::Value) -> serde_json::Value {
+        let mut row = serde_json::json!({
+            "id": "c", "deviceId": "d", "title": null, "archived": false, "cwd": null,
+            "branch": null, "checkoutId": null, "config": null, "lastMessagePreview": null,
+            "lastMessageAt": null, "createdAt": "2026-11-03T10:00:00Z", "parentChatId": "p"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        row
+    }
+
+    #[test]
+    fn a_child_kind_round_trips_and_an_unknown_one_costs_only_itself() {
+        let chat: Chat = serde_json::from_value(row(serde_json::json!({ "childKind": "subagent" }))).unwrap();
+        assert_eq!(chat.child_kind, Some(ChildKind::Subagent));
+        assert_eq!(serde_json::to_value(&chat).unwrap()["childKind"], "subagent");
+        let side: Chat = serde_json::from_value(row(serde_json::json!({ "childKind": "side" }))).unwrap();
+        assert_eq!(side.child_kind, Some(ChildKind::Side));
+        // A newer peer's kind, or none at all: the row stays, the kind is None.
+        for extra in [serde_json::json!({ "childKind": "orbit" }), serde_json::json!({ "childKind": 3 }), serde_json::json!({})] {
+            let chat: Chat = serde_json::from_value(row(extra)).unwrap();
+            assert_eq!(chat.child_kind, None);
+            assert!(serde_json::to_value(&chat).unwrap().get("childKind").is_none());
+        }
     }
 }

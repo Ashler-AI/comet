@@ -55,6 +55,9 @@ fn main() {
             is_error: false,
             output: None,
             diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: None,
         },
     );
     fold_event_into_parts(
@@ -79,7 +82,6 @@ fn main() {
         based_on: None,
         expires_at: None,
         status: SessionCommandStatus::Pending,
-        accepted_at: None,
         resolution: None,
     })
     .expect("queue command");

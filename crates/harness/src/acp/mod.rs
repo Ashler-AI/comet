@@ -3,7 +3,8 @@
 //!
 //! KEPT ONLY for agents built ground-up on ACP: Grok ([`AcpHarness::grok`],
 //! `grok agent stdio`), Devin ([`AcpHarness::devin`], `devin acp`) and Hermes
-//! ([`AcpHarness::hermes`], `hermes acp`) and Antigravity
+//! ([`AcpHarness::hermes`], `hermes acp`), fx ([`AcpHarness::fx`],
+//! `fx acp`) and Antigravity
 //! ([`AcpHarness::antigravity`], Google's `agy_acp_server`, installed from its
 //! pinned release archive). Pi, Claude, Codex and Cursor use native drivers
 //! ([`crate::ClaudeHarness`], [`crate::CodexHarness`], [`crate::CursorHarness`])
@@ -31,8 +32,14 @@
 //! - Interrupt: `session/cancel`, escalating SIGTERM → SIGKILL; the stream
 //!   always ends with `Done { status: Interrupted }`.
 
+mod antigravity_eligibility;
 mod antigravity_paths;
+mod ccpa_thoughts;
 mod devin_models;
+mod hermes_names;
+/// How long Hermes's model names may take to read before the list goes
+/// out with ids.
+const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 mod normalize;
 mod permission;
 mod subagent;
@@ -61,7 +68,8 @@ pub(crate) use crate::process::owned as child;
 use crate::process::{Command, Stdio};
 use crate::scratch::ScratchDir;
 use crate::{
-    CancellationToken, Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child,
+    CancellationToken, Harness, HarnessError, RunControls, Signal, TurnControl, send_signal,
+    shutdown_child,
 };
 use child::Child;
 use normalize::{map_update, parse_commands, preferred_allow_option};
@@ -195,9 +203,9 @@ fn default_effort_values(
         ReasoningLevel::Medium => vec!["medium"],
         ReasoningLevel::High => vec!["high"],
         ReasoningLevel::XHigh => vec!["xhigh", "extra_high", "x-high", "high"],
-        ReasoningLevel::Max => vec!["max", "xhigh", "extra_high", "x-high", "high"],
+        ReasoningLevel::Max => vec!["max", "xhigh", "high"],
         ReasoningLevel::Ultra | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => {
-            vec!["ultra", "max", "xhigh", "extra_high", "high"]
+            vec!["ultra", "max", "high"]
         }
     }
 }
@@ -261,8 +269,10 @@ fn grok_spec() -> AcpAgentSpec {
              `npm install -g @xai-official/grok`; set GROK_EXECUTABLE to override)",
         models: || {
             vec![Model {
+                default: false,
                 id: "grok-4.5".into(),
                 label: "Grok 4.5".into(),
+                provider: None,
                 description: Some("xAI's coding model — 500k context".into()),
                 reasoning_levels: vec![
                     ReasoningLevel::Low,
@@ -297,9 +307,14 @@ fn grok_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: true,
-        // Grok's Auto mode approves through its own classifier and asks only
-        // about what it would deny, so most actions never reach a permission.
-        access_modes: FULL_ACCESS_ONLY,
+        // Grok Build's own Auto permission mode (`_meta.autoMode` on the
+        // session, see `with_permission_meta`): its safety classifier lets
+        // safe actions through and what it escalates is asked of the person
+        // (see `run_initialize_params`). Full access is `_meta.yoloMode`,
+        // always-approve. Grok advertises no session mode or config option
+        // for either, and without one a session follows the user's own
+        // `[ui] permission_mode`, so both are always sent.
+        access_modes: &[AccessMode::Auto, AccessMode::FullAccess],
     }
 }
 
@@ -338,22 +353,28 @@ fn devin_spec() -> AcpAgentSpec {
         models: || {
             vec![
                 Model {
+                    default: false,
                     id: "swe-1-7-medium".into(),
                     label: "SWE-1.7 Medium".into(),
+                    provider: None,
                     description: Some("Devin's default coding model".into()),
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
                 },
                 Model {
+                    default: false,
                     id: "claude-fable-5-1-high".into(),
                     label: "Claude Fable 5.1 High".into(),
+                    provider: None,
                     description: Some("Anthropic's frontier model through Devin".into()),
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
                 },
                 Model {
+                    default: false,
                     id: "adaptive".into(),
                     label: "Adaptive".into(),
+                    provider: None,
                     description: Some("Devin picks the model per request".into()),
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
@@ -381,6 +402,80 @@ fn devin_spec() -> AcpAgentSpec {
         // asks before every command and edit is not.
         access_modes: FULL_ACCESS_ONLY,
     }
+}
+
+/// The spec every registry agent shares: nothing about the agent beyond its
+/// id and name, its launch read from its record each time (an update moves
+/// it), its models and sign-in from its own handshake.
+fn registry_spec(agent: zeron_proto::RegistryAgent, name: &str) -> AcpAgentSpec {
+    AcpAgentSpec {
+        id: HarnessId::Registry(agent),
+        // (Interned with the agent's id: bounded by the agents ever added.)
+        display_name: Box::leak(name.to_owned().into_boxed_str()),
+        executable: agent.registry_id(),
+        env_override: "",
+        args: &[],
+        npm_package: None,
+        archive: None,
+        extra_paths: Vec::new,
+        cli_executable: agent.registry_id(),
+        cli_extra_paths: Vec::new,
+        install_hint: "Add it again from Settings → Providers → Add an agent.",
+        models: Vec::new,
+        // Steers wait for the turn's end: what an unknown agent does with a
+        // cancel mid-turn isn't known.
+        steering_mode: SteeringMode::TurnBoundary,
+        reasoning_levels: &[],
+        prompt_transform: identity_transform,
+        effort_values: default_effort_values,
+        ladder_extras: &[],
+        prompt_complete_extension: false,
+        prompt_stall: None,
+        stall_hint: "The agent may be waiting on its own sign-in or setup.",
+        effort_in_model_id: false,
+        auth_method: None,
+        skill_dirs: Vec::new,
+        hidden_commands: &[],
+        drops_unstarted_cancelled_prompt: false,
+        access_modes: &[AccessMode::Supervised, AccessMode::FullAccess],
+    }
+}
+
+fn fx_spec() -> AcpAgentSpec {
+    AcpAgentSpec {
+        id: HarnessId::Fx,
+        display_name: "fx",
+        executable: "fx",
+        env_override: "FX_EXECUTABLE",
+        args: &["acp"],
+        npm_package: None,
+        archive: None,
+        extra_paths: fx_install_paths,
+        cli_executable: "fx",
+        cli_extra_paths: fx_install_paths,
+        install_hint: "Install with `curl -fsSL https://fx.sh/setup.sh | bash`, then configure a provider with `fx`. Set FX_EXECUTABLE for a custom installation.",
+        models: Vec::new,
+        steering_mode: SteeringMode::TurnBoundary,
+        reasoning_levels: &[],
+        prompt_transform: identity_transform,
+        effort_values: default_effort_values,
+        ladder_extras: &[],
+        prompt_complete_extension: false,
+        prompt_stall: None,
+        stall_hint: "Check fx's provider configuration.",
+        effort_in_model_id: false,
+        auth_method: None,
+        skill_dirs: Vec::new,
+        hidden_commands: &[],
+        drops_unstarted_cancelled_prompt: false,
+        access_modes: &[AccessMode::Supervised, AccessMode::FullAccess],
+    }
+}
+
+fn fx_install_paths() -> Vec<PathBuf> {
+    crate::executable::home_dir()
+        .map(|home| vec![home.join(".local/bin/fx")])
+        .unwrap_or_default()
 }
 
 fn hermes_install_paths() -> Vec<PathBuf> {
@@ -420,15 +515,19 @@ fn hermes_spec() -> AcpAgentSpec {
         models: || {
             vec![
                 Model {
+                    default: false,
                     id: "hermes-4-405b".into(),
                     label: "Hermes 4 405B".into(),
+                    provider: None,
                     description: Some("Nous Research's hybrid-reasoning flagship".into()),
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
                 },
                 Model {
+                    default: false,
                     id: "hermes-4-70b".into(),
                     label: "Hermes 4 70B".into(),
+                    provider: None,
                     description: Some("Faster Hermes 4 — same post-training, 70B".into()),
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),
@@ -457,51 +556,172 @@ fn hermes_spec() -> AcpAgentSpec {
     }
 }
 
-/// google's builds as the acp registry lists them (`antigravity-acp`); `None`
-/// on platforms without one, where only an explicit override can launch.
+/// Google's unified Antigravity CLI (`antigravity` / `antigravity.exe`) builds,
+/// pinned as an offline/fallback release; `None` on unsupported targets.
 fn antigravity_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.4-darwin-arm64.zip",
-            "agy_acp_server.par",
-            "dba574a8f165c7ee3961303fb9e133b6302b2accc0203cc5a6e64e862918832dfc9f1e84f19a6faf5fcea9a8350f29f43528b1b3928e5833e9442284392b54e9",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/darwin-arm/cli_mac_arm64.tar.gz",
+            "antigravity",
+            "0c48778d90b3e30b90d037e5049b359f4b74c90b63bf080d68f3362808a948aaf09e5476ad114b962c0135a5a6c91a1490228266bf406d5b5d3d0aee423e2f80",
         )
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.4-darwin-x86_64.zip",
-            "agy_acp_server.par",
-            "28c834e9550ec83e505617dc1053953f2e6e124a805d2d64fce6fc1a643a371d07b7699db408e597e76a28173ef5e788a72febf1d3b4cb593a8b133faba02482",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/darwin-x64/cli_mac_x64.tar.gz",
+            "antigravity",
+            "abc9a0c92e8df23b5635fb61bd08e947d0fa333f1cc5719e24e195b54f0fae769984c4ba41607dd6c9db5c92dda2c43725daaabdf2b0b7d6fd410c42cdd18e11",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+            "antigravity",
+            "7132d26c34b69040f63a5e73416c747a21426a7fc8b63ffd8b0c48c9b15aa01865a4e34087cbee3440f778e3c63e64fd0e9ff8a2aa7bf116c841f8eb37eda2dc",
         )
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.4-linux-x86_64.zip",
-            "agy_acp_server.par",
-            "8d3750b8576ec5cd0339372f7963bc05f9cc57e1ccb4bebfed734f7f0dcc430d9ecf938c421a2c1c3c22b476e2a10d9cf6fe329b9a2644cb337bc2453d89a808",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64/cli_linux_x64.tar.gz",
+            "antigravity",
+            "eeaee801572073a8fa8c1b9faaac62fd2d7e9b76e8b9bd27d5f14707cfa5c64ee8661e08e57ebba8a25efe0714c5fe9d029a29e0412c352eb6714c9699d1fb35",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+            "antigravity",
+            "12e6f0980b8a60e7af070297667f97f0874340eb4c35593cc3a82229bcfe7ea7680c628aa3619ce71e4ec7c3877242dcdeda4a8c77675d61b437478994267314",
         )
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.4-linux-arm64.zip",
-            "agy_acp_server.par",
-            "db2a76626941d06d34c06c3d8d9b7d846313f134d212209fedff8211ffa754b6b4f3f0f6d405cd2c3951ef94d1f174518f112a222b46dc1168c0f7fbadf5ee8a",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm/cli_linux_arm64.tar.gz",
+            "antigravity",
+            "c42f8dbf045f4041634155bcc42ad8297cbe34bf6c3e08da87cb31d9b857556496dc6bb06c57ada81e6010457c750008bacd7a4d6d599b3c951870681a857f2b",
         )
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.4-windows-x86_64.zip",
-            "agy_acp_server.exe",
-            "c4bdab94846806c85f641446af2f934516fceef6293c0664798d7b573ddde2745abcda19972dbcd2fbcb00a0a867a56431f0eb6b9b1126c6350b1ffdf84fa399",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/windows-x64/cli_windows_x64.exe",
+            "antigravity.exe",
+            "635c1024383e3779f3590a0e4462bc9ff1585c2eec4d6090f60ae5652f3a3b72d176449fbb064ec303e8c5df8785f8c7296fa85744ec929af334075b55f9b824",
         )
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
         (
-            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.4-windows-arm64.zip",
-            "agy_acp_server.exe",
-            "92bf0fb51821a8e2fee1aac87ee7411b7a4ce3ec477e33e48157275b4b580afd523cc1f8de4690b8684c9b88b69e9872582990e78f68387c0cd316112cc878da",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/windows-arm/cli_windows_arm64.exe",
+            "antigravity.exe",
+            "95f28846a86383372c2315832e38270ad51a998f38f01ba232bea42b075c221e114a825e4bd8b9f0a00b42ddf5d8117af4800a3b0190fb8ab58264f2fc74b676",
         )
     } else {
         return None;
     };
     Some(crate::archive_install::ArchivePin {
         name: "antigravity-acp",
-        version: "1.4.4",
+        version: "1.5.22",
+        url,
+        entry,
+        sha512,
+    })
+}
+
+/// Legacy standalone `agy_acp_server` 1.5.0 pin, kept trusted so existing
+/// installs keep launching until updated and are pruned once superseded.
+fn antigravity_legacy_1_5_0_archive() -> Option<crate::archive_install::ArchivePin> {
+    let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.0-darwin-arm64.zip",
+            "agy_acp_server.par",
+            "141f73cff7085b4ab6d3cc6e148a85dcb1add045d6d57e53c8e5e36d1d406cde392ceb3dce9e5520c54c741e107bdbf76cc7df9ef8628bb05225cb8b5c85b844",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.0-darwin-x86_64.zip",
+            "agy_acp_server.par",
+            "0459ec0772efcdfd0ab6a209dca0d57c2120d56535b8a6f265acf6c578b96ebbeb6bd9d793dfc021a04936733bf31207c70bbce7e55875e133b28f9f6aa5eabe",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.0-linux-x86_64.zip",
+            "agy_acp_server.par",
+            "5dad51168529f6920e28bcb3af284f2c8bdbafd9d0d7062b186793e39ff6e3b3457a49ed10774661380559610771ed24b4ed33098c2e166254c64fccaa3e0d30",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.0-linux-arm64.zip",
+            "agy_acp_server.par",
+            "891fa17158127bad56addb5e398c364eb0de4cf31f6a2a35cac991a9f32ab03726200d08abf299643b1c41ed61232ea027888f0c2aed1cbeb2d3a2ae1e13b840",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.0-windows-x86_64.zip",
+            "agy_acp_server.exe",
+            "a583af1f539ea51ed6ae7861a8821ae9176211048e49da714abb8c540e785c2e3fdb41c71bc95ba7f09b569d10e2aea367fa206ed0cfdb5af419b2f430e5f0ad",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.0-windows-arm64.zip",
+            "agy_acp_server.exe",
+            "779c450461532a860c2021bcc6d9b286cf6a7047dc5d4bc69801314e07dfa57e8d2d179b36dac742dc5ca93dc424f829abf81b5b2f767c58dc3cfcd08aaba3d7",
+        )
+    } else {
+        return None;
+    };
+    Some(crate::archive_install::ArchivePin {
+        name: "antigravity-acp",
+        version: "1.5.0",
+        url,
+        entry,
+        sha512,
+    })
+}
+
+/// Legacy standalone `agy_acp_server` 1.2.1 pin, kept trusted for upgrades/pruning.
+fn antigravity_previous_archive() -> Option<crate::archive_install::ArchivePin> {
+    let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.2.1-darwin-arm64.zip",
+            "agy_acp_server.par",
+            "c0049b1f423ffdf0e6a79a6caa104a27b6368522b1eb2c67d9eeed1424af2a07898a66b475b0824a734a0bdd01264473a7d67d1550357a8607fb136507b0afae",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.2.1-darwin-x86_64.zip",
+            "agy_acp_server.par",
+            "790541c7e7bbbac1cb15bb4a77b02c53f30c997090487fbf42df16846e2e5d8d4f1cec92038d88956fbec33331ebacefe8faf974aad0690aadc2332215712ff2",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.2.1-linux-x86_64.zip",
+            "agy_acp_server.par",
+            "dd9b778479dbfc753661d63ff66a3235e7249e8451af12adc11d26509172de1ff50452c3af57684009bb944314bd587b2be200bab17df743a2706ce4067d6731",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.2.1-linux-arm64.zip",
+            "agy_acp_server.par",
+            "d907f928609ff2232bfeeec9177fe925d3e02e1773295cfb30097e5c4e134758021bff916ba5ae2e2e2ff81d374564349f268f92a4577bc88370537011473e29",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.2.1-windows-x86_64.zip",
+            "agy_acp_server.exe",
+            "515c0af1d00164ca3a608f4ef04caa4ef8045ffa94a3ef2405c9b43c87c7a74c9f71a232c81917353dc3f2d49b69230f935d2ebfa28f7ee021b5aa088f3fa554",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        (
+            "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.2.1-windows-arm64.zip",
+            "agy_acp_server.exe",
+            "ae3f4c2d2255c03d4d9548e10a760a107c41c99e4c6c710bd82758791e4fd497b75bdef0cd2cfd7fdff1a5bb2fee7afd81f5d043da92ab52dce5505dd2aa58b3",
+        )
+    } else {
+        return None;
+    };
+    Some(crate::archive_install::ArchivePin {
+        name: "antigravity-acp",
+        version: "1.2.1",
         url,
         entry,
         sha512,
@@ -553,15 +773,59 @@ fn antigravity_legacy_archive() -> Option<crate::archive_install::ArchivePin> {
 
 const ANTIGRAVITY_ARCHIVE_NAME: &str = "antigravity-acp";
 
-/// the acp registry's manifest for google's server, the source of releases
-/// newer than the pin compiled into this build.
-pub const ANTIGRAVITY_REGISTRY_URL: &str = "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
+/// Google's unified Antigravity CLI release manifest endpoint, serving
+/// `<target>.json` (`{ version, url, sha512 }`) per platform.
+pub const ANTIGRAVITY_MANIFEST_BASE_URL: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
 /// install marker for a release proven by google's code signature, which has
 /// no digest in zeron's source to record instead.
 const ANTIGRAVITY_SIGNED_MARKER: &str = "google-code-signature";
 
+/// install marker prefix for a Google-hosted unified CLI release verified by
+/// its manifest SHA-512 digest on platforms without OS code-signature verification.
+const ANTIGRAVITY_SHA512_MARKER_PREFIX: &str = "manifest-sha512:";
+
+/// Legacy install marker prefix kept trusted for pre-unified-CLI Linux installs.
+const ANTIGRAVITY_SHA256_MARKER_PREFIX: &str = "registry-sha256:";
+
+fn is_sha512_hex(value: &str) -> bool {
+    value.len() == 128 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_trusted_sha512_marker(marker: &str) -> bool {
+    !crate::code_signature::SUPPORTED
+        && marker
+            .strip_prefix(ANTIGRAVITY_SHA512_MARKER_PREFIX)
+            .is_some_and(|digest| {
+                digest.len() == 128
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
+fn is_trusted_sha256_marker(marker: &str) -> bool {
+    !crate::code_signature::SUPPORTED
+        && marker
+            .strip_prefix(ANTIGRAVITY_SHA256_MARKER_PREFIX)
+            .is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
 fn antigravity_entry() -> &'static str {
+    if cfg!(windows) {
+        "antigravity.exe"
+    } else {
+        "antigravity"
+    }
+}
+
+fn antigravity_legacy_entry() -> &'static str {
     if cfg!(windows) {
         "agy_acp_server.exe"
     } else {
@@ -569,31 +833,63 @@ fn antigravity_entry() -> &'static str {
     }
 }
 
-fn antigravity_registry_platform() -> Option<&'static str> {
+/// Whether `executable` is Google's unified Antigravity CLI (`antigravity`,
+/// `agy`, or `cli_*`) rather than the legacy standalone `agy_acp_server`.
+pub fn is_unified_antigravity_cli(executable: &Path) -> bool {
+    let Some(name) = executable.to_str().and_then(|s| s.rsplit(['/', '\\']).next()) else {
+        return false;
+    };
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    matches!(stem.as_str(), "antigravity" | "agy") || stem.starts_with("cli_")
+}
+
+fn antigravity_manifest_target() -> Option<&'static str> {
     Some(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "darwin-aarch64"
+        "darwin_arm64"
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "darwin-x86_64"
+        "darwin_amd64"
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        "linux_amd64_musl"
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "linux-x86_64"
+        "linux_amd64"
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "musl"
+    )) {
+        "linux_arm64_musl"
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "linux-aarch64"
+        "linux_arm64"
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        "windows-x86_64"
+        "windows_amd64"
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        "windows-aarch64"
+        "windows_arm64"
     } else {
         return None;
     })
 }
 
 /// completed installs whose marker proves their origin: a digest pinned by
-/// this or an earlier build, or google's verified code signature.
+/// this or an earlier build, google's verified code signature (macOS/Windows),
+/// or the manifest's verified SHA-512 (or legacy SHA-256) digest (Linux).
 fn trusted_antigravity_installs() -> Vec<(semver::Version, PathBuf)> {
-    let pins: Vec<_> = [antigravity_archive(), antigravity_legacy_archive()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let pins: Vec<_> = [
+        antigravity_archive(),
+        antigravity_legacy_1_5_0_archive(),
+        antigravity_previous_archive(),
+        antigravity_legacy_archive(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     crate::archive_install::installed_versions(ANTIGRAVITY_ARCHIVE_NAME)
         .into_iter()
         .filter_map(|(version, marker)| {
@@ -601,17 +897,23 @@ fn trusted_antigravity_installs() -> Vec<(semver::Version, PathBuf)> {
             let trusted = pins
                 .iter()
                 .any(|pin| pin.version == version && pin.sha512 == marker)
-                || (crate::code_signature::SUPPORTED && marker == ANTIGRAVITY_SIGNED_MARKER);
+                || (crate::code_signature::SUPPORTED && marker == ANTIGRAVITY_SIGNED_MARKER)
+                || is_trusted_sha512_marker(&marker)
+                || is_trusted_sha256_marker(&marker);
             if !trusted {
                 return None;
             }
-            crate::archive_install::installed_entry_with_marker(
-                ANTIGRAVITY_ARCHIVE_NAME,
-                &version,
-                antigravity_entry(),
-                &marker,
-            )
-            .map(|entry| (parsed, entry))
+            [antigravity_entry(), antigravity_legacy_entry()]
+                .into_iter()
+                .find_map(|entry| {
+                    crate::archive_install::installed_entry_with_marker(
+                        ANTIGRAVITY_ARCHIVE_NAME,
+                        &version,
+                        entry,
+                        &marker,
+                    )
+                })
+                .map(|entry| (parsed, entry))
         })
         .collect()
 }
@@ -627,53 +929,94 @@ pub fn is_managed_antigravity_server(executable: &Path) -> bool {
     newest_antigravity_install().is_some_and(|(_, entry)| entry == executable)
 }
 
-/// the registry's current release for this platform.
+/// the manifest's current release for this platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntigravityRelease {
     pub version: String,
-    /// `None` when the manifest has no usable google-hosted archive here.
+    /// `None` when the manifest has no usable google-hosted artifact here.
     archive_url: Option<String>,
+    /// lowercase hex SHA-512 published by Google's CLI manifest for `archive_url`.
+    sha512: Option<String>,
 }
 
 impl AntigravityRelease {
     /// whether zeron can prove this release's origin before installing it.
     pub fn installable(&self) -> bool {
         antigravity_archive().is_some_and(|pin| pin.version == self.version)
-            || (crate::code_signature::SUPPORTED && self.archive_url.is_some())
+            || (self.archive_url.is_some()
+                && (crate::code_signature::SUPPORTED || self.sha512.is_some()))
     }
 }
 
 pub fn antigravity_release(manifest: &Value) -> Option<AntigravityRelease> {
-    if manifest.get("id")?.as_str()? != ANTIGRAVITY_ARCHIVE_NAME {
-        return None;
-    }
-    let version = manifest.get("version")?.as_str()?;
+    let version = manifest.get("version")?.as_str()?.trim();
     semver::Version::parse(version).ok()?;
-    let archive_url = antigravity_registry_platform()
-        .and_then(|platform| manifest.get("distribution")?.get("binary")?.get(platform))
-        .filter(|binary| {
-            binary
-                .get("cmd")
-                .and_then(Value::as_str)
-                .is_some_and(|cmd| cmd.strip_prefix("./").unwrap_or(cmd) == antigravity_entry())
-        })
-        .and_then(|binary| binary.get("archive")?.as_str())
+    let archive_url = manifest
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|url| is_google_release_url(url))
         .map(str::to_owned);
+    let sha512 = archive_url.as_ref().and_then(|_| {
+        manifest
+            .get("sha512")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|digest| is_sha512_hex(digest))
+            .map(str::to_ascii_lowercase)
+    });
     Some(AntigravityRelease {
         version: version.to_owned(),
         archive_url,
+        sha512,
     })
+}
+
+/// fetch the current Antigravity CLI release manifest for this platform.
+pub async fn fetch_antigravity_release(
+    client: &reqwest::Client,
+) -> Result<AntigravityRelease, String> {
+    let Some(target) = antigravity_manifest_target() else {
+        return Err("Antigravity CLI has no release manifest for this platform".into());
+    };
+    let url = format!("{ANTIGRAVITY_MANIFEST_BASE_URL}/{target}.json");
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| format!("Antigravity release check failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("Antigravity release check failed: {error}"))?;
+    let json: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("Antigravity release response was invalid: {error}"))?;
+    antigravity_release(&json)
+        .ok_or_else(|| "Antigravity release response contained no valid version".into())
 }
 
 fn is_google_release_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("dl.google.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path().starts_with("/agy-extensions/releases/")
+        if url.scheme() != "https"
+            || url.host_str() != Some("storage.googleapis.com")
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return false;
+        }
+        let Some(rest) = url.path().strip_prefix("/antigravity-public/antigravity-cli/") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+            return false;
+        }
+        let file = parts[2];
+        let expected_ext = if cfg!(windows) { ".exe" } else { ".tar.gz" };
+        file.starts_with("cli_") && file.ends_with(expected_ext)
     })
 }
 
@@ -684,31 +1027,40 @@ pub async fn install_antigravity_release(
     if let Some(pin) = antigravity_archive().filter(|pin| pin.version == release.version) {
         return crate::archive_install::ensure_installed(pin, "Antigravity").await;
     }
-    if !crate::code_signature::SUPPORTED {
-        return Err(HarnessError::Install(format!(
-            "Antigravity {} is not pinned by this build of Crew; update Crew to install it",
-            release.version
-        )));
-    }
     let url = release.archive_url.as_deref().ok_or_else(|| {
         HarnessError::Install(format!(
-            "the ACP registry lists no Google-hosted Antigravity {} archive for this platform",
+            "Google's Antigravity manifest lists no valid {} download for this platform",
             release.version
         ))
     })?;
+    let marker = if crate::code_signature::SUPPORTED {
+        ANTIGRAVITY_SIGNED_MARKER.to_owned()
+    } else {
+        let Some(sha512) = release.sha512.as_deref() else {
+            return Err(HarnessError::Install(format!(
+                "Google's Antigravity manifest lists no SHA-512 checksum for {} on this platform",
+                release.version
+            )));
+        };
+        format!("{ANTIGRAVITY_SHA512_MARKER_PREFIX}{sha512}")
+    };
     let verified = crate::archive_install::VerifiedRelease {
         name: ANTIGRAVITY_ARCHIVE_NAME,
         version: &release.version,
         url,
         entry: antigravity_entry(),
-        marker: ANTIGRAVITY_SIGNED_MARKER,
+        sha512: release.sha512.as_deref(),
+        sha256: None,
+        marker: &marker,
     };
     let expected = release.version.clone();
     crate::archive_install::install_verified(&verified, "Antigravity", |dir| async move {
-        crate::code_signature::verify_google_signed(&dir).await?;
-        // a signature proves google built the server, not that it is the
-        // release the registry named; the install directory, and so launch
-        // order, is keyed by that name.
+        if crate::code_signature::SUPPORTED {
+            crate::code_signature::verify_google_signed(&dir).await?;
+        }
+        // a signature or manifest digest proves what was fetched, not that it
+        // is the release the manifest named; the install directory, and so
+        // launch order, is keyed by that name.
         confirm_reported_version(&dir.join(antigravity_entry()), &expected).await
     })
     .await
@@ -720,6 +1072,7 @@ async fn confirm_reported_version(server: &Path, expected: &str) -> Result<(), H
     let mut command = Command::new(server);
     command
         .arg("--version")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -728,7 +1081,7 @@ async fn confirm_reported_version(server: &Path, expected: &str) -> Result<(), H
         .await
         .map_err(|_| {
             HarnessError::Install(format!(
-                "the downloaded Antigravity server did not report its version within {}s",
+                "the downloaded Antigravity binary did not report its version within {}s",
                 VERSION_PROBE_TIMEOUT.as_secs()
             ))
         })??;
@@ -740,23 +1093,32 @@ async fn confirm_reported_version(server: &Path, expected: &str) -> Result<(), H
     match antigravity_build_version(&text) {
         Some(reported) if reported == expected => Ok(()),
         Some(reported) => Err(HarnessError::Install(format!(
-            "the ACP registry lists Antigravity {expected}, but its archive contains {reported}"
+            "Google's Antigravity manifest lists {expected}, but its download contains {reported}"
         ))),
         None => Err(HarnessError::Install(format!(
-            "the downloaded Antigravity {expected} server reported no build label"
+            "the downloaded Antigravity {expected} binary reported no build label"
         ))),
     }
 }
 
-/// the release in `--version` output's `Build label:` line. google's build
-/// metadata also names branch revisions, which are not releases.
+/// the release version from `--version` output: either the legacy
+/// `agy_acp_server` `Build label:` line (ignoring branch revisions) or the
+/// unified `antigravity` CLI's standalone semver line (e.g. `1.5.15`).
 pub fn antigravity_build_version(output: &str) -> Option<String> {
-    output
+    if let Some(version) = output
         .lines()
         .find_map(|line| line.trim().strip_prefix("Build label: "))
         // 1.1.1 prefixed its label with the target name; 1.2.1 dropped it.
         .map(|label| label.trim_start_matches("agy_acp_server_"))
         .filter(|version| semver::Version::parse(version).is_ok())
+    {
+        return Some(version.to_owned());
+    }
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find(|line| semver::Version::parse(line).is_ok())
         .map(str::to_owned)
 }
 
@@ -799,7 +1161,7 @@ pub fn prune_superseded_antigravity_installs() {
 }
 
 #[cfg(unix)]
-fn running_command_lines() -> Option<Vec<String>> {
+pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     let output = std::process::Command::new("/bin/ps")
         .args(["-axww", "-o", "command="])
         .stdin(std::process::Stdio::null())
@@ -817,7 +1179,7 @@ fn running_command_lines() -> Option<Vec<String>> {
 
 /// the image path of every process this user can inspect.
 #[cfg(windows)]
-fn running_command_lines() -> Option<Vec<String>> {
+pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -864,7 +1226,7 @@ fn running_command_lines() -> Option<Vec<String>> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn running_command_lines() -> Option<Vec<String>> {
+pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     None
 }
 
@@ -894,23 +1256,81 @@ fn comparable_path(path: &str) -> String {
     }
 }
 
-/// Whether the listing device has a pinned, explicitly installable archive.
-pub fn can_install(harness: HarnessId) -> bool {
-    harness == HarnessId::Antigravity && antigravity_archive().is_some()
+#[derive(Debug, PartialEq, Eq)]
+enum AntigravityInstallTarget {
+    Registry(AntigravityRelease),
+    Fallback(crate::archive_install::ArchivePin),
 }
 
-/// Explicit Settings actions and requested managed Antigravity runs may install.
+fn select_antigravity_install_target(
+    registry_release: Option<AntigravityRelease>,
+    fallback: Option<crate::archive_install::ArchivePin>,
+) -> Option<AntigravityInstallTarget> {
+    if let Some(release) = registry_release.filter(AntigravityRelease::installable) {
+        let newer_or_equal = fallback.as_ref().is_none_or(|pin| {
+            match (
+                semver::Version::parse(&release.version),
+                semver::Version::parse(pin.version),
+            ) {
+                (Ok(reg), Ok(pinned)) => reg >= pinned,
+                _ => false,
+            }
+        });
+        if newer_or_equal {
+            return Some(AntigravityInstallTarget::Registry(release));
+        }
+    }
+    fallback.map(AntigravityInstallTarget::Fallback)
+}
+
+/// Whether the listing device supports Zeron's managed Antigravity archive install.
+pub fn can_install(harness: HarnessId) -> bool {
+    harness == HarnessId::Antigravity && antigravity_manifest_target().is_some()
+}
+
+/// Only an explicit Settings action may call this installer.
 pub async fn install_harness(harness: HarnessId) -> Result<(), HarnessError> {
-    let pin = (harness == HarnessId::Antigravity)
-        .then(antigravity_archive)
-        .flatten()
-        .ok_or_else(|| {
-            HarnessError::NotInstalled(
-                "Set ANTIGRAVITY_ACP_EXECUTABLE to an installed ACP server".into(),
-            )
-        })?;
-    crate::archive_install::ensure_installed(pin, "Antigravity").await?;
-    Ok(())
+    if harness != HarnessId::Antigravity || antigravity_manifest_target().is_none() {
+        return Err(HarnessError::NotInstalled(
+            "Set ANTIGRAVITY_ACP_EXECUTABLE to an installed Antigravity binary".into(),
+        ));
+    }
+    let registry_release = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(client) => match fetch_antigravity_release(&client).await {
+            Ok(release) => Some(release),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Antigravity manifest lookup failed during install; falling back to bundled release"
+                );
+                None
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "could not build HTTP client for Antigravity manifest lookup; falling back to bundled release"
+            );
+            None
+        }
+    };
+    match select_antigravity_install_target(registry_release, antigravity_archive()) {
+        Some(AntigravityInstallTarget::Registry(release)) => {
+            install_antigravity_release(&release).await?;
+            Ok(())
+        }
+        Some(AntigravityInstallTarget::Fallback(pin)) => {
+            crate::archive_install::ensure_installed(pin, "Antigravity").await?;
+            Ok(())
+        }
+        None => Err(HarnessError::NotInstalled(
+            "Set ANTIGRAVITY_ACP_EXECUTABLE to an installed Antigravity binary".into(),
+        )),
+    }
 }
 
 /// User-global skill folders the server loads (`resolve_skills_paths`).
@@ -995,6 +1415,127 @@ pub fn antigravity_home() -> Result<PathBuf, HarnessError> {
     antigravity_paths::home()
 }
 
+/// The Antigravity home a sign-in signs in to, whose settings name its method:
+/// `env`'s `GEMINI_HOME` (the last one, as the child sees it) — a home of its
+/// own, a throwaway one, never takes this computer's choice — else `live`.
+fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Option<PathBuf> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == "GEMINI_HOME")
+        .map(|(_, home)| PathBuf::from(home))
+        .or_else(|| live.map(Path::to_path_buf))
+}
+
+/// Value set on `SSH_CONNECTION` so the unified Antigravity CLI stores and
+/// reads OAuth tokens from `<gemini-dir>/antigravity-acp/antigravity-oauth-token`
+/// instead of the OS keyring.
+pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
+
+/// The Google OAuth token file Google's unified Antigravity CLI keeps under
+/// `home` when using file-backed credential storage.
+pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
+    home.join("antigravity-acp").join("antigravity-oauth-token")
+}
+
+/// The legacy Google login file (`acp_token.json`) written by older
+/// `agy_acp_server` builds (`AGY_ACP_FORCE_FILE_STORAGE`).
+pub fn antigravity_token_file(home: &Path) -> PathBuf {
+    home.join("antigravity-acp").join("acp_token.json")
+}
+
+fn json_has_nonempty_str(value: &Value, pointer: &str) -> bool {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Whether Zeron's Antigravity runs read their login from `home`'s token file
+/// rather than the Keychain: once either `antigravity-oauth-token` or legacy
+/// `acp_token.json` holds a Google login (a refresh token), as a sign-in
+/// through Zeron leaves it. Without one the CLI keeps its own default, so a
+/// Keychain login made elsewhere still runs.
+pub fn antigravity_reads_token_file(home: &Path) -> bool {
+    let has_unified = std::fs::read(antigravity_oauth_token_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|doc| json_has_nonempty_str(&doc, "/token/refresh_token"));
+    if has_unified {
+        return true;
+    }
+    std::fs::read(antigravity_token_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|token| json_has_nonempty_str(&token, "/refresh_token"))
+}
+
+/// Zero-friction migration from legacy `acp_token.json` to the unified CLI's
+/// `antigravity-oauth-token`. If `antigravity-oauth-token` does not yet hold
+/// a token and `acp_token.json` carries a non-empty `refresh_token`, writes a
+/// valid `consumer` OAuth token file with an expired placeholder access token
+/// so the unified CLI auto-refreshes it on first boot without re-login.
+pub fn ensure_antigravity_oauth_token(home: &Path) {
+    let dest = antigravity_oauth_token_file(home);
+    let already_populated = std::fs::read(&dest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|doc| {
+            json_has_nonempty_str(&doc, "/token/refresh_token")
+                || json_has_nonempty_str(&doc, "/token/access_token")
+        });
+    if already_populated {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(antigravity_token_file(home)) else {
+        return;
+    };
+    let Ok(legacy) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(refresh_token) = legacy
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let migrated = json!({
+        "token": {
+            "access_token": "expired",
+            "token_type": "Bearer",
+            "refresh_token": refresh_token,
+            "expiry": "2020-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer"
+    });
+    let Ok(payload) = serde_json::to_vec(&migrated) else {
+        return;
+    };
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    if write_private_file(&tmp, &payload).is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(contents)?;
+    file.flush()
+}
+
 /// The auth method Antigravity's server saved in `settings.json` (it records
 /// every successful `authenticate`), canonicalized the way sign-in reads it.
 /// `None` when nothing is saved or the file can't be read.
@@ -1003,6 +1544,63 @@ pub fn antigravity_saved_auth_method(home: &Path) -> Option<String> {
         .ok()
         .flatten()
         .map(|method| method.canonical)
+}
+
+/// Whether Antigravity's local conversation SQLite DB currently records an
+/// active (`PENDING` = 1 or `RUNNING` = 2) background task step (such as a
+/// `schedule` timer/cron or background command, all of which populate
+/// `task_details` and emit no open ACP `tool_call` frame while sleeping).
+///
+/// Checked only on the rare occasion that Antigravity's prompt-stall deadline
+/// elapses with zero wire or CCPA activity; missing DBs or schema differences
+/// fail closed (`false`) so genuinely wedged runs still settle.
+async fn antigravity_has_active_background_task(
+    run_env: &std::collections::BTreeMap<String, String>,
+    session_id: &str,
+) -> bool {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return false;
+    }
+    let home = run_env
+        .get("GEMINI_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| antigravity_home().ok());
+    let Some(home) = home else {
+        return false;
+    };
+    let db_path = home
+        .join("antigravity-acp")
+        .join("conversations")
+        .join(format!("{session_id}.db"));
+    tokio::task::spawn_blocking(move || antigravity_db_has_active_background_task(&db_path))
+        .await
+        .unwrap_or(false)
+}
+
+fn antigravity_db_has_active_background_task(db_path: &Path) -> bool {
+    if !db_path.is_file() {
+        return false;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    // CortexStepStatus::PENDING (1) / RUNNING (2) on steps that carry
+    // background `task_details` (timers, crons, background commands).
+    conn.query_row(
+        "SELECT 1 FROM steps WHERE status IN (1, 2) \
+         AND task_details IS NOT NULL AND length(task_details) > 0 LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 fn sign_in_auth_method(
@@ -1129,32 +1727,38 @@ fn antigravity_spec() -> AcpAgentSpec {
             use ReasoningLevel::{High, Low, Medium};
             vec![
                 Model {
+                    default: false,
                     id: "gemini-3.7-flash".into(),
                     label: "Gemini 3.7 Flash".into(),
+                    provider: None,
                     description: None,
                     reasoning_levels: vec![Low, Medium, High],
                     options: Vec::new(),
                 },
                 Model {
+                    default: false,
                     id: "gemini-3.1-pro".into(),
                     label: "Gemini 3.1 Pro".into(),
+                    provider: None,
                     description: None,
                     reasoning_levels: vec![Low, High],
                     options: Vec::new(),
                 },
             ]
         },
-        // No preemption: agy_acp_server 1.1.1 never answers a prompt (or any
-        // later one) when a cancel lands as it starts replying after a tool
-        // (verified on the wire). Steers wait for the turn end instead.
-        steering_mode: SteeringMode::TurnBoundary,
+        // Step-boundary preemption verified on agy_acp_server 1.5.0: cancelling
+        // mid-text, mid-tool, immediately on tool completion, and before any
+        // output settles `cancelled` and answers the follow-up cleanly.
+        steering_mode: SteeringMode::StepBoundary,
         reasoning_levels: &[],
         prompt_transform: identity_transform,
         effort_values: default_effort_values,
         ladder_extras: &[],
         prompt_complete_extension: false,
-        prompt_stall: None,
-        stall_hint: "The agent process is likely wedged.",
+        // Generous bound (30s past CCPA's own 300s HTTP timeout) so silent
+        // xhigh thinking never false-positives while wedged turns still settle.
+        prompt_stall: Some(Duration::from_secs(330)),
+        stall_hint: "Antigravity stopped responding. Send your message again to resume.",
         effort_in_model_id: true,
         // the personal oauth method is only the first-run default; sign-in
         // preserves any method already selected in antigravity's settings.
@@ -1201,6 +1805,307 @@ pub enum SignInProgress {
     /// the server is being downloaded before sign-in can start.
     /// the agent is waiting on the user at this sign-in url.
     OpenBrowser(String),
+    /// a line the sign-in printed (where a device code to type in shows);
+    /// raw, for the caller to scan and redact, never to show as it is.
+    Output(String),
+}
+
+/// How a registry agent's sign-in fails when it needs typed input: this,
+/// then the command to run in a terminal on the agent's device.
+pub const NEEDS_TERMINAL: &str = "needs a terminal: ";
+
+/// A sign-in method an agent offers in `initialize`'s `authMethods`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthMethod {
+    /// `authenticate` with this id: the agent signs in itself.
+    Agent(String),
+    /// A command run in a terminal: the agent's own launch with these
+    /// arguments after it (`type: "terminal"`), or, as the older
+    /// `_meta["terminal-auth"]` gives it, a `command` of its own with these
+    /// arguments alone (Kimi's `kimi login`).
+    Terminal {
+        command: Option<String>,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+}
+
+/// A registry agent's sign-in as it says it is
+/// ([`AcpHarness::registry_sign_in_state`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrySignIn {
+    pub signed_in: bool,
+    /// Who it's signed in as, when it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// It offers ACP's `logout`.
+    pub can_sign_out: bool,
+    pub methods: Vec<AuthMethodInfo>,
+}
+
+/// One way an agent offers to sign in (`initialize`'s `authMethods`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthMethodInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// "agent" (it signs in itself), "terminal" (a command, typed into) or
+    /// "env_var" (a key it reads from its environment).
+    pub kind: String,
+    /// The environment variable(s) an `env_var` method reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<String>,
+    /// Where to get the key, when the agent says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The methods `initialize` offers, each with its kind. (A method without a
+/// `type` is the agent's own; one with `_meta["terminal-auth"]` a terminal
+/// one.)
+fn auth_methods(initialized: &Value) -> Vec<AuthMethodInfo> {
+    initialized
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.len() <= 128)?;
+            let kind = m
+                .get("type")
+                .and_then(Value::as_str)
+                .or_else(|| m.pointer("/_meta/terminal-auth").map(|_| "terminal"))
+                .unwrap_or("agent");
+            if !matches!(kind, "agent" | "terminal" | "env_var") {
+                return None;
+            }
+            let description = m.get("description").and_then(Value::as_str);
+            // An agent method that says it's a key read from the environment
+            // (Factory Droid's "…set in the FACTORY_API_KEY environment
+            // variable"): a key to paste, as an `env_var` method is.
+            let named_var = (kind == "agent").then(|| description.and_then(env_var_named)).flatten();
+            let kind = if named_var.is_some() { "env_var" } else { kind };
+            let vars = match m.get("vars").and_then(Value::as_array) {
+                Some(vars) => vars
+                    .iter()
+                    .filter_map(|v| v.get("name").and_then(Value::as_str).or_else(|| v.as_str()))
+                    .map(str::to_owned)
+                    .collect(),
+                None => m
+                    .get("varName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(named_var)
+                    .map(|v| vec![v])
+                    .unwrap_or_default(),
+            };
+            Some(AuthMethodInfo {
+                id: id.to_owned(),
+                name: m.get("name").and_then(Value::as_str).unwrap_or(id).to_owned(),
+                description: m.get("description").and_then(Value::as_str).map(str::to_owned),
+                kind: kind.to_owned(),
+                vars,
+                link: m
+                    .get("link")
+                    .and_then(Value::as_str)
+                    .filter(|l| l.starts_with("https://"))
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// The environment variable a method's description says it reads a key
+/// from (`FOO_API_KEY`, `FOO_TOKEN`), when it says "environment variable".
+fn env_var_named(description: &str) -> Option<String> {
+    let lower = description.to_ascii_lowercase();
+    if !(lower.contains("environment variable") || lower.contains("env var")) {
+        return None;
+    }
+    description
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|word| {
+            word.len() >= 4
+                && word.len() <= 64
+                && word.contains('_')
+                && word.starts_with(|c: char| c.is_ascii_uppercase())
+                && (word.ends_with("KEY") || word.ends_with("TOKEN"))
+        })
+        .map(str::to_owned)
+}
+
+/// Who an agent says it's signed in as, in a `_meta` it sends: an email,
+/// else an account or user name, at most a level down.
+fn account_in(meta: Option<&Value>) -> Option<String> {
+    fn find(value: &Value, depth: u8) -> Option<String> {
+        let object = value.as_object()?;
+        for want in ["email", "account", "user", "username", "login"] {
+            for (key, v) in object {
+                let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+                if (key == want || key == format!("{want}email") || key == format!("{want}name"))
+                    && let Some(text) = v.as_str().map(str::trim).filter(|t| !t.is_empty() && t.len() <= 200)
+                {
+                    return Some(text.to_owned());
+                }
+            }
+        }
+        if depth == 0 {
+            return None;
+        }
+        object.values().find_map(|v| find(v, depth - 1))
+    }
+    find(meta?, 1)
+}
+
+/// The method `wanted` names, else the first the agent runs itself, else the
+/// first run as a command. (A method without a `type` is the agent's own;
+/// `env_var` methods, gone from the protocol, are passed over.)
+fn choose_auth_method(initialized: &Value, wanted: Option<&str>) -> Option<AuthMethod> {
+    let methods: Vec<&Value> = initialized
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .map(|m| m.iter().collect())
+        .unwrap_or_default();
+    let read = |m: &Value| -> Option<AuthMethod> {
+        let id = m.get("id").and_then(Value::as_str)?;
+        let kind = m
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| m.pointer("/_meta/terminal-auth").map(|_| "terminal"))
+            .unwrap_or("agent");
+        // (A key it reads from its environment isn't signed in this way:
+        // it's pasted, and kept in the agent's environment.)
+        let reads_a_key = m.get("description").and_then(Value::as_str).and_then(env_var_named).is_some();
+        match kind {
+            "agent" if reads_a_key && wanted.is_none() => None,
+            "agent" => Some(AuthMethod::Agent(id.to_owned())),
+            "terminal" => {
+                let legacy = m.pointer("/_meta/terminal-auth").filter(|v| v.is_object());
+                let spec = legacy.unwrap_or(m);
+                let command = legacy
+                    .and_then(|l| l.get("command"))
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.trim().is_empty())
+                    .map(str::to_owned);
+                let args = spec
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let env = spec
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .map(|e| {
+                        e.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(AuthMethod::Terminal { command, args, env })
+            }
+            _ => None,
+        }
+    };
+    if let Some(wanted) = wanted {
+        return methods
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(wanted))
+            .and_then(|m| read(m));
+    }
+    let all: Vec<AuthMethod> = methods.iter().filter_map(|m| read(m)).collect();
+    all.iter()
+        .find(|m| matches!(m, AuthMethod::Agent(_)))
+        .or_else(|| all.first())
+        .cloned()
+}
+
+/// The system's openers (`open`, `xdg-open`) as a sign-in sees them: a web
+/// address goes to `url_file` (beside it, the sign-in's own owner-only
+/// folder) instead of a browser here; anything else goes to the real one.
+#[cfg(unix)]
+fn login_openers(url_file: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = url_file.parent()?.join("openers");
+    std::fs::create_dir_all(&dir).ok()?;
+    for (name, real) in [("open", "/usr/bin/open"), ("xdg-open", "/usr/bin/xdg-open")] {
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in http://*|https://*) umask 077; \
+             printf '%s\\n' \"$a\" >> '{}'; exit 0;; esac; done\n\
+             [ -x {real} ] && exec {real} \"$@\"\nexit 1\n",
+            url_file.display().to_string().replace('\'', "'\\''")
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, script).ok()?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    Some(dir)
+}
+
+#[cfg(not(unix))]
+fn login_openers(_url_file: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// `dir` first on the child's PATH (as composed for it, else this process's).
+fn prepend_path(cmd: &mut Command, dir: &Path) {
+    let current = cmd
+        .as_std()
+        .get_envs()
+        .find(|(k, _)| *k == "PATH")
+        .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&current));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+/// Whether an ACP error says the agent isn't signed in: the protocol's
+/// `auth_required` (-32000), or its words.
+fn still_signed_out(error: &HarnessError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("-32000")
+        || text.contains("auth_required")
+        || text.contains("authentication required")
+        || text.contains("not logged in")
+        || text.contains("please log in")
+}
+
+/// Each line `stream` prints, reported (and any page in it opened).
+async fn report_lines(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    on_progress: std::sync::Arc<dyn Fn(SignInProgress) + Send + Sync>,
+) {
+    let mut lines = crate::lossy_lines::lossy_lines(stream);
+    while let Ok(Some(line)) = lines.next_line().await {
+        tracing::debug!(
+            target: "zeron_harness::acp",
+            "sign-in output: {}",
+            crate::redact::redact_output(&line)
+        );
+        if let Some(url) = sign_in_url(&line) {
+            on_progress(SignInProgress::OpenBrowser(url));
+        }
+        on_progress(SignInProgress::Output(line));
+    }
+}
+
+/// A word as a POSIX shell reads it back.
+fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 fn sign_in_url(line: &str) -> Option<String> {
@@ -1298,6 +2203,119 @@ pub struct AcpHarness {
     models_cache: crate::catalog::Catalog,
     workspace_commands: crate::skills::CommandDiscovery,
     devin_models: std::sync::Arc<devin_models::Catalog>,
+    /// Agents started before their chat's first message ([`Harness::prewarm`]),
+    /// by key: launched, their handshake left to the run.
+    warm: std::sync::Mutex<std::collections::HashMap<String, WarmAgent>>,
+}
+
+/// A parked warm start: the agent process and what it was launched with
+/// (its folder, MCP server, environment, and access mode: all `spawn_agent` takes).
+struct WarmAgent {
+    cwd: String,
+    mcp: Option<zeron_proto::McpServer>,
+    env: std::collections::BTreeMap<String, String>,
+    access: Option<AccessMode>,
+    spawned: Spawned,
+}
+
+/// Active `antigravity acp --login` paste-code sign-in process.
+pub struct AntigravityPasteLogin {
+    child: crate::process::Child,
+    stdin: Option<ChildStdin>,
+    url: String,
+    stderr_tail: crate::StderrTail,
+    kill_grace: Duration,
+}
+
+impl AntigravityPasteLogin {
+    /// The Google OAuth URL printed by `antigravity acp --login`.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Submit the pasted authorization code (or full callback URL) and wait
+    /// for the CLI to finish exchanging and persisting the OAuth token.
+    pub async fn complete(mut self, code: &str) -> Result<(), HarnessError> {
+        use tokio::io::AsyncWriteExt;
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            self.cancel().await;
+            return Err(HarnessError::Protocol("authorization code is empty".into()));
+        }
+        if let Some(mut stdin) = self.stdin.take() {
+            stdin
+                .write_all(format!("{trimmed}\n").as_bytes())
+                .await
+                .map_err(|e| {
+                    HarnessError::Protocol(format!("failed sending authorization code to Antigravity: {e}"))
+                })?;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        let status = match tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                return Err(HarnessError::Protocol(format!(
+                    "Antigravity sign-in process failed: {error}"
+                )));
+            }
+            Err(_) => {
+                shutdown_child(&mut self.child, self.kill_grace).await;
+                return Err(HarnessError::Protocol(
+                    "Antigravity sign-in did not complete within 60s".into(),
+                ));
+            }
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            let detail = match self.stderr_tail.snapshot() {
+                Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
+                _ => format!("exit status {status}"),
+            };
+            Err(HarnessError::Protocol(format!(
+                "Antigravity sign-in failed: {detail}"
+            )))
+        }
+    }
+
+    /// Abort an abandoned paste-code login cleanly.
+    pub async fn cancel(mut self) {
+        drop(self.stdin.take());
+        shutdown_child(&mut self.child, self.kill_grace).await;
+    }
+}
+
+/// Per-child resources whose lifetimes match the spawned ACP subprocess.
+struct ChildGuards {
+    _scratch: Option<ScratchDir>,
+    thoughts_proxy: Option<ccpa_thoughts::ThoughtsProxy>,
+}
+
+/// What `spawn_agent` hands a run.
+type Spawned = (ChildGuards, Child, crate::StderrTail, CancellationToken);
+
+fn lock_warm<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// End a warm start no message reached.
+async fn retire_warm(warm: WarmAgent, kill_grace: Duration) {
+    let (guards, mut child, _, _) = warm.spawned;
+    drop(child.stdin.take());
+    child.shutdown(kill_grace).await;
+    drop(guards);
+}
+
+/// [`retire_warm`], in the background.
+fn spawn_retire(warm: WarmAgent, kill_grace: Duration) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(retire_warm(warm, kill_grace));
+        }
+        // (No runtime: the child is killed on drop.)
+        Err(_) => drop(warm),
+    }
 }
 
 impl AcpHarness {
@@ -1319,16 +2337,17 @@ impl AcpHarness {
             models_cache: crate::catalog::Catalog::default(),
             workspace_commands: crate::skills::CommandDiscovery::default(),
             devin_models: Default::default(),
+            warm: Default::default(),
         }
     }
 
-    /// The access mode `request` runs with: its own when this agent honors
-    /// it, else full access — as is any auto-approve run.
-    fn access_for(&self, request: &RunRequest) -> AccessMode {
-        if request.auto_approve || !self.spec.access_modes.contains(&request.access) {
-            AccessMode::FullAccess
+    /// Resolve access before launching. Auto must never become full access
+    /// just because an agent cannot honor it.
+    fn access_for(&self, request: &RunRequest) -> Option<AccessMode> {
+        if request.auto_approve {
+            Some(AccessMode::FullAccess)
         } else {
-            request.access
+            request.access.honored_by(self.spec.access_modes)
         }
     }
 
@@ -1342,75 +2361,303 @@ impl AcpHarness {
         Self::with_spec(grok_spec())
     }
 
+    /// fx native ACP server.
+    pub fn fx() -> Self {
+        Self::with_spec(fx_spec())
+    }
+
     /// Hermes Agent (`hermes acp`) — Nous Research's native ACP server.
     pub fn hermes() -> Self {
         Self::with_spec(hermes_spec())
     }
 
-    /// google antigravity over its acp server (`agy_acp_server`).
+    /// An agent added from the ACP registry, launched from its record
+    /// ([`crate::acp_registry`]): the generic harness, the same for every
+    /// registry agent. `name` is how it's shown.
+    pub fn registry(agent: zeron_proto::RegistryAgent, name: &str) -> Self {
+        Self::with_spec(registry_spec(agent, name))
+    }
+
+    /// Google Antigravity over its unified CLI (`antigravity acp`) or legacy
+    /// `agy_acp_server`.
     pub fn antigravity() -> Self {
         Self::with_spec(antigravity_spec())
             .with_model_discovery_timeout(ANTIGRAVITY_DISCOVERY_TIMEOUT)
     }
 
-    /// Exercise only official gateway initialization and model discovery. The
-    /// caller serves a private loopback catalog; no prompt or inference is sent.
-    pub async fn probe_managed_gateway(&self, context: &crate::RunContext) -> Result<(), HarnessError> {
-        crate::validate_inference_route(self.id(), Some(context))?;
-        let route = context.inference.as_ref().filter(|route|
-            self.id() == HarnessId::Antigravity && route.provider == "antigravity")
-            .ok_or_else(|| HarnessError::Protocol("Antigravity gateway route required".into()))?;
-        let workspace = ScratchDir::new("antigravity-metadata")?;
-        let (_scratch, mut child, _stderr, prompted) = self
-            .spawn_agent(
-                workspace.path().to_str(),
-                true,
-                &[],
-                None,
-                &Default::default(),
-                Some(context),
-            )
+    /// Whether this Antigravity harness currently resolves to Google's unified
+    /// `antigravity` CLI (as opposed to a legacy `agy_acp_server` or test fixture).
+    pub fn uses_unified_antigravity_cli(&self) -> bool {
+        self.spec.id == HarnessId::Antigravity
+            && self
+                .executable_path()
+                .is_some_and(|path| is_unified_antigravity_cli(&path))
+    }
+
+    /// The unified CLI's own quota report (`antigravity usage --json`): its
+    /// `command.data` (`groups`, each with `buckets` carrying `window`,
+    /// `remaining_fraction` and `reset_time`), for the login the CLI finds
+    /// on its own: on macOS since 1.5.16, the login Keychain's, which no
+    /// token file holds. Nothing secret passes through here.
+    pub async fn antigravity_usage_report(&self, gemini_home: &Path) -> Result<Value, HarnessError> {
+        use tokio::io::AsyncReadExt;
+        let (exe, _) = self.resolve_program(false).await?;
+        let mut cmd = Command::new(&exe);
+        cmd.args(["usage", "--json"]);
+        crate::compose_child_path(&mut cmd, &exe);
+        self.configure_adapter_environment(&mut cmd, &exe);
+        if let Some(home) = crate::executable::home_dir() {
+            cmd.current_dir(home);
+        }
+        cmd.env("GEMINI_HOME", gemini_home)
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        let mut out = Vec::new();
+        let read = match child.stdout.take() {
+            Some(mut stdout) => {
+                tokio::time::timeout(Duration::from_secs(30), stdout.read_to_end(&mut out)).await
+            }
+            None => Ok(Ok(0)),
+        };
+        shutdown_child(&mut child, self.kill_grace).await;
+        match read {
+            Err(_) => return Err(HarnessError::Protocol("Antigravity's usage report timed out".into())),
+            Ok(Err(error)) => return Err(HarnessError::Io(error)),
+            Ok(Ok(_)) => {}
+        }
+        let report: Value = serde_json::from_slice(&out)
+            .map_err(|_| HarnessError::Protocol("Antigravity's usage report wasn't JSON".into()))?;
+        if report.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+            return Err(HarnessError::Protocol("Antigravity couldn't report its usage".into()));
+        }
+        report
+            .pointer("/command/data")
+            .filter(|data| data.get("groups").is_some_and(Value::is_array))
+            .cloned()
+            .ok_or_else(|| HarnessError::Protocol("Antigravity's usage report has no limits".into()))
+    }
+
+    /// Start Google's unified Antigravity CLI OAuth sign-in in file-storage
+    /// paste-code mode (`antigravity acp --login`), writing credentials to
+    /// `<gemini_home>/antigravity-acp/antigravity-oauth-token` without touching
+    /// the OS keyring.
+    pub async fn start_antigravity_paste_login(
+        &self,
+        gemini_home: &Path,
+    ) -> Result<AntigravityPasteLogin, HarnessError> {
+        let (exe, _) = self.resolve_program(false).await?;
+        let mut cmd = Command::new(&exe);
+        cmd.args(["acp", "--login", "--disable-telemetry"])
+            .arg("--gemini-dir")
+            .arg(gemini_home)
+            .args(["--app-data-dir", "antigravity-acp"]);
+        crate::compose_child_path(&mut cmd, &exe);
+        self.configure_adapter_environment(&mut cmd, &exe);
+        if let Some(home) = crate::executable::home_dir() {
+            cmd.current_dir(home);
+        }
+        cmd.env("GEMINI_HOME", gemini_home)
+            .env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        if let Ok(browser) = noop_browser() {
+            cmd.env("BROWSER", browser);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stderr_tail = crate::StderrTail::default();
+        let (url_tx, mut url_rx) = mpsc::channel::<String>(4);
+
+        let spawn_reader = |reader: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+                            tx: mpsc::Sender<String>,
+                            tail: Option<crate::StderrTail>| {
+            if let Some(stream) = reader {
+                tokio::spawn(async move {
+                    let mut lines = crate::lossy_lines::lossy_lines(stream);
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(t) = &tail {
+                            t.push(&line);
+                        }
+                        if let Some(url) = sign_in_url(&line) {
+                            let _ = tx.try_send(url);
+                        }
+                    }
+                    if let Some(t) = &tail {
+                        t.close();
+                    }
+                });
+            }
+        };
+        spawn_reader(
+            stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            url_tx.clone(),
+            None,
+        );
+        spawn_reader(
+            stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            url_tx,
+            Some(stderr_tail.clone()),
+        );
+
+        let url = match tokio::time::timeout(Duration::from_secs(30), url_rx.recv()).await {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                shutdown_child(&mut child, self.kill_grace).await;
+                let detail = match stderr_tail.snapshot() {
+                    Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
+                    _ => "Antigravity exited before printing a sign-in URL".to_owned(),
+                };
+                return Err(HarnessError::Protocol(format!(
+                    "Antigravity sign-in did not start: {detail}"
+                )));
+            }
+            Err(_) => {
+                shutdown_child(&mut child, self.kill_grace).await;
+                return Err(HarnessError::Protocol(
+                    "Antigravity sign-in did not print a sign-in URL within 30s".into(),
+                ));
+            }
+        };
+        Ok(AntigravityPasteLogin {
+            child,
+            stdin,
+            url,
+            stderr_tail,
+            kill_grace: self.kill_grace,
+        })
+    }
+
+    /// Refresh a unified Antigravity CLI OAuth token JSON by booting an
+    /// isolated headless `antigravity acp` session in a temporary `GEMINI_HOME`
+    /// and reading back the refreshed `antigravity-oauth-token`. Never touches
+    /// the user's live `~/.gemini` directory or OS keyring.
+    pub async fn refresh_antigravity_oauth_token(
+        &self,
+        token_json: &Value,
+    ) -> Result<Value, HarnessError> {
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn shred_file(path: &Path) {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let zeros = vec![0u8; meta.len().min(64 * 1024) as usize];
+                let _ = std::fs::write(path, zeros);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zeron-agy-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let _cleanup = TempCleanup(tmp_dir.clone());
+        let token_path = antigravity_oauth_token_file(&tmp_dir);
+        if let Some(parent) = token_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_vec(token_json).map_err(|e| {
+            HarnessError::Protocol(format!("invalid Antigravity token JSON: {e}"))
+        })?;
+        write_private_file(&token_path, &payload)?;
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "GEMINI_HOME".into(),
+            tmp_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "SSH_CONNECTION".into(),
+            ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
+        );
+        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
+        env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
+
+        let (_guards, mut child, stderr_tail, sign_in_prompted) = self
+            .spawn_agent(None, false, &[], None, &env, false, None)
             .await?;
-        let (client, mut incoming) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(stdin), Some(stdout)) => client_with_sign_in_prompt(stdin, stdout, self.id(), &prompted),
+        let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => {
+                client_with_sign_in_prompt(stdin, stdout, self.spec.id, &sign_in_prompted)
+            }
             _ => {
                 child.shutdown(self.kill_grace).await;
+                shred_file(&token_path);
                 return Err(HarnessError::Protocol("agent child has no stdio".into()));
             }
         };
-        let flow = async {
-            client.request("initialize", managed_initialize_params(self.id(), true)).await?;
-            request_draining(
-                &client,
-                &mut incoming,
-                AccessMode::FullAccess,
-                "authenticate",
-                gateway_auth_params(route),
-            )
-            .await?;
-            request_draining(
-                &client,
-                &mut incoming,
-                AccessMode::FullAccess,
-                "session/new",
-                json!({
-                "cwd":workspace.path(),"mcpServers":[]
-                }),
-            )
-            .await?;
-            Ok(())
+        let drain = tokio::spawn(drain_discovery_incoming(client.clone(), incoming));
+        let cwd = tmp_dir.to_string_lossy().into_owned();
+        let probe = async {
+            client
+                .request("initialize", initialize_params(self.spec.id))
+                .await?;
+            client
+                .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+                .await?;
+            Ok::<(), HarnessError>(())
         };
-        let result = tokio::time::timeout(Duration::from_secs(60), flow).await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            unless_sign_in_prompted(probe, &sign_in_prompted, self.spec.display_name),
+        )
+        .await;
+        client.close_stdin_for_teardown();
         child.shutdown(self.kill_grace).await;
-        result.map_err(|_| HarnessError::Protocol("Antigravity gateway metadata timed out".into()))?
+        drain.abort();
+
+        let refreshed = std::fs::read(&token_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        shred_file(&token_path);
+
+        match outcome {
+            Ok(Ok(())) => refreshed.ok_or_else(|| {
+                HarnessError::Protocol("Antigravity did not write a refreshed OAuth token".into())
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                let detail = match stderr_tail.snapshot() {
+                    Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
+                    _ => "timed out after 20s".to_owned(),
+                };
+                Err(HarnessError::Protocol(format!(
+                    "Antigravity token refresh failed: {detail}"
+                )))
+            }
+        }
     }
 
     /// sign the agent out with acp `logout`, clearing the credentials its
     /// sign-in stored.
     pub async fn sign_out(&self) -> Result<(), HarnessError> {
         let home = std::env::var("HOME").ok();
-        let (_scratch, mut child, _stderr, sign_in_prompted) = self
-            .spawn_agent(home.as_deref(), false, &[], None, &Default::default(), None)
+        let (_guards, mut child, _stderr, sign_in_prompted) = self
+            .spawn_agent(
+                home.as_deref(),
+                false,
+                &[],
+                None,
+                &Default::default(),
+                false,
+                None,
+            )
             .await?;
         let (client, mut incoming) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => {
@@ -1487,12 +2734,10 @@ impl AcpHarness {
         };
         let accept_url = move |url: &str| url_filter.is_none_or(|accept| accept(url));
         let (exe, args) = self.resolve_program(false).await?;
-        let gemini_home = if self.spec.id == HarnessId::Antigravity {
-            Some(env.iter().find(|(key, _)| key == "GEMINI_HOME")
-                .map(|(_, value)| PathBuf::from(value))
-                .map(Ok).unwrap_or_else(antigravity_paths::home)?)
-        } else { None };
-        let configured_method = gemini_home
+        let gemini_home = (self.spec.id == HarnessId::Antigravity)
+            .then(antigravity_paths::home)
+            .transpose()?;
+        let configured_method = signs_in_to(&env, gemini_home.as_deref())
             .as_ref()
             .map(|home| {
                 configured_auth_method_in(&home.join("antigravity-acp").join("settings.json"))
@@ -1509,28 +2754,22 @@ impl AcpHarness {
         if let Some(home) = gemini_home {
             cmd.env("GEMINI_HOME", home);
         }
+        self.registry_environment(&mut cmd);
         if let Some(browser) = browser {
             cmd.env("BROWSER", browser);
         }
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let scratch = if self.spec.id == HarnessId::Antigravity {
-            Some(ScratchDir::new("antigravity-auth")?)
-        } else { self.adapter_scratch()? };
+        let scratch = self.adapter_scratch()?;
         if let Some(dir) = &scratch {
             dir.apply(&mut cmd);
-            if self.spec.id == HarnessId::Antigravity {
-                // ACP's one-shot OAuth callback must never receive preview probes.
-                std::fs::write(dir.path().join("auth"), "")?;
-                cmd.current_dir(dir.path()).args(["--flagfile", "auth"]);
-            }
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
             let home = std::env::var_os("HOME");
             let cwd = home.as_deref().map(std::path::Path::new);
             crate::executable::spawn_error(e, cwd, || crate::executable::binary_hint(&exe))
@@ -1602,6 +2841,465 @@ impl AcpHarness {
                 SIGN_IN_TIMEOUT.as_secs() / 60
             ))),
         }
+    }
+
+    /// A registry agent's own sign-in, the same for every one: what its
+    /// `initialize` offers (`authMethods`), the one `method` names, else
+    /// the first `agent` method (the agent signs in itself, through
+    /// `authenticate`), else the first `terminal` one (its command run here
+    /// with the method's arguments, no terminal attached). Either way the
+    /// browser is the caller's (`$BROWSER`, captured), its page reported as
+    /// [`SignInProgress::OpenBrowser`], and every line it prints as
+    /// [`SignInProgress::Output`] (a device code). A terminal method that
+    /// stops for typed input fails with [`NEEDS_TERMINAL`] and the command
+    /// to run in a terminal instead.
+    pub async fn sign_in_registry(
+        &self,
+        options: SignInOptions,
+        on_progress: impl Fn(SignInProgress) + Send + Sync + 'static,
+    ) -> Result<(), HarnessError> {
+        let SignInOptions {
+            browser, method, env, ..
+        } = options;
+        let display_name = self.spec.display_name;
+        let on_progress: std::sync::Arc<dyn Fn(SignInProgress) + Send + Sync> =
+            std::sync::Arc::new(on_progress);
+        let (exe, args) = self.resolve_program(false).await?;
+        // A page the agent opens however it opens one: `$BROWSER`, or the
+        // system's opener (macOS `open`, `xdg-open`, as npm's `open` and
+        // most CLIs call it), recorded where the caller reads it, never
+        // opened here (the app opens it on the device the person is at).
+        let openers = env
+            .iter()
+            .find(|(k, _)| k == "ZERON_LOGIN_URL_FILE")
+            .and_then(|(_, file)| login_openers(Path::new(file)));
+        let command = |extra: &[String], extra_env: &[(String, String)]| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(&args).args(extra);
+            crate::compose_child_path(&mut cmd, &exe);
+            if let Some(home) = std::env::var_os("HOME") {
+                cmd.current_dir(home);
+            }
+            self.registry_environment(&mut cmd);
+            if let Some(browser) = &browser {
+                cmd.env("BROWSER", browser);
+            }
+            for (key, value) in &env {
+                cmd.env(key, value);
+            }
+            for (key, value) in extra_env {
+                cmd.env(key, value);
+            }
+            if let Some(dir) = &openers {
+                prepend_path(&mut cmd, dir);
+            }
+            cmd
+        };
+        // What it offers.
+        let mut cmd = command(&[], &[]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(report_lines(stderr, on_progress.clone()));
+        }
+        let (client, mut incoming) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => {
+                let on_progress = on_progress.clone();
+                RpcClient::with_stdout_observer(
+                    stdin,
+                    stdout,
+                    Some(Box::new(move |line| {
+                        if let Some(url) = sign_in_url(line) {
+                            on_progress(SignInProgress::OpenBrowser(url));
+                        }
+                    })),
+                )
+            }
+            _ => {
+                shutdown_child(&mut child, self.kill_grace).await;
+                return Err(HarnessError::Protocol("agent child has no stdio".into()));
+            }
+        };
+        let mut params = initialize_params(self.spec.id);
+        // Terminal methods are offered only to a client that says it runs
+        // them: as the protocol now says it, and as older agents read it.
+        params["clientCapabilities"]["auth"] = json!({ "terminal": true });
+        params["clientCapabilities"]["_meta"]["terminal-auth"] = json!(true);
+        // A page it asks to have opened (`elicitation/create`, `url` mode).
+        params["clientCapabilities"]["elicitation"] = json!({ "url": {} });
+        let initialized = match tokio::time::timeout(self.handshake_timeout, client.request("initialize", params)).await {
+            Ok(Ok(initialized)) => initialized,
+            Ok(Err(error)) => {
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                return Err(error);
+            }
+            Err(_) => {
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                return Err(HarnessError::Protocol(format!("{display_name} didn't start its sign-in")));
+            }
+        };
+        let chosen = choose_auth_method(&initialized, method.as_deref());
+        let Some(chosen) = chosen else {
+            client.close_stdin_for_teardown();
+            shutdown_child(&mut child, self.kill_grace).await;
+            return Err(HarnessError::Protocol(format!("{display_name} offers no sign-in")));
+        };
+        // How it signs in through its own command, if it does: a terminal
+        // method, else, for an agent that says it signs in in a terminal
+        // (`agentCapabilities._meta["terminal-auth"]`), its own CLI with no
+        // ACP arguments (Factory Droid's `droid`, whose `/login` is there).
+        let terminal_method = choose_auth_method(&initialized, None)
+            .into_iter()
+            .chain(
+                initialized
+                    .get("authMethods")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| choose_auth_method(&json!({ "authMethods": [m] }), None)),
+            )
+            .find(|m| matches!(m, AuthMethod::Terminal { .. }));
+        let signs_in_in_terminal = initialized
+            .pointer("/agentCapabilities/_meta/terminal-auth")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
+        let own_cli = || -> Vec<String> {
+            // The launch less the registry's ACP arguments at its end.
+            let acp_args = self
+                .spec
+                .id
+                .registry()
+                .and_then(crate::acp_registry::record)
+                .map(|r| r.args)
+                .unwrap_or_default();
+            let keep = if args.ends_with(&acp_args) { args.len() - acp_args.len() } else { args.len() };
+            std::iter::once(exe.display().to_string()).chain(args[..keep].iter().cloned()).collect()
+        };
+        match chosen {
+            AuthMethod::Agent(id) => {
+                // ACP's own order: a session first, and `authenticate` only
+                // when it answers auth_required. Signed in already: done.
+                // Some agents start their sign-in there (Factory Droid mints
+                // its device code in that answer, and its `authenticate`
+                // then opens the page and waits for the pairing).
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+                let can_log_out = initialized.pointer("/agentCapabilities/auth/logout").is_some();
+                let pages = on_progress.clone();
+                let on_page = move |url: String| pages(SignInProgress::OpenBrowser(url));
+                let on_page: &(dyn Fn(String) + Send + Sync) = &on_page;
+                let mut verified: Result<(), HarnessError> = Ok(());
+                for round in 0..2 {
+                    let first = tokio::time::timeout(
+                        self.model_discovery_timeout * 3,
+                        request_draining_with(
+                            &client,
+                            &mut incoming,
+                            AccessMode::FullAccess,
+                            "session/new",
+                            json!({ "cwd": home, "mcpServers": [] }),
+                            Some(on_page),
+                        ),
+                    )
+                    .await;
+                    match first {
+                        Ok(Ok(_)) => {
+                            client.close_stdin_for_teardown();
+                            shutdown_child(&mut child, self.kill_grace).await;
+                            return Ok(());
+                        }
+                        // What it said (a device code to type in) is the
+                        // sign-in's to show.
+                        Ok(Err(error)) if still_signed_out(&error) => {
+                            for line in error.to_string().lines().filter(|l| !l.trim().is_empty()) {
+                                on_progress(SignInProgress::Output(line.trim().to_owned()));
+                            }
+                        }
+                        _ => {}
+                    }
+                    let flow = request_draining_with(
+                        &client,
+                        &mut incoming,
+                        AccessMode::FullAccess,
+                        "authenticate",
+                        json!({ "methodId": id }),
+                        Some(on_page),
+                    );
+                    let result = match tokio::time::timeout(SIGN_IN_TIMEOUT, flow).await {
+                        Ok(outcome) => outcome.map(|_| ()),
+                        Err(_) => Err(HarnessError::Protocol(format!(
+                            "{display_name} sign-in did not finish within {} minutes",
+                            SIGN_IN_TIMEOUT.as_secs() / 60
+                        ))),
+                    };
+                    // Signed in only if a session starts: some agents answer
+                    // `authenticate` at once and sign nothing in.
+                    verified = match result {
+                        Ok(()) => {
+                            let probe = request_draining_with(
+                                &client,
+                                &mut incoming,
+                                AccessMode::FullAccess,
+                                "session/new",
+                                json!({ "cwd": home, "mcpServers": [] }),
+                            Some(on_page),
+                            );
+                            match tokio::time::timeout(self.model_discovery_timeout * 3, probe).await {
+                                Ok(Err(error)) if still_signed_out(&error) => Err(error),
+                                // Started, or failed for another reason than
+                                // sign-in (its models, its network): signed in.
+                                _ => Ok(()),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    // Still signed out: credentials it holds and rejects
+                    // ("Authentication failed") keep some agents from starting
+                    // a new sign-in at all (Factory Droid mints no code then,
+                    // and its `authenticate` does nothing). Once, those go
+                    // (ACP's `logout`, offered as `auth.logout`), and the
+                    // sign-in starts over.
+                    let rejected = matches!(&verified, Err(error) if still_signed_out(error));
+                    if !(rejected && can_log_out && round == 0) {
+                        break;
+                    }
+                    let logout = request_draining_with(
+                        &client,
+                        &mut incoming,
+                        AccessMode::FullAccess,
+                        "logout",
+                        json!({}),
+                        Some(on_page),
+                    );
+                    if !matches!(tokio::time::timeout(SIGN_OUT_TIMEOUT, logout).await, Ok(Ok(_))) {
+                        break;
+                    }
+                }
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                match verified {
+                    Ok(()) => Ok(()),
+                    Err(error) if still_signed_out(&error) => match terminal_method {
+                        Some(method) => {
+                            self.terminal_sign_in(method, &exe, &args, &command, &on_progress).await
+                        }
+                        None if signs_in_in_terminal => {
+                            let line = own_cli().iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+                            Err(HarnessError::Protocol(format!("{NEEDS_TERMINAL}{line}")))
+                        }
+                        None => Err(HarnessError::Protocol(format!(
+                            "{display_name} still isn't signed in: {error}"
+                        ))),
+                    },
+                    Err(error) => Err(error),
+                }
+            }
+            terminal @ AuthMethod::Terminal { .. } => {
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                self.terminal_sign_in(terminal, &exe, &args, &command, &on_progress).await
+            }
+        }
+    }
+
+    /// Whether a registry agent is signed in, asked without signing it in:
+    /// `initialize`, then a session (ACP's own test; one refused with
+    /// `auth_required` is signed out). Who it's signed in as, when it says
+    /// (an email or account in its `_meta`), and the ways it offers to
+    /// sign in. Errs when it can't tell (it didn't start, it timed out).
+    pub async fn registry_sign_in_state(&self) -> Result<RegistrySignIn, HarnessError> {
+        let (mut child, client, mut incoming, initialized) = self.start_registry().await?;
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let session = tokio::time::timeout(
+            self.model_discovery_timeout * 3,
+            request_draining(
+                &client,
+                &mut incoming,
+                AccessMode::FullAccess,
+                "session/new",
+                json!({ "cwd": home, "mcpServers": [] }),
+            ),
+        )
+        .await;
+        client.close_stdin_for_teardown();
+        shutdown_child(&mut child, self.kill_grace).await;
+        let display_name = self.spec.display_name;
+        let signed_in = match session {
+            Ok(Ok(started)) => Some(started),
+            Ok(Err(error)) if still_signed_out(&error) => None,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(HarnessError::Protocol(format!("{display_name} didn't say whether it's signed in")));
+            }
+        };
+        let account = signed_in
+            .as_ref()
+            .and_then(|started| account_in(started.get("_meta")))
+            .or_else(|| account_in(initialized.get("_meta")))
+            .or_else(|| account_in(initialized.pointer("/agentInfo/_meta")));
+        Ok(RegistrySignIn {
+            signed_in: signed_in.is_some(),
+            account,
+            can_sign_out: initialized.pointer("/agentCapabilities/auth/logout").is_some(),
+            methods: auth_methods(&initialized),
+        })
+    }
+
+    /// Signs a registry agent out (ACP's `logout`, where it offers one).
+    pub async fn sign_out_registry(&self) -> Result<(), HarnessError> {
+        let (mut child, client, mut incoming, initialized) = self.start_registry().await?;
+        let display_name = self.spec.display_name;
+        let outcome = if initialized.pointer("/agentCapabilities/auth/logout").is_none() {
+            Err(HarnessError::Protocol(format!("{display_name} doesn't offer signing out")))
+        } else {
+            let logout = request_draining(&client, &mut incoming, AccessMode::FullAccess, "logout", json!({}));
+            match tokio::time::timeout(SIGN_OUT_TIMEOUT, logout).await {
+                Ok(outcome) => outcome.map(|_| ()),
+                Err(_) => Err(HarnessError::Protocol(format!("{display_name} didn't finish signing out"))),
+            }
+        };
+        client.close_stdin_for_teardown();
+        shutdown_child(&mut child, self.kill_grace).await;
+        outcome
+    }
+
+    /// A registry agent started and initialized as a sign-in client
+    /// (terminal sign-ins offered), its output discarded.
+    async fn start_registry(&self) -> Result<(crate::process::Child, RpcClient, mpsc::Receiver<Incoming>, Value), HarnessError> {
+        let display_name = self.spec.display_name;
+        let (exe, args) = self.resolve_program(false).await?;
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args);
+        crate::compose_child_path(&mut cmd, &exe);
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.current_dir(home);
+        }
+        self.registry_environment(&mut cmd);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => RpcClient::new(stdin, stdout),
+            _ => {
+                shutdown_child(&mut child, self.kill_grace).await;
+                return Err(HarnessError::Protocol("agent child has no stdio".into()));
+            }
+        };
+        let mut params = initialize_params(self.spec.id);
+        params["clientCapabilities"]["auth"] = json!({ "terminal": true });
+        params["clientCapabilities"]["_meta"]["terminal-auth"] = json!(true);
+        match tokio::time::timeout(self.handshake_timeout, client.request("initialize", params)).await {
+            Ok(Ok(initialized)) => Ok((child, client, incoming, initialized)),
+            Ok(Err(error)) => {
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                Err(error)
+            }
+            Err(_) => {
+                client.close_stdin_for_teardown();
+                shutdown_child(&mut child, self.kill_grace).await;
+                Err(HarnessError::Protocol(format!("{display_name} didn't start")))
+            }
+        }
+    }
+
+    /// A terminal method run headless: a login that only needs the browser
+    /// finishes; one that stops for typed input meets the end of its input
+    /// and fails, handed to a terminal with its command ([`NEEDS_TERMINAL`]).
+    async fn terminal_sign_in(
+        &self,
+        method: AuthMethod,
+        exe: &Path,
+        args: &[String],
+        command: &(dyn Fn(&[String], &[(String, String)]) -> Command + Sync),
+        on_progress: &std::sync::Arc<dyn Fn(SignInProgress) + Send + Sync>,
+    ) -> Result<(), HarnessError> {
+        let display_name = self.spec.display_name;
+        let AuthMethod::Terminal { command: own, args: extra, env: extra_env } = method else {
+            return Err(HarnessError::Protocol("not a terminal sign-in".into()));
+        };
+        // Its own command (the older `_meta` form): that program with these
+        // arguments alone; a bare name is the agent's (its install) or on
+        // PATH. Else the agent's launch with these arguments after it.
+        let (mut cmd, line): (Command, Vec<String>) = match own {
+            Some(program) => {
+                let path = PathBuf::from(&program);
+                let resolved = if path.is_absolute() {
+                    path
+                } else if exe.file_name().is_some_and(|n| n == path.as_os_str()) {
+                    exe.to_path_buf()
+                } else {
+                    find_on_paths(&program, Vec::new()).unwrap_or(path)
+                };
+                let mut cmd = command(&[], &extra_env);
+                let mut replaced = Command::new(&resolved);
+                replaced.args(&extra);
+                crate::compose_child_path(&mut replaced, &resolved);
+                if let Some(home) = std::env::var_os("HOME") {
+                    replaced.current_dir(home);
+                }
+                // (The environment the agent's own launch gets, kept.)
+                self.registry_environment(&mut replaced);
+                for (key, value) in cmd.as_std().get_envs() {
+                    if let Some(value) = value {
+                        replaced.env(key, value);
+                    }
+                }
+                cmd = replaced;
+                let line = std::iter::once(resolved.display().to_string()).chain(extra.iter().cloned()).collect();
+                (cmd, line)
+            }
+            None => {
+                let cmd = command(&extra, &extra_env);
+                let line = std::iter::once(exe.display().to_string())
+                    .chain(args.iter().cloned())
+                    .chain(extra.iter().cloned())
+                    .collect();
+                (cmd, line)
+            }
+        };
+        cmd.env("TERM", "dumb")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut login = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(exe))
+        })?;
+        let mut readers = Vec::new();
+        if let Some(out) = login.stdout.take() {
+            readers.push(tokio::spawn(report_lines(out, on_progress.clone())));
+        }
+        if let Some(err) = login.stderr.take() {
+            readers.push(tokio::spawn(report_lines(err, on_progress.clone())));
+        }
+        let status = match tokio::time::timeout(SIGN_IN_TIMEOUT, login.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                shutdown_child(&mut login, self.kill_grace).await;
+                return Err(HarnessError::Protocol(format!(
+                    "{display_name} sign-in did not finish within {} minutes",
+                    SIGN_IN_TIMEOUT.as_secs() / 60
+                )));
+            }
+        };
+        for reader in readers {
+            let _ = reader.await;
+        }
+        if status.success() {
+            return Ok(());
+        }
+        let line = line.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        Err(HarnessError::Protocol(format!("{NEEDS_TERMINAL}{line}")))
     }
 
     /// Use a fixed agent binary instead of PATH/known-location resolution.
@@ -1693,17 +3391,47 @@ impl AcpHarness {
         crate::archive_install::installed_entry(self.spec.archive.as_ref()?)
     }
 
+    fn antigravity_launch_args(&self, program: &Path, spec_args: &[String]) -> Vec<String> {
+        if self.spec.id == HarnessId::Antigravity && is_unified_antigravity_cli(program) {
+            vec!["acp".to_owned(), "--disable-telemetry".to_owned()]
+        } else {
+            spec_args.to_vec()
+        }
+    }
+
     fn resolve_launch(&self) -> Result<Launch, HarnessError> {
         let spec_args: Vec<String> = self.spec.args.iter().map(|a| a.to_string()).collect();
+        if let (HarnessId::Registry(agent), None) = (self.spec.id, &self.executable) {
+            let (program, args, _env) = crate::acp_registry::launch(agent)?;
+            return Ok(Launch::Program(program, args));
+        }
         if let Some(p) = &self.executable {
-            return crate::executable::validate_native_override(p)
-                .map(|program| Launch::Program(program, spec_args));
+            return crate::executable::validate_native_override(p).map(|program| {
+                let args = self.antigravity_launch_args(&program, &spec_args);
+                Launch::Program(program, args)
+            });
         }
         if let Some(p) = std::env::var_os(self.spec.env_override)
             && !p.is_empty()
         {
-            return crate::executable::validate_native_override(&PathBuf::from(p))
-                .map(|program| Launch::Program(program, spec_args));
+            return crate::executable::validate_native_override(&PathBuf::from(p)).map(|program| {
+                let args = self.antigravity_launch_args(&program, &spec_args);
+                Launch::Program(program, args)
+            });
+        }
+        // For Antigravity, prefer Zeron's managed install before falling back
+        // to legacy `agy_acp_server` on PATH (and never pick up an IDE wrapper
+        // named `antigravity` from PATH unless explicitly overridden).
+        if self.spec.id == HarnessId::Antigravity {
+            if let Some(entry) = self.installed_archive_entry() {
+                let args = self.antigravity_launch_args(&entry, &spec_args);
+                return Ok(Launch::Archive { entry, args });
+            }
+            if let Some(found) = self.find_server() {
+                let args = self.antigravity_launch_args(&found, &spec_args);
+                return Ok(Launch::Program(found, args));
+            }
+            return Err(HarnessError::NotInstalled(self.spec.install_hint.into()));
         }
         if let Some(found) = self.find_server() {
             return Ok(Launch::Program(found, spec_args));
@@ -1806,20 +3534,25 @@ impl AcpHarness {
     }
 
     fn configure_adapter_environment(&self, cmd: &mut Command, executable: &Path) {
-        if self.spec.id != HarnessId::Antigravity {
-            return;
+        if self.spec.id == HarnessId::Antigravity
+            && let Some(parent) = executable.parent()
+        {
+            let sibling = parent.join("localharness_external");
+            if sibling.is_file() {
+                cmd.env("ANTIGRAVITY_HARNESS_PATH", sibling);
+                cmd.env("PYTHONUNBUFFERED", "1");
+            }
         }
-        // A PATH symlink leaves the release's harness beside the link's target.
-        let target = std::fs::canonicalize(executable).ok();
-        let sibling = [Some(executable), target.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(Path::parent)
-            .map(|parent| parent.join("localharness_external"))
-            .find(|sibling| sibling.is_file());
-        if let Some(sibling) = sibling {
-            cmd.env("ANTIGRAVITY_HARNESS_PATH", sibling);
-            cmd.env("PYTHONUNBUFFERED", "1");
+    }
+
+    /// A registry agent's environment, as its registry entry gives it.
+    fn registry_environment(&self, cmd: &mut Command) {
+        if let (HarnessId::Registry(agent), None) = (self.spec.id, &self.executable)
+            && let Ok((_, _, env)) = crate::acp_registry::launch(agent)
+        {
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
         }
     }
 
@@ -1836,24 +3569,9 @@ impl AcpHarness {
         extra_args: &[String],
         _mcp: Option<&zeron_proto::McpServer>,
         run_env: &std::collections::BTreeMap<String, String>,
-        context: Option<&crate::RunContext>,
-    ) -> Result<
-        (
-            LaunchGuards,
-            Child,
-            crate::StderrTail,
-            CancellationToken,
-        ),
-        HarnessError,
-    > {
-        let managed_antigravity = self.spec.id == HarnessId::Antigravity
-            && context.and_then(|value| value.inference.as_ref()).is_some();
-        if managed_antigravity {
-            check_managed_gateway_policy(&antigravity_admin_settings_path())?;
-            if !self.installed() {
-                install_harness(HarnessId::Antigravity).await?;
-            }
-        }
+        enable_thoughts_proxy: bool,
+        access: Option<AccessMode>,
+    ) -> Result<Spawned, HarnessError> {
         let (exe, args) = self.resolve_program(block_on_install).await?;
         let mut cmd = Command::new(&exe);
         cmd.args(args);
@@ -1864,11 +3582,32 @@ impl AcpHarness {
         if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
             cmd.current_dir(cwd);
         }
-        let uses_managed_home = crate::uses_managed_home(self.spec.id, context);
+        self.registry_environment(&mut cmd);
         if self.spec.id == HarnessId::Antigravity {
-            if !uses_managed_home {
-                cmd.env("GEMINI_HOME", antigravity_paths::home()?);
+            let effective_home = run_env
+                .get("GEMINI_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(antigravity_paths::home)?;
+            if is_unified_antigravity_cli(&exe) {
+                ensure_antigravity_oauth_token(&effective_home);
+                cmd.arg("--gemini-dir")
+                    .arg(&effective_home)
+                    .args(["--app-data-dir", "antigravity-acp"]);
+                if access == Some(AccessMode::FullAccess) {
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+                cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+                if antigravity_reads_token_file(&effective_home)
+                    || antigravity_oauth_token_file(&effective_home).is_file()
+                {
+                    cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE);
+                }
+            } else if antigravity_reads_token_file(&effective_home) {
+                cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
             }
+            cmd.env("GEMINI_HOME", &effective_home);
             match noop_browser() {
                 Ok(browser) => {
                     cmd.env("BROWSER", browser);
@@ -1884,15 +3623,30 @@ impl AcpHarness {
         if let Some(dir) = &scratch {
             dir.apply(&mut cmd);
         }
+        let thoughts_proxy = if self.spec.id == HarnessId::Antigravity && enable_thoughts_proxy {
+            match ccpa_thoughts::ThoughtsProxy::start(run_env).await {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Antigravity CCPA thoughts proxy failed to start; running without thought summary injection"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         crate::apply_run_env(&mut cmd, run_env);
-        // Managed identity, isolated home, and credentials outrank host environment overlays.
-        crate::apply_run_context(&mut cmd, context);
-        let managed_home = crate::apply_managed_home(self.spec.id, &mut cmd, context)?;
+        if let Some(proxy) = &thoughts_proxy {
+            cmd.env(ccpa_thoughts::CCPA_BASE_URL_ENV, proxy.base_url());
+            cmd.env(ccpa_thoughts::CLOUD_CODE_URL_ENV, proxy.base_url());
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| {
+        let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
             let cwd = cwd.filter(|c| !c.is_empty()).map(std::path::Path::new);
             crate::executable::spawn_error(e, cwd, || crate::executable::binary_hint(&exe))
         })?;
@@ -1918,15 +3672,11 @@ impl AcpHarness {
                 tail.close();
             });
         }
-        Ok((
-            LaunchGuards {
-                _scratch: scratch,
-                _managed_home: managed_home,
-            },
-            child,
-            stderr_tail,
-            sign_in_prompted,
-        ))
+        let guards = ChildGuards {
+            _scratch: scratch,
+            thoughts_proxy,
+        };
+        Ok((guards, child, stderr_tail, sign_in_prompted))
     }
 
     /// Short-lived discovery run for [`Harness::commands`]: initialize, scan
@@ -1938,13 +3688,14 @@ impl AcpHarness {
         &self,
         cwd: Option<&std::path::Path>,
     ) -> Result<Vec<SlashCommand>, HarnessError> {
-        let (_scratch, mut child, _stderr, sign_in_prompted) = self
+        let (_guards, mut child, _stderr, sign_in_prompted) = self
             .spawn_agent(
                 cwd.and_then(|p| p.to_str()),
                 false,
                 &[],
                 None,
                 &Default::default(),
+                false,
                 None,
             )
             .await?;
@@ -2018,8 +3769,10 @@ impl AcpHarness {
     /// wire is the source of truth — the spec's static catalog only enriches
     /// matching entries and names the pick when the agent advertises nothing.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
-        let (_scratch, mut child, stderr_tail, sign_in_prompted) = self
-            .spawn_agent(None, false, &[], None, &Default::default(), None)
+        // (A Cloud machine's credential keys for this agent: crate::catalog_env.)
+        let env = crate::catalog_env::get(self.id());
+        let (_guards, mut child, stderr_tail, sign_in_prompted) = self
+            .spawn_agent(None, false, &[], None, &env, false, None)
             .await?;
         let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => {
@@ -2043,6 +3796,14 @@ impl AcpHarness {
                 .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
                 .await?;
             let mut models = models_from_session(&session, &(self.spec.models)());
+            if self.spec.id == HarnessId::Hermes {
+                hermes_names::fold_context_variants(&mut models);
+                hermes_names::keep_runnable(&mut models);
+                // (What a chat naming no model runs: `run`'s choice too.)
+                let active = hermes_names::active_provider().await;
+                let chosen = hermes_names::chosen_for_none(&session, active.as_deref());
+                hermes_names::mark_default(&mut models, chosen.as_deref());
+            }
             // Prompt-convention modes (Claude Ultrathink) extend any real
             // ladder — never an effort-less model's empty one.
             for model in &mut models {
@@ -2055,7 +3816,7 @@ impl AcpHarness {
                 }
             }
             if self.spec.effort_in_model_id {
-                models = group_session_effort_variants(&session, models);
+                models = group_effort_variants(models);
             }
             Ok::<Vec<Model>, HarnessError>(models)
         };
@@ -2064,7 +3825,36 @@ impl AcpHarness {
         let result = tokio::time::timeout(self.model_discovery_timeout, discovery).await;
         drain.abort();
         client.close_stdin_for_teardown();
-        child.shutdown(self.kill_grace).await;
+        // Hermes's names come from a file, read on a blocking thread while
+        // the agent shuts down: neither waits on the other, and no async
+        // worker is held by file reads.
+        let result = match result {
+            Ok(Ok(models)) if self.spec.id == HarnessId::Hermes => {
+                // (Named within a few seconds, or kept as they are: a slow
+                // disk never holds up the model list.)
+                let unnamed = models.clone();
+                let naming = tokio::task::spawn_blocking(move || {
+                    let mut models = models;
+                    hermes_names::name_models(&mut models);
+                    models
+                });
+                child.shutdown(self.kill_grace).await;
+                match tokio::time::timeout(HERMES_NAMING_WAIT, naming).await {
+                    Ok(Ok(models)) => Ok(Ok(models)),
+                    Ok(Err(error)) => Ok(Err(HarnessError::Protocol(format!(
+                        "naming Hermes models failed: {error}"
+                    )))),
+                    Err(_) => {
+                        tracing::debug!("naming Hermes models took too long; models keep their ids");
+                        Ok(Ok(unnamed))
+                    }
+                }
+            }
+            result => {
+                child.shutdown(self.kill_grace).await;
+                result
+            }
+        };
         match result {
             Ok(inner) => inner,
             Err(_) => {
@@ -2111,6 +3901,56 @@ fn reasoning_from_value(value: &str) -> Option<ReasoningLevel> {
 /// unmatched models keep fast mode etc.; the catalog only enriches matched
 /// ids with label/description/per-model ladders.
 fn models_from_session(session_response: &Value, catalog: &[Model]) -> Vec<Model> {
+    let mut models = models_from_session_wire(session_response, catalog);
+    for model in &mut models {
+        split_provider_label(model);
+    }
+    models
+}
+
+/// A model an agent names `<provider>:<model>` and labels
+/// `<Provider> · <model>` (Hermes: `anthropic:claude-fable-5.1`, "Anthropic ·
+/// claude-fable-5.1"): its label is the model, and its provider rides on
+/// `provider`, named as people say it (`openai-codex` → Codex, as for Pi and
+/// OpenCode), else as the agent wrote it. The picker shows it beside the
+/// name, like every agent that reaches models through several providers.
+fn split_provider_label(model: &mut Model) {
+    if model.provider.is_some() {
+        return;
+    }
+    let Some((pid, _)) = model.id.split_once(':') else {
+        return;
+    };
+    let Some((written, name)) = model.label.split_once(" \u{b7} ") else {
+        return;
+    };
+    let (pid, written, name) = (pid.trim(), written.trim(), name.trim());
+    if pid.is_empty() || written.is_empty() || name.is_empty() {
+        return;
+    }
+    let known = crate::pi::provider_name(pid);
+    // (A name the map only spelled out from the id reads worse than the
+    // agent's own: keep the agent's then.)
+    let spelled = pid
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let provider_name = if known == spelled { written.to_owned() } else { known };
+    model.label = name.to_owned();
+    model.provider = Some(zeron_proto::ModelProvider {
+        id: pid.to_owned(),
+        name: provider_name,
+    });
+}
+
+fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<Model> {
     let config_options = session_response
         .get("configOptions")
         .and_then(Value::as_array)
@@ -2134,6 +3974,36 @@ fn models_from_session(session_response: &Value, catalog: &[Model]) -> Vec<Model
         .iter()
         .filter_map(trait_from_config_option)
         .collect();
+    // agy_acp_server 1.5+ exposes grouped model families in `configOptions[model]`
+    // alongside only the *current* model's `thought_level` options (e.g. flash's
+    // low/medium/high), while `models.availableModels` still lists every concrete
+    // `<family>-<level>` variant. Recover each family's exact ladder from those
+    // variants so models with extra levels (Neon/Hydrogen XHigh) keep them in the
+    // picker instead of inheriting the default model's narrower ladder.
+    let wire_variant_levels: std::collections::HashMap<String, Vec<ReasoningLevel>> =
+        session_response
+            .get("models")
+            .and_then(|m| m.get("availableModels"))
+            .and_then(Value::as_array)
+            .map(|available| {
+                let choices = available.iter().filter_map(|m| {
+                    let id = m.get("modelId").and_then(Value::as_str)?;
+                    let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                    Some((id, name))
+                });
+                effort_groups(choices)
+                    .into_iter()
+                    .filter(|group| !group.variants.is_empty())
+                    .map(|group| {
+                        let mut levels: Vec<ReasoningLevel> =
+                            group.variants.into_iter().map(|(level, _)| level).collect();
+                        levels.sort_unstable();
+                        levels.dedup();
+                        (group.id, levels)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
     let exact = |id: &str| catalog.iter().find(|m| norm_id(&m.id) == norm_id(id));
     // Family-alias catalog row: the claude adapter advertises bare aliases
@@ -2159,27 +4029,37 @@ fn models_from_session(session_response: &Value, catalog: &[Model]) -> Vec<Model
         // The wire name wins for real ids; an ALIAS row's terse wire name
         // ("Opus") loses to the curated family label/description.
         Model {
+            default: false,
             id: id.to_owned(),
             label: aliased
                 .map(|m| m.label.clone())
                 .or_else(|| name.map(str::to_owned))
                 .or_else(|| known.map(|m| m.label.clone()))
                 .unwrap_or_else(|| id.to_owned()),
+            provider: None,
             description: aliased
                 .and_then(|m| m.description.clone())
                 .or_else(|| description.map(str::to_owned))
                 .or_else(|| known.and_then(|m| m.description.clone())),
-            reasoning_levels: match known.filter(|m| !m.reasoning_levels.is_empty()) {
-                Some(m) => m.reasoning_levels.clone(),
-                None => ladder.clone(),
-            },
+            reasoning_levels: wire_variant_levels
+                .get(id)
+                .cloned()
+                .or_else(|| {
+                    known
+                        .filter(|m| !m.reasoning_levels.is_empty())
+                        .map(|m| m.reasoning_levels.clone())
+                })
+                .unwrap_or_else(|| ladder.clone()),
             options,
         }
     };
 
     let model_select: Vec<&Value> = config_options
         .iter()
-        .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+        .find(|o| {
+            o.get("category").and_then(Value::as_str) == Some("model")
+                && o.get("id").and_then(Value::as_str) != Some("provider")
+        })
         .and_then(|o| o.get("options").and_then(Value::as_array))
         .map(|opts| opts.iter().collect())
         .unwrap_or_default();
@@ -2347,6 +4227,17 @@ impl Harness for AcpHarness {
     fn stops_turn_in_place(&self) -> bool {
         true
     }
+    /// The default comparison plus the access the run resolves to: it
+    /// ignores `auto_approve`, which makes a run full access.
+    fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        live.model == next.model
+            && live.reasoning == next.reasoning
+            && crate::same_model_options(&live.model_options, &next.model_options)
+            && live.cwd == next.cwd
+            && live.access == next.access
+            && live.plan == next.plan
+            && self.access_for(live) == self.access_for(next)
+    }
     /// The session's model, effort and model options are selected over the
     /// protocol (`session/set_model`, `session/set_config_option`), so a
     /// change applies between turns without a new agent. Clearing one back
@@ -2354,7 +4245,10 @@ impl Harness for AcpHarness {
     /// a change of access mode: the permissions the agent asks for follow
     /// the session mode chosen at launch, so a new mode gets a new agent.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
+        // `access_for` below: for Grok an Auto/Full change is a different
+        // `_meta` on the session, so it gets a new agent like any mode.
         live.cwd == next.cwd
+            && self.access_for(next).is_some()
             && self.access_for(live) == self.access_for(next)
             && (next.model.is_some() || live.model.is_none())
             && (next.reasoning.is_some() || live.reasoning.is_none())
@@ -2390,6 +4284,9 @@ impl Harness for AcpHarness {
         if let Some(p) = &self.executable {
             return crate::executable::validate_native_override(p).is_ok();
         }
+        if let HarnessId::Registry(agent) = self.spec.id {
+            return crate::acp_registry::installed(agent);
+        }
         if let Some(p) = std::env::var_os(self.spec.env_override)
             && !p.is_empty()
         {
@@ -2406,6 +4303,9 @@ impl Harness for AcpHarness {
     }
 
     fn executable_path(&self) -> Option<PathBuf> {
+        if let (HarnessId::Registry(agent), None) = (self.spec.id, &self.executable) {
+            return crate::acp_registry::record(agent).map(|r| r.program);
+        }
         if self.spec.id == HarnessId::Antigravity {
             return match self.resolve_launch().ok()? {
                 Launch::Program(program, _) => Some(program),
@@ -2430,6 +4330,8 @@ impl Harness for AcpHarness {
     /// catalog as fallback when they advertise nothing or probing fails.
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
         let binary = match self.resolve_launch()? {
+            // (A registry agent's own entry, not the Node.js that runs it.)
+            Launch::Program(_, _) if let Some(path) = self.executable_path().filter(|_| self.spec.id.registry().is_some()) => path,
             Launch::Program(path, _) => path,
             Launch::Managed { pin, bin_name, .. } => {
                 crate::adapter_install::installed_entry(&pin, bin_name)
@@ -2495,6 +4397,9 @@ impl Harness for AcpHarness {
         &self,
         cwd: &std::path::Path,
     ) -> Result<Option<Vec<zeron_proto::invocation::Skill>>, HarnessError> {
+        if self.id() == HarnessId::Fx {
+            return crate::skills::discover(self.id(), cwd).await.map(Some);
+        }
         let (mut skills, commands) = tokio::try_join!(
             crate::skills::discover(self.id(), cwd),
             self.workspace_commands
@@ -2550,17 +4455,112 @@ impl Harness for AcpHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        crate::validate_inference_route(self.id(), controls.context.as_ref())?;
-        let (guards, mut child, stderr_tail, sign_in_prompted) = self
+        self.run_spawned(request, controls, None).await
+    }
+
+    /// An ACP agent asks no model anything until `session/prompt`: launched
+    /// early, its process's own startup is done by the first message (the
+    /// handshake, `initialize` and `session/new`, stays the run's: an agent's
+    /// sign-in prompt belongs to a run the person sees).
+    fn prewarms(&self) -> bool {
+        true
+    }
+
+    async fn prewarm(&self, key: &str, request: RunRequest) -> Result<(), HarnessError> {
+        self.discard_warm(key).await;
+        let access = self.access_for(&request);
+        // (Never an install on the way: a warm start only uses what's there.)
+        let spawned = self
             .spawn_agent(
                 Some(&request.cwd),
-                true,
+                false,
                 &[],
                 request.mcp.as_ref(),
                 &request.env,
-                controls.context.as_ref(),
+                true,
+                access,
             )
             .await?;
+        let warm = WarmAgent {
+            cwd: request.cwd.clone(),
+            mcp: request.mcp.clone(),
+            env: request.env.clone(),
+            access,
+            spawned,
+        };
+        if let Some(old) = lock_warm(&self.warm).insert(key.to_owned(), warm) {
+            spawn_retire(old, self.kill_grace);
+        }
+        Ok(())
+    }
+
+    async fn run_warm(
+        &self,
+        key: &str,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let mut warm = lock_warm(&self.warm).remove(key);
+        let access = self.access_for(&request);
+        let alive = warm
+            .as_mut()
+            .is_some_and(|w| matches!(w.spawned.1.try_wait(), Ok(None)));
+        let spawned = match warm {
+            Some(w)
+                if alive
+                    && w.cwd == request.cwd
+                    && w.mcp == request.mcp
+                    && w.env == request.env
+                    && w.access == access =>
+            {
+                Some(w.spawned)
+            }
+            Some(w) => {
+                tracing::info!(target: "zeron_harness::acp", key, "warm start not used; starting afresh");
+                spawn_retire(w, self.kill_grace);
+                None
+            }
+            None => None,
+        };
+        self.run_spawned(request, controls, spawned).await
+    }
+
+    async fn discard_warm(&self, key: &str) {
+        let warm = lock_warm(&self.warm).remove(key);
+        if let Some(warm) = warm {
+            retire_warm(warm, self.kill_grace).await;
+        }
+    }
+}
+
+impl AcpHarness {
+    async fn run_spawned(
+        &self,
+        request: RunRequest,
+        controls: RunControls,
+        spawned: Option<Spawned>,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let access = self.access_for(&request).ok_or_else(|| {
+            HarnessError::Protocol(format!(
+                "{} cannot run in Auto or a stricter access mode. Choose another agent or explicitly select Full access.",
+                self.spec.display_name
+            ))
+        })?;
+        let (guards, mut child, stderr_tail, sign_in_prompted) = match spawned {
+            Some(spawned) => spawned,
+            None => {
+                self.spawn_agent(
+                    Some(&request.cwd),
+                    true,
+                    &[],
+                    request.mcp.as_ref(),
+                    &request.env,
+                    true,
+                    Some(access),
+                )
+                .await?
+            }
+        };
         let stdin = child
             .stdin
             .take()
@@ -2604,6 +4604,16 @@ impl Harness for AcpHarness {
             }
             _ => None,
         };
+        let eligibility_home = if self.spec.id == HarnessId::Antigravity {
+            request
+                .env
+                .get("GEMINI_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| antigravity_paths::home().ok())
+        } else {
+            None
+        };
         tokio::spawn(run_session(Session {
             child,
             guards,
@@ -2611,7 +4621,7 @@ impl Harness for AcpHarness {
             incoming,
             event_tx,
             controls,
-            access: self.access_for(&request),
+            access,
             request,
             harness: self.spec.id,
             agent_name: self.spec.display_name,
@@ -2641,7 +4651,10 @@ impl Harness for AcpHarness {
         })
         .boxed();
         Ok(if self.spec.id == HarnessId::Antigravity {
-            system_message::strip_system_message_echoes(events)
+            antigravity_eligibility::explain_refusals(
+                system_message::strip_system_message_echoes(events),
+                eligibility_home,
+            )
         } else {
             events
         })
@@ -2652,14 +4665,9 @@ impl Harness for AcpHarness {
 // Session
 // ---------------------------------------------------------------------------
 
-struct LaunchGuards {
-    _scratch: Option<ScratchDir>,
-    _managed_home: Option<crate::ManagedHome>,
-}
-
 struct Session {
     child: Child,
-    guards: LaunchGuards,
+    guards: ChildGuards,
     client: RpcClient,
     incoming: mpsc::Receiver<Incoming>,
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
@@ -2725,42 +4733,6 @@ struct ConfigRules {
     access: AccessMode,
 }
 
-fn managed_initialize_params(harness: HarnessId, gateway: bool) -> Value {
-    let mut params = initialize_params(harness);
-    if gateway {
-        params["clientCapabilities"]["auth"] = json!({"_meta":{"gateway":true}});
-    }
-    params
-}
-
-fn gateway_auth_params(route: &crate::InferenceRoute) -> Value {
-    json!({"methodId":"gateway","_meta":{"gateway":{"baseUrl":route.base_url,
-        "headers":{"Authorization":format!("Bearer {}", route.token)}}}})
-}
-
-fn antigravity_admin_settings_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    { PathBuf::from("/Library/Application Support/Antigravity/admin_settings.json") }
-    #[cfg(windows)]
-    { std::env::var_os("ProgramData").filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("PROGRAMDATA").filter(|value| !value.is_empty()))
-        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("Antigravity").join("admin_settings.json") }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    { PathBuf::from("/etc/antigravity/admin_settings.json") }
-}
-
-fn check_managed_gateway_policy(path: &Path) -> Result<(), HarnessError> {
-    // Official MDM settings outrank client gateway metadata. Never override
-    // that policy or risk forwarding the Crew capability to its endpoint.
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(HarnessError::Io(error)),
-        Ok(_) => Err(HarnessError::Protocol(
-            "Crew-managed Antigravity is unavailable while system admin_settings.json is present".into())),
-    }
-}
-
 fn initialize_params(harness: HarnessId) -> Value {
     let mut capabilities = json!({
         "fs": { "readTextFile": false, "writeTextFile": false },
@@ -2773,9 +4745,10 @@ fn initialize_params(harness: HarnessId) -> Value {
         // separate subagentControl extension: Zeron has no matching UI yet.
         capabilities["_meta"] = json!({ "cognition.ai/subagentSupport": true });
     }
-    // Grok gets no `_meta.clientType`, deliberately: naming a client type
-    // that can show a prompt turns the actions its Auto-mode classifier
-    // denies into permission requests, which zeron accepts like any other.
+    // No `_meta.clientType` here. Grok's is added only for an Auto run, by
+    // `run_initialize_params`: a client type that can show a prompt turns
+    // the actions its Auto-mode classifier blocks into permission requests,
+    // which full access must never see.
     json!({
         "protocolVersion": 1,
         "clientInfo": {
@@ -2790,6 +4763,42 @@ fn initialize_params(harness: HarnessId) -> Value {
     })
 }
 
+/// `initialize` params for a run under `access`. Grok in Auto is told its
+/// client is an `extension`: a client type that can show a prompt is what
+/// turns the actions its classifier blocks into `session/request_permission`
+/// (carrying `_meta.autoReview` with the verdict and why) instead of a
+/// refusal. Only Auto: in full access nothing is asked, and any other client
+/// type is not wanted there. Verified on grok 1.0.89: with no client type
+/// or `cli` a blocked action is a failed tool call ("Auto mode blocked this
+/// action"), never a request.
+fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
+    let mut params = initialize_params(harness);
+    if harness == HarnessId::Grok && access == AccessMode::Auto {
+        params["_meta"] = json!({ "clientType": "extension" });
+    }
+    params
+}
+
+/// Grok Build's permission mode for a session, set on `session/new`,
+/// `session/load` and `session/resume` alike so a restored session keeps the
+/// run's mode (without it the user's `[ui] permission_mode` applies). Auto is
+/// `autoMode`, which on a load also takes a session that was in always-approve
+/// back to auto, provided the same request does not write `yoloMode`; full
+/// access is `yoloMode`. Merged into any `_meta` already on the params. Other
+/// agents' params are untouched.
+fn with_permission_meta(harness: HarnessId, access: AccessMode, mut params: Value) -> Value {
+    let meta = match (harness, access) {
+        (HarnessId::Grok, AccessMode::Auto) => json!({ "autoMode": true }),
+        (HarnessId::Grok, AccessMode::FullAccess) => json!({ "yoloMode": true }),
+        _ => return params,
+    };
+    match params.get_mut("_meta").and_then(Value::as_object_mut) {
+        Some(existing) => existing.extend(meta.as_object().cloned().unwrap_or_default()),
+        None => params["_meta"] = meta,
+    }
+    params
+}
+
 /// `session/cancel` params. Grok treats a cancel carrying a user gesture as
 /// a barrier against its stale background-task wake prompts until the next
 /// real prompt; a bare cancel lets them restart the stopped work.
@@ -2801,69 +4810,55 @@ fn cancel_params(harness: HarnessId, session_id: &str) -> Value {
     params
 }
 
-const COMPUTER_USE_MCP_NAME: &str = "computer_use";
-
 /// `session/new` `mcpServers` for an injected server: ACP spells a stdio
 /// server as name/command/args plus `[{name, value}]` env pairs. Empty when
 /// the host injected nothing — the user's own servers come from the agent's
 /// config, never from here.
 #[cfg(test)]
 fn acp_mcp_servers(mcp: Option<&zeron_proto::McpServer>) -> Vec<Value> {
-    acp_mcp_servers_for_harness(HarnessId::Antigravity, mcp)
+    acp_session_mcp_servers(mcp, &[], false)
 }
 
-fn acp_mcp_servers_for_harness(
-    harness: HarnessId,
+/// Whether the agent takes HTTP MCP servers in `session/new`
+/// (`agentCapabilities.mcpCapabilities.http`).
+fn takes_http_mcp(init: &Value) -> bool {
+    init.pointer("/agentCapabilities/mcpCapabilities/http")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// [`acp_mcp_servers`] plus the plugins' native servers
+/// ([`RunRequest::extra_mcp`]), Zeron's own first. With `http` (the agent
+/// takes HTTP servers), Zeron's own is the engine's endpoint
+/// (`{type: "http", name, url, headers: [{name, value}]}`) and no process
+/// starts; otherwise its stdio command — the engine's `mcp-proxy`.
+fn acp_session_mcp_servers(
     mcp: Option<&zeron_proto::McpServer>,
+    extras: &[zeron_proto::McpServer],
+    http: bool,
 ) -> Vec<Value> {
-    let Some(mcp) = mcp else {
-        return Vec::new();
-    };
-    let mut servers = vec![json!({
-        "name": mcp.name,
-        "command": mcp.command,
-        "args": mcp.args,
-        "env": mcp
-            .env
-            .iter()
-            .filter(|(name, _)| name.as_str() != zeron_proto::McpServer::COMPUTER_USE_ENV)
+    let pairs = |map: &std::collections::BTreeMap<String, String>| {
+        map.iter()
             .map(|(name, value)| json!({ "name": name, "value": value }))
-            .collect::<Vec<_>>(),
-    })];
-    if harness == HarnessId::Antigravity && mcp.computer_use() {
-        servers.push(json!({
-            "name": COMPUTER_USE_MCP_NAME,
-            "command": mcp.command,
-            "args": ["mcp", "--computer-use"],
-            "env": [],
-            "_meta": {
-                "antigravity": {
-                    "forceAllToolsEager": true,
-                }
-            },
-        }));
-    }
-    servers
-}
-
-fn open_session_params(harness: HarnessId, request: &RunRequest) -> Value {
-    let mut params = json!({
-        "cwd": request.cwd,
-        "mcpServers": acp_mcp_servers_for_harness(harness, request.mcp.as_ref()),
-    });
-    if harness == HarnessId::Antigravity
-        && request
-            .mcp
-            .as_ref()
-            .is_some_and(zeron_proto::McpServer::computer_use)
-    {
-        params["_meta"] = json!({
-            "antigravity": {
-                "eagerMcpServers": [COMPUTER_USE_MCP_NAME],
-            }
-        });
-    }
-    params
+            .collect::<Vec<_>>()
+    };
+    mcp.into_iter()
+        .chain(extras)
+        .map(|mcp| match mcp.http.as_ref().filter(|_| http) {
+            Some(endpoint) => json!({
+                "type": "http",
+                "name": mcp.name,
+                "url": endpoint.url,
+                "headers": pairs(&endpoint.headers),
+            }),
+            None => json!({
+                "name": mcp.name,
+                "command": mcp.command,
+                "args": mcp.args,
+                "env": pairs(&mcp.env),
+            }),
+        })
+        .collect()
 }
 
 /// `initialize._meta.steering.supported` — the `_session/steering` extension
@@ -2944,14 +4939,24 @@ fn strip_trailing_parenthetical(name: &str) -> &str {
 /// variants in either hint spelling. Exact match first (with the 1M compose
 /// when the run selects the 1M window), then a family-token fallback that
 /// prefers a variant matching the requested context window.
-fn pick_model_value(requested: &str, available: &[&str], context_1m: bool) -> Option<String> {
-    if context_1m {
-        for composed in [format!("{requested}[1m]"), format!("{requested}-1m")] {
+fn pick_model_value(requested: &str, available: &[&str], window: Option<&str>) -> Option<String> {
+    // The chosen window's variant when the agent lists one: `<model>[1m]` /
+    // `<model>-1m` (Claude), `<model>-900k` (Hermes's Codex variants). The
+    // default window has none, and runs the model itself.
+    if let Some(window) = window
+        .map(str::to_ascii_lowercase)
+        .filter(|w| !w.is_empty())
+    {
+        for composed in [
+            format!("{requested}[{window}]"),
+            format!("{requested}-{window}"),
+        ] {
             if available.contains(&composed.as_str()) {
                 return Some(composed);
             }
         }
     }
+    let context_1m = window.is_some_and(|w| w.eq_ignore_ascii_case("1m"));
     if available.contains(&requested) {
         return Some(requested.to_owned());
     }
@@ -3052,11 +5057,8 @@ fn validate_config_model_selection(
         .iter()
         .filter_map(|choice| choice.get("value").and_then(Value::as_str))
         .collect();
-    let context_1m = model_options
-        .get("contextWindow")
-        .and_then(Value::as_str)
-        .is_some_and(|window| window.eq_ignore_ascii_case("1m"));
-    if pick_model_value(requested, &available, context_1m).is_some() {
+    let window = model_options.get("contextWindow").and_then(Value::as_str);
+    if pick_model_value(requested, &available, window).is_some() {
         return Ok(());
     }
     Err(HarnessError::Protocol(format!(
@@ -3122,10 +5124,7 @@ fn config_option_sets(
     else {
         return Vec::new();
     };
-    let context_1m = model_options
-        .get("contextWindow")
-        .and_then(Value::as_str)
-        .is_some_and(|w| w.eq_ignore_ascii_case("1m"));
+    let window = model_options.get("contextWindow").and_then(Value::as_str);
     let mut sets = Vec::new();
     for option in options {
         let Some(config_id) = option.get("id").and_then(Value::as_str) else {
@@ -3145,7 +5144,7 @@ fn config_option_sets(
 
         let wanted: Option<Value> = match (kind, category) {
             ("select", Some("model")) => model
-                .and_then(|m| pick_model_value(m, &available, context_1m))
+                .and_then(|m| pick_model_value(m, &available, window))
                 .map(Value::String),
             // Full access: unattended parity with the retired custom
             // adapters (claude bypassPermissions / codex approvalPolicy
@@ -3475,6 +5474,11 @@ impl PendingQuestions {
         }
     }
 
+    /// Whether no user question or permission dialog is awaiting an answer.
+    fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
         self.unanswered
             .lock()
@@ -3528,6 +5532,11 @@ fn handle_server_request_live(
     access: AccessMode,
     agent_name: &str,
 ) -> Vec<AgentEvent> {
+    // A request for another session is refused. Not confirmed on grok
+    // 1.0.89 whether a subagent's Auto-mode escalation is ever forwarded over
+    // ACP (a probe saw none; the spawn itself escalated on the parent), so if
+    // one is, it is refused here rather than asked about; accepting the ids
+    // `GrokSubagentTracker` knows is the fix.
     if params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -3568,6 +5577,7 @@ fn handle_server_request_live(
         })
         .collect();
     let question = UserInputQuestion {
+        note: None,
         id: new_message_id(),
         header: "Agent question".into(),
         question: params
@@ -3709,16 +5719,57 @@ fn restore_method(init: &Value, harness: HarnessId) -> &'static str {
     }
 }
 
-/// Whether a failed restore means the agent no longer has the session, so
+/// Corrupted SQLite trajectory/checkpoint errors returned by Antigravity's
+/// `localharness_external` when a session DB was torn mid-write (e.g. a kill
+/// mid-turn). Narrow to explicit trajectory/SQLite corruption phrases so
+/// transient network/auth/MCP errors remain retryable.
+fn antigravity_session_corrupt(message: &str) -> bool {
+    [
+        "failed to setup trajectory",
+        "failed to load/create db trajectory",
+        "load trajectory",
+        "donech for checkpoint",
+        "file is not a database",
+        "database disk image is malformed",
+        "malformed database schema",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn resume_suggests_load(harness: HarnessId, error: &HarnessError) -> bool {
+    harness == HarnessId::Antigravity
+        && matches!(
+            error,
+            HarnessError::Protocol(message)
+                if message.to_ascii_lowercase().contains("load it with session/load")
+        )
+}
+
+/// `agy_acp_server` catches `AntigravityCancelledError` on `session/cancel`
+/// and emits its exception message as an `agent_message_chunk` right before
+/// settling `stopReason: "cancelled"`. Suppress that synthetic chunk whenever
+/// a stop, steer-preempt, or interrupt is in flight so it never pollutes the
+/// assistant's transcript.
+fn is_synthetic_cancel_chunk(harness: HarnessId, event: &AgentEvent) -> bool {
+    harness == HarnessId::Antigravity
+        && matches!(
+            event,
+            AgentEvent::TextDelta { text }
+                if text.trim() == "The request was cancelled by the client."
+        )
+}
+
+/// Whether a failed restore means the agent no longer has a usable session, so
 /// starting fresh loses nothing a retry would recover: ACP's
-/// resource-not-found code, no restore method at all, or a message that
-/// names the session as missing ("Session not found" from Devin). A bare
-/// "not found" is not enough: a missing MCP server command or model fails
-/// a load in the same words while the session is fine. Grok is the one
-/// exception: for an unknown session its only answer is a generic
-/// "Path not found." (FS_NOT_FOUND, verified on 1.0.46), and a missing
-/// working directory cannot be the cause there — the agent was started in
-/// it. Anything else — the load timing out, the agent exiting or its pipe
+/// resource-not-found code, no restore method at all, a message that names the
+/// session as missing ("Session not found" from Devin), or a corrupted
+/// Antigravity trajectory database. A bare "not found" is not enough: a missing
+/// MCP server command or model fails a load in the same words while the session
+/// is fine. Grok is the one exception: for an unknown session its only answer
+/// is a generic "Path not found." (FS_NOT_FOUND, verified on 1.0.46), and a
+/// missing working directory cannot be the cause there — the agent was started
+/// in it. Anything else — the load timing out, the agent exiting or its pipe
 /// closing before an answer, any other refusal — keeps the session for the
 /// next message.
 fn session_unrestorable(harness: HarnessId, error: &HarnessError) -> bool {
@@ -3732,13 +5783,16 @@ fn session_unrestorable(harness: HarnessId, error: &HarnessError) -> bool {
         || (harness == HarnessId::Grok
             && message.contains("path not found")
             && message.contains("fs_not_found"))
+        || (harness == HarnessId::Antigravity && antigravity_session_corrupt(&message))
 }
 
 /// `session/new`, or for a resumed run the advertised restore with a visible
 /// fallback to a fresh session when the agent no longer has it (see
 /// [`session_unrestorable`]); any other restore failure errors the run and
 /// keeps the session. auth_required propagates so setup can sign in and
-/// retry.
+/// retry. Returns `(session_id, response, recovered_prompt)` where
+/// `recovered_prompt` is populated from `turn_control` when falling back to a
+/// fresh session so the agent receives the prior conversation history.
 #[allow(clippy::too_many_arguments)]
 async fn open_session(
     client: &RpcClient,
@@ -3749,17 +5803,31 @@ async fn open_session(
     access: AccessMode,
     agent_name: &str,
     load_timeout: Duration,
+    turn_control: &TurnControl,
     event_tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
-) -> Result<(String, Value), HarnessError> {
-    let params = open_session_params(harness, request);
+) -> Result<(String, Value, Option<String>), HarnessError> {
+    let params = with_permission_meta(
+        harness,
+        access,
+        json!({
+            "cwd": request.cwd,
+            "mcpServers": acp_session_mcp_servers(
+                request.mcp.as_ref(),
+                &request.extra_mcp,
+                takes_http_mcp(init),
+            ),
+        }),
+    );
+    let mut fallback: Option<(String, HarnessError)> = None;
     if let Some(resume) = &request.resume {
         let method = restore_method(init, harness);
+        let can_load = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         let mut restore = params.clone();
         restore["sessionId"] = Value::String(resume.clone());
-        let restored = if method == "session/load" {
+        let mut restored = if method == "session/load" {
             tokio::time::timeout(
                 load_timeout,
-                request_draining(client, incoming, access, method, restore),
+                request_draining(client, incoming, access, method, restore.clone()),
             )
             .await
             .unwrap_or_else(|_| {
@@ -3769,10 +5837,39 @@ async fn open_session(
                 )))
             })
         } else {
-            request_draining(client, incoming, access, method, restore).await
+            request_draining(client, incoming, access, method, restore.clone()).await
         };
+        // Antigravity's unified CLI returns a generic `-32603: Failed to read
+        // session <id>; retry, or load it with session/load` from
+        // `session/resume` for both missing and corrupt trajectory DBs (as well
+        // as sessions needing full replay). Follow its hint with `session/load`
+        // so healthy sessions still restore while missing (-32002) and corrupt
+        // ("file is not a database") sessions report their exact cause.
+        if method == "session/resume"
+            && can_load
+            && let Err(ref e) = restored
+            && !is_auth_required(e)
+            && !session_unrestorable(harness, e)
+            && resume_suggests_load(harness, e)
+        {
+            tracing::debug!(
+                target: "zeron_harness::acp",
+                "session/resume suggested session/load ({e}); retrying with session/load"
+            );
+            restored = tokio::time::timeout(
+                load_timeout,
+                request_draining(client, incoming, access, "session/load", restore),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(HarnessError::Protocol(format!(
+                    "session/load: the history replay did not finish within {}s",
+                    load_timeout.as_secs()
+                )))
+            });
+        }
         match restored {
-            Ok(response) => return Ok((resume.clone(), response)),
+            Ok(response) => return Ok((resume.clone(), response, None)),
             Err(e) if is_auth_required(&e) => return Err(e),
             // A slow or interrupted restore is retried by the next message;
             // starting fresh would replace the stored session for good.
@@ -3781,15 +5878,13 @@ async fn open_session(
                     "{agent_name} could not restore session {resume}; the next message tries again: {e}"
                 )));
             }
-            // A missing/foreign session falls back to a fresh one.
+            // A missing/corrupted session falls back to a fresh one.
             Err(e) => {
                 tracing::debug!(
                     target: "zeron_harness::acp",
                     "{method} failed (starting fresh): {e}"
                 );
-                let _ = send(event_tx, AgentEvent::Error {
-                    message: format!("{agent_name} could not restore session {resume}; starting a new session without the previous context: {e}"),
-                }).await;
+                fallback = Some((resume.clone(), e));
             }
         }
     }
@@ -3799,7 +5894,23 @@ async fn open_session(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Ok((session_id, new))
+    let recovered_prompt = if let Some((resume, e)) = fallback {
+        let recovery = turn_control.take_recovery_prompt();
+        let message = if recovery.is_some() {
+            format!(
+                "{agent_name} could not restore session {resume}; started a new session with prior conversation history: {e}"
+            )
+        } else {
+            format!(
+                "{agent_name} could not restore session {resume}; starting a new session without the previous context: {e}"
+            )
+        };
+        let _ = send(event_tx, AgentEvent::Error { message }).await;
+        recovery
+    } else {
+        None
+    };
+    Ok((session_id, new, recovered_prompt))
 }
 
 /// The sign-in a run may perform on its own after auth_required: the method
@@ -3864,51 +5975,16 @@ fn is_auth_required(error: &HarnessError) -> bool {
     matches!(error, HarnessError::Protocol(message) if message.contains("(code -32000)"))
 }
 
-const EFFORT_ID_SUFFIXES: [&str; 7] = [
-    "-low",
-    "-medium",
-    "-high",
-    "-xhigh",
-    "-extra_high",
-    "-x-high",
-    "-max",
+const EFFORT_SUFFIXES: [(&str, &str, ReasoningLevel); 6] = [
+    ("-minimal", " (Minimal)", ReasoningLevel::Minimal),
+    ("-low", " (Low)", ReasoningLevel::Low),
+    ("-medium", " (Medium)", ReasoningLevel::Medium),
+    ("-high", " (High)", ReasoningLevel::High),
+    // Gemini 4 Neon and Hydrogen: agy_acp_server 1.2 labeled "(XHigh)",
+    // 1.5+ labels "(Extra High)" with the same `-xhigh` variant id suffix.
+    ("-xhigh", " (Extra High)", ReasoningLevel::XHigh),
+    ("-xhigh", " (XHigh)", ReasoningLevel::XHigh),
 ];
-
-fn strip_effort_label(name: &str) -> Option<(&str, ReasoningLevel)> {
-    const LABEL_SUFFIXES: &[(&str, ReasoningLevel)] = &[
-        (" (low)", ReasoningLevel::Low),
-        (" (low thinking)", ReasoningLevel::Low),
-        (" (medium)", ReasoningLevel::Medium),
-        (" (medium thinking)", ReasoningLevel::Medium),
-        (" (high)", ReasoningLevel::High),
-        (" (high thinking)", ReasoningLevel::High),
-        (" (xhigh)", ReasoningLevel::XHigh),
-        (" (x-high)", ReasoningLevel::XHigh),
-        (" (extra)", ReasoningLevel::XHigh),
-        (" (extra high)", ReasoningLevel::XHigh),
-        (" (extra_high)", ReasoningLevel::XHigh),
-        (" (xhigh thinking)", ReasoningLevel::XHigh),
-        (" (x-high thinking)", ReasoningLevel::XHigh),
-        (" (extra thinking)", ReasoningLevel::XHigh),
-        (" (extra high thinking)", ReasoningLevel::XHigh),
-        (" (extra_high thinking)", ReasoningLevel::XHigh),
-        (" (max)", ReasoningLevel::Max),
-        (" (max thinking)", ReasoningLevel::Max),
-    ];
-    let lower = name.to_ascii_lowercase();
-    LABEL_SUFFIXES.iter().find_map(|(suffix, level)| {
-        (name.len() > suffix.len() && lower.ends_with(suffix))
-            .then(|| (&name[..name.len() - suffix.len()], *level))
-    })
-}
-
-fn strip_effort_id_suffix(id: &str) -> Option<&str> {
-    let trimmed = id.strip_suffix("-effort").unwrap_or(id);
-    EFFORT_ID_SUFFIXES
-        .iter()
-        .find_map(|suffix| trimmed.strip_suffix(suffix))
-        .filter(|base| !base.is_empty())
-}
 
 /// one picker row: either a single advertised model, or the effort variants
 /// of one model with the id the agent advertises for each level.
@@ -3919,9 +5995,9 @@ struct EffortGroup<'a> {
 }
 
 /// group advertised `(id, name)` choices by their display name. antigravity
-/// names every effort variant "<model> (Low|Medium|High|Extra|Max)", while its
-/// ids don't always follow (a signed-in account pairs `gemini-3.1-pro-low`
-/// with `gemini-pro-agent` for High), so the name is the only reliable key. A
+/// names every effort variant "<model> (Low|Medium|High)", but its ids don't
+/// always follow (a signed-in account pairs `gemini-3.1-pro-low` with
+/// `gemini-pro-agent` for High), so the name is the only reliable key. A
 /// group's id is a variant id minus its level suffix, falling back to the
 /// first variant's id; ids come from the wire alone, so discovery and run
 /// time derive the same one.
@@ -3930,7 +6006,10 @@ fn effort_groups<'a>(
 ) -> Vec<EffortGroup<'a>> {
     let mut groups: Vec<EffortGroup<'a>> = Vec::new();
     for (id, name) in choices {
-        let Some((base, level)) = strip_effort_label(name) else {
+        let variant = EFFORT_SUFFIXES.iter().find_map(|(_, label_suffix, level)| {
+            name.strip_suffix(label_suffix).map(|base| (base, *level))
+        });
+        let Some((base, level)) = variant else {
             groups.push(EffortGroup {
                 id: id.to_owned(),
                 label: name,
@@ -3954,11 +6033,14 @@ fn effort_groups<'a>(
         group.id = group
             .variants
             .iter()
-            .find_map(|(_, id)| strip_effort_id_suffix(id))
+            .find_map(|(_, id)| {
+                EFFORT_SUFFIXES
+                    .iter()
+                    .find_map(|(id_suffix, _, _)| id.strip_suffix(id_suffix))
+            })
             .unwrap_or(group.variants[0].1)
             .to_owned();
         group.variants.sort_by_key(|(level, _)| *level);
-        group.variants.dedup_by_key(|(level, _)| *level);
     }
     groups
 }
@@ -3975,9 +6057,11 @@ fn group_effort_variants(models: Vec<Model>) -> Vec<Model> {
             };
             let first = models.iter().find(|m| m.id == *first_id)?;
             Some(Model {
+                default: false,
                 id: group.id.clone(),
                 label: group.label.to_owned(),
                 // variant descriptions only restate their thinking level
+                provider: first.provider.clone(),
                 description: None,
                 reasoning_levels: group.variants.iter().map(|(level, _)| *level).collect(),
                 options: first.options.clone(),
@@ -3986,50 +6070,30 @@ fn group_effort_variants(models: Vec<Model>) -> Vec<Model> {
         .collect()
 }
 
-fn session_available_effort_groups(session_response: &Value) -> Vec<EffortGroup<'_>> {
-    let available = session_response
-        .get("models")
-        .and_then(|models| models.get("availableModels"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    effort_groups(available.iter().filter_map(|model| {
-        let id = model.get("modelId").and_then(Value::as_str)?;
-        let name = model.get("name").and_then(Value::as_str).unwrap_or(id);
-        Some((id, name))
-    }))
-}
-
-/// Fold flat `configOptions.model` variant lists (agy_acp_server <= 1.1.1), and
-/// when `models.availableModels` is also present alongside pre-grouped family
-/// options (agy_acp_server >= 1.4.4), attach each family's own variant ladder
-/// instead of sharing the active model's `thought_level` or static fallback.
-fn group_session_effort_variants(session_response: &Value, models: Vec<Model>) -> Vec<Model> {
-    let mut models = group_effort_variants(models);
-    let available_groups = session_available_effort_groups(session_response);
-    if available_groups.is_empty() {
-        return models;
-    }
-    for model in &mut models {
-        if let Some(group) = available_groups.iter().find(|group| group.id == model.id) {
-            if group.variants.len() >= 2 {
-                model.reasoning_levels = group.variants.iter().map(|(level, _)| *level).collect();
-            } else {
-                model.reasoning_levels.clear();
-            }
-        }
-    }
-    models
-}
-
-fn model_config_choices(session_response: &Value) -> Vec<(&str, &str)> {
-    session_response
+/// Resolve `(model, reasoning)` against an effort-variant agent's advertised
+/// `configOptions[model]`:
+/// - Direct hit on an advertised choice passes through untouched.
+/// - On 1.2.x servers (suffixed choices like `gemini-4-neon-xhigh`), maps a
+///   grouped family id (`gemini-4-neon` + `XHigh`) to the matching advertised
+///   variant id (or the family's strongest level).
+/// - On 1.5+ servers (grouped choices like `gemini-4-neon` + a separate
+///   `thought_level` option), maps a saved legacy variant id
+///   (`gemini-4-neon-xhigh`, or an alias listed in `models.availableModels`
+///   such as `gemini-pro-agent`) back to its advertised family id and infers
+///   its effort level when `reasoning` is unset.
+fn resolve_effort_model(
+    session_response: &Value,
+    model: &str,
+    reasoning: Option<ReasoningLevel>,
+) -> (String, Option<ReasoningLevel>) {
+    let choices: Vec<(&str, &str)> = session_response
         .get("configOptions")
         .and_then(Value::as_array)
         .and_then(|options| {
-            options
-                .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
+            options.iter().find(|o| {
+                o.get("category").and_then(Value::as_str) == Some("model")
+                    && o.get("id").and_then(Value::as_str) != Some("provider")
+            })
         })
         .and_then(|o| o.get("options").and_then(Value::as_array))
         .map(|choices| {
@@ -4041,77 +6105,73 @@ fn model_config_choices(session_response: &Value) -> Vec<(&str, &str)> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if choices.iter().any(|(id, _)| *id == model) {
+        return (model.to_owned(), reasoning);
+    }
+    let groups = effort_groups(choices.iter().copied());
+    if let Some(group) = groups.iter().find(|group| group.id == model) {
+        let offered = |level: ReasoningLevel| {
+            group
+                .variants
+                .iter()
+                .find(|(variant_level, _)| *variant_level == level)
+                .map(|(_, id)| (*id).to_owned())
+        };
+        let resolved = reasoning
+            .and_then(offered)
+            .or_else(|| {
+                [
+                    ReasoningLevel::High,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::Low,
+                ]
+                .into_iter()
+                .find_map(offered)
+            })
+            .unwrap_or_else(|| model.to_owned());
+        return (resolved, reasoning);
+    }
+    // Legacy saved variant id against a 1.5+ grouped `configOptions[model]`.
+    if let Some((base, level)) = EFFORT_SUFFIXES.iter().find_map(|(id_suffix, _, level)| {
+        model
+            .strip_suffix(id_suffix)
+            .filter(|base| choices.iter().any(|(id, _)| id == base))
+            .map(|base| (base, *level))
+    }) {
+        return (base.to_owned(), reasoning.or(Some(level)));
+    }
+    if let Some(available) = session_response
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(Value::as_array)
+    {
+        let wire_choices = available.iter().filter_map(|m| {
+            let id = m.get("modelId").and_then(Value::as_str)?;
+            let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+            Some((id, name))
+        });
+        for group in effort_groups(wire_choices) {
+            if choices.iter().any(|(id, _)| *id == group.id)
+                && let Some((level, _)) = group.variants.iter().find(|(_, id)| *id == model)
+            {
+                return (group.id, reasoning.or(Some(*level)));
+            }
+        }
+    }
+    (model.to_owned(), reasoning)
 }
 
 /// the advertised variant id for a grouped model: the picked level when the
-/// model offers it, else the nearest offered fallback. Ids the agent already
+/// model offers it, else its strongest level. Ids the agent already
 /// advertises (chats saved with a full variant id) pass through untouched.
+#[cfg(test)]
 fn effort_variant_id(
     session_response: &Value,
     model: &str,
     reasoning: Option<ReasoningLevel>,
 ) -> String {
-    let choices = model_config_choices(session_response);
-    if choices.iter().any(|(id, _)| *id == model) {
-        return model.to_owned();
-    }
-    let groups = effort_groups(choices);
-    let Some(group) = groups.iter().find(|group| group.id == model) else {
-        return model.to_owned();
-    };
-    let offered = |level: ReasoningLevel| {
-        group
-            .variants
-            .iter()
-            .find(|(variant_level, _)| *variant_level == level)
-            .map(|(_, id)| (*id).to_owned())
-    };
-    let fallback: &[ReasoningLevel] = if reasoning.is_some_and(|level| level > ReasoningLevel::High)
-    {
-        &[
-            ReasoningLevel::Max,
-            ReasoningLevel::XHigh,
-            ReasoningLevel::High,
-            ReasoningLevel::Medium,
-            ReasoningLevel::Low,
-        ]
-    } else {
-        &[
-            ReasoningLevel::High,
-            ReasoningLevel::Medium,
-            ReasoningLevel::Low,
-            ReasoningLevel::XHigh,
-            ReasoningLevel::Max,
-        ]
-    };
-    reasoning
-        .and_then(offered)
-        .or_else(|| fallback.iter().copied().find_map(offered))
-        .unwrap_or_else(|| model.to_owned())
-}
-
-/// Resolve a requested model + reasoning against either flat variant choices
-/// (1.1.1) or grouped family choices + `models.availableModels` (1.4.4+).
-fn resolve_session_effort_model(
-    session_response: &Value,
-    model: &str,
-    reasoning: Option<ReasoningLevel>,
-) -> (String, Option<ReasoningLevel>) {
-    let choices = model_config_choices(session_response);
-    if !choices.iter().any(|(id, _)| *id == model) {
-        for group in session_available_effort_groups(session_response) {
-            if choices.iter().any(|(id, _)| *id == group.id)
-                && let Some((level, _)) = group
-                    .variants
-                    .iter()
-                    .find(|(_, variant_id)| *variant_id == model)
-            {
-                return (group.id, Some(*level));
-            }
-        }
-    }
-    (effort_variant_id(session_response, model, reasoning), reasoning)
+    resolve_effort_model(session_response, model, reasoning).0
 }
 
 /// Await a setup request while draining incoming messages, so a `session/load`
@@ -4125,6 +6185,42 @@ async fn request_draining(
     method: &'static str,
     params: Value,
 ) -> Result<Value, HarnessError> {
+    request_draining_with(client, incoming, access, method, params, None).await
+}
+
+/// A sign-in's page an agent asks for (ACP's `elicitation/create`, its `url`
+/// mode): a web page, reported to `on_page` and accepted (the person asked
+/// to sign in; the page is the app's to open, as any sign-in page); anything
+/// else declined.
+fn answer_elicitation(client: &RpcClient, id: &Value, params: &Value, on_page: &(dyn Fn(String) + Send + Sync)) {
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.len() <= 4096 && !u.chars().any(char::is_whitespace));
+    let known = params
+        .get("elicitationId")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty() && e.len() <= 128);
+    match url {
+        Some(url) if known && params.get("mode").and_then(Value::as_str) == Some("url") => {
+            on_page(url.to_owned());
+            client.respond(id, json!({ "action": "accept" }));
+        }
+        _ => client.respond(id, json!({ "action": "decline" })),
+    }
+}
+
+/// [`request_draining`], answering the agent's page requests
+/// (`elicitation/create`) with `on_page` when given.
+async fn request_draining_with(
+    client: &RpcClient,
+    incoming: &mut mpsc::Receiver<Incoming>,
+    access: AccessMode,
+    method: &'static str,
+    params: Value,
+    on_page: Option<&(dyn Fn(String) + Send + Sync)>,
+) -> Result<Value, HarnessError> {
     let loading_session = matches!(method, "session/new" | "session/load" | "session/resume");
     let requested_session = params
         .get("sessionId")
@@ -4132,6 +6228,11 @@ async fn request_draining(
         .map(str::to_owned);
     let mut metadata = VecDeque::new();
     let mut handle_incoming = |inc| match inc {
+        Incoming::Request { id, method, params } if method == "elicitation/create" && on_page.is_some() => {
+            if let Some(on_page) = on_page {
+                answer_elicitation(client, &id, &params, on_page);
+            }
+        }
         Incoming::Request { id, method, params } => {
             if method == "session/request_permission"
                 && params.get("sessionId").and_then(Value::as_str) != requested_session.as_deref()
@@ -4327,21 +6428,68 @@ async fn select_session_config(
                 .insert("speed".into(), Value::String("fast".into()));
         }
     }
+    if rules.harness == HarnessId::Fx {
+        // fx can report ask while retaining a saved automatic policy. Always
+        // write it before prompting, including after session/load.
+        control_request(
+            client,
+            incoming,
+            rules.access,
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": "mode", "value": "ask"}),
+        )
+        .await?;
+        if let Some(model) = request.model.as_deref() {
+            control_request(
+                client,
+                incoming,
+                rules.access,
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": "model", "value": model}),
+            )
+            .await?;
+        }
+        // Both provider and model carry category=model. Only the model
+        // selector should participate in model discovery/selection.
+        if let Some(options) = session_response
+            .get_mut("configOptions")
+            .and_then(Value::as_array_mut)
+        {
+            options.retain(|option| option.get("id").and_then(Value::as_str) != Some("mode"));
+            for option in options {
+                if option.get("category").and_then(Value::as_str) == Some("model")
+                    && option.get("id").and_then(Value::as_str) != Some("model")
+                {
+                    option["category"] = json!("other");
+                }
+            }
+        }
+    }
     // ACP has had two model-selection surfaces. Newer config-option agents
     // use category=model below; Grok Build currently advertises only the
     // first-class `models` state and requires `session/set_model`. Other
     // ACP clients follow the same split. Unlike the best-effort auxiliary options,
     // an explicit model switch is strict: prompting with a different
     // model than the picker shows is worse than surfacing the RPC error.
-    let (requested_model, effective_reasoning) = match request.model.as_deref() {
+    let requested_model: Option<String> = match request.model.as_deref() {
         Some(model) if rules.effort_in_model_id => {
-            let (resolved, reasoning) =
-                resolve_session_effort_model(&session_response, model, request.reasoning);
-            (Some(resolved), reasoning)
+            let (resolved, inferred_reasoning) =
+                resolve_effort_model(&session_response, model, request.reasoning);
+            request.reasoning = inferred_reasoning;
+            Some(resolved)
         }
-        model => (model.map(str::to_owned), request.reasoning),
+        model => model.map(str::to_owned),
     };
-    request.reasoning = effective_reasoning;
+    // Asked for none, Hermes runs its config's default, unless it can't run
+    // that (its stock OpenRouter default under a ChatGPT login): then the
+    // model its picker marks (`hermes_names::chosen_for_none`).
+    let requested_model = match requested_model {
+        None if rules.harness == HarnessId::Hermes => {
+            let active = hermes_names::active_provider().await;
+            hermes_names::chosen_for_none(&session_response, active.as_deref())
+        }
+        requested => requested,
+    };
     if rules.harness == HarnessId::Antigravity {
         validate_config_model_selection(
             &session_response,
@@ -4382,21 +6530,24 @@ async fn select_session_config(
         &request.model_options,
         rules.access,
     );
-    // Devin's effort/speed choices and Antigravity 1.4+'s `thought_level`
-    // choices depend on the selected model: switch the model first, then
-    // choose from what the updated `configOptions` offers. Antigravity keeps
-    // `mode` in pass 0 so a supervised run leaves `yolo` before any refresh.
-    let model_changing = sets
-        .iter()
-        .any(|(id, _)| is_model_config_option(&options_snapshot, id));
-    let defer_all_non_model = rules.harness == HarnessId::Devin && model_changing;
-    let defer_thought_level =
-        rules.harness == HarnessId::Antigravity && model_changing && !efforts.is_empty();
-    let deferred = defer_all_non_model || defer_thought_level;
-    if defer_all_non_model {
+    // Devin's and Antigravity 1.5+'s effort/speed choices depend on the
+    // selected model: switch the model first, then choose them from the
+    // updated `configOptions` it returns (e.g. flash lacks `xhigh`, which
+    // only appears after switching to Neon or Hydrogen). Keep any mode switch
+    // computed from the initial session state so a model-switch response that
+    // omits or resets `mode.currentValue` can never skip leaving YOLO.
+    let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Antigravity)
+        && sets
+            .iter()
+            .any(|(id, _)| is_model_config_option(&options_snapshot, id));
+    let mut initial_mode_sets = Vec::new();
+    if deferred {
+        initial_mode_sets = sets
+            .iter()
+            .filter(|(id, _)| config_option_category(&options_snapshot, id) == Some("mode"))
+            .cloned()
+            .collect();
         sets.retain(|(id, _)| is_model_config_option(&options_snapshot, id));
-    } else if defer_thought_level {
-        sets.retain(|(id, _)| config_option_category(&options_snapshot, id) != Some("thought_level"));
     }
     let mut pass = 0;
     loop {
@@ -4433,8 +6584,10 @@ async fn select_session_config(
                     }
                 }
                 Err(e) => {
-                    if matches!(rules.harness, HarnessId::Antigravity | HarnessId::Devin)
-                        && requested_model.is_some()
+                    if matches!(
+                        rules.harness,
+                        HarnessId::Antigravity | HarnessId::Devin | HarnessId::Fx
+                    ) && requested_model.is_some()
                         && is_model_config_option(&options_snapshot, &config_id)
                     {
                         return Err(HarnessError::Protocol(format!(
@@ -4471,12 +6624,11 @@ async fn select_session_config(
             &request.model_options,
             rules.access,
         );
-        if defer_thought_level {
-            sets.retain(|(id, _)| {
-                config_option_category(&options_snapshot, id) == Some("thought_level")
-            });
-        } else {
-            sets.retain(|(id, _)| !is_model_config_option(&options_snapshot, id));
+        sets.retain(|(id, _)| !is_model_config_option(&options_snapshot, id));
+        for mode_set in std::mem::take(&mut initial_mode_sets) {
+            if !sets.iter().any(|(id, _)| id == &mode_set.0) {
+                sets.push(mode_set);
+            }
         }
     }
     Ok(options_snapshot)
@@ -4485,7 +6637,7 @@ async fn select_session_config(
 async fn run_session(session: Session) {
     let Session {
         // Locals drop in reverse binding order: reap the child before cleanup.
-        guards: _guards,
+        guards,
         mut child,
         client,
         mut incoming,
@@ -4522,7 +6674,6 @@ async fn run_session(session: Session) {
         mut steering,
         interrupt,
         turn: turn_control,
-        context,
     } = controls;
     let request_input = std::sync::Arc::new(request_input);
     let rules = ConfigRules {
@@ -4532,39 +6683,11 @@ async fn run_session(session: Session) {
         access,
     };
 
-    // Read before the setup future borrows `request`.
-    let setup_budget = if request.resume.is_some() {
-        handshake_timeout + session_load_timeout
-    } else {
-        handshake_timeout
-    };
     // ---- handshake + session (interruptible) ------------------------------
-    let gateway_route = context
-        .as_ref()
-        .and_then(|value| value.inference.as_ref())
-        .filter(|_| harness == HarnessId::Antigravity);
-    if let Some(route) = gateway_route {
-        // Use the owned account's exact model/effort variant from the relay.
-        request.model = Some(route.model.clone());
-    }
     let setup = async {
         let init = client
-            .request(
-                "initialize",
-                managed_initialize_params(harness, gateway_route.is_some()),
-            )
+            .request("initialize", run_initialize_params(harness, access))
             .await?;
-        if let Some(route) = gateway_route {
-            // Provider OAuth stays in Agent Auth; this is an opaque loopback token.
-            request_draining(
-                &client,
-                &mut incoming,
-                access,
-                "authenticate",
-                gateway_auth_params(route),
-            )
-            .await?;
-        }
         let steer_ext = steering_supported(&init);
         let init_commands = scan_available_commands(&init);
         let inline_images =
@@ -4573,7 +6696,7 @@ async fn run_session(session: Session) {
         // auth_required gets one sign-in and retry; agents that sign in
         // from Settings never start a sign-in mid-chat and point there.
         let mut authenticated = false;
-        let (session_id, session_response) = loop {
+        let (session_id, session_response, recovered_prompt) = loop {
             match open_session(
                 &client,
                 &mut incoming,
@@ -4583,6 +6706,7 @@ async fn run_session(session: Session) {
                 access,
                 agent_name,
                 session_load_timeout,
+                &turn_control,
                 &event_tx,
             )
             .await
@@ -4622,16 +6746,22 @@ async fn run_session(session: Session) {
             devin_selection.clone(),
         )
         .await?;
-        Ok::<(String, bool, bool, Vec<SlashCommand>, Value), HarnessError>((
+        Ok::<(String, bool, bool, Vec<SlashCommand>, Value, Option<String>), HarnessError>((
             session_id,
             steer_ext,
             inline_images,
             init_commands,
             session_options,
+            recovered_prompt,
         ))
     };
     let mut setup_exit = None;
     let mut setup_drain_deadline = None;
+    let setup_budget = if request.resume.is_some() {
+        handshake_timeout + session_load_timeout
+    } else {
+        handshake_timeout
+    };
     // Scoped: the setup future borrows `incoming` until it is dropped.
     let res = {
         let setup = unless_sign_in_prompted(setup, &sign_in_prompted, agent_name);
@@ -4684,7 +6814,14 @@ async fn run_session(session: Session) {
             }
         }
     };
-    let (session_id, steer_ext, inline_images, init_commands, mut session_options) = match res {
+    let (
+        session_id,
+        steer_ext,
+        inline_images,
+        init_commands,
+        mut session_options,
+        recovered_prompt,
+    ) = match res {
         Ok(v) => v,
         Err(e) => {
             // A child that dies before the handshake used to surface only
@@ -4799,10 +6936,16 @@ async fn run_session(session: Session) {
     };
     let mut prompt_stall_deadline: Option<tokio::time::Instant> =
         prompt_stall.map(|d| tokio::time::Instant::now() + d);
+    let mut ccpa_activity = guards
+        .thoughts_proxy
+        .as_ref()
+        .map(ccpa_thoughts::ThoughtsProxy::subscribe_activity);
     // The prompt in flight (re-sent by a preempt when the agent drops an
-    // unstarted cancelled prompt).
+    // unstarted cancelled prompt). When an unrestorable resumed session fell
+    // back to a fresh one, send the host's transcript-wrapped recovery prompt.
+    let initial_prompt = recovered_prompt.as_deref().unwrap_or(&request.prompt);
     let mut current_prompt = PromptInput::new(
-        prompt_transform(request.reasoning, &request.prompt),
+        prompt_transform(request.reasoning, initial_prompt),
         &request.attachments,
         inline_images,
     )
@@ -4834,6 +6977,8 @@ async fn run_session(session: Session) {
     // steer's prompt in the same session, the way Codex `turn/steer` behaves.
     let mut preempt_pending = false;
     let mut preempt_sent = false;
+    // When a steer-preempt cancel goes unanswered (bound by `stop_timeout`).
+    let mut preempt_deadline: Option<tokio::time::Instant> = None;
     // The prompt (`prompt_seq`) that last showed progress (text, thought,
     // tool or plan). Pi and Devin keep a prompt cancelled before that in
     // their history; Grok drops it, so its preempt re-sends the text.
@@ -4940,6 +7085,7 @@ async fn run_session(session: Session) {
             res = async { turn.as_mut().expect("guarded by if").await }, if turn.is_some() => {
                 turn = None;
                 stop_deadline = None;
+                preempt_deadline = None;
                 if res.is_err() && client.is_closed() {
                     break 'main;
                 }
@@ -5015,6 +7161,14 @@ async fn run_session(session: Session) {
                             let events =
                                 session_update_events(&method, &params, &session_id, &mut subagents);
                             for ev in events {
+                                if (preempt_sent
+                                    || stopping
+                                    || interrupted
+                                    || cancel_flush_deadline.is_some())
+                                    && is_synthetic_cancel_chunk(harness, &ev)
+                                {
+                                    continue;
+                                }
                                 if !send(&event_tx, ev).await {
                                     consumer_gone = true;
                                     break;
@@ -5168,7 +7322,7 @@ async fn run_session(session: Session) {
                                 | Some("config_option_update")
                                 | Some("current_mode_update")
                         );
-                    if !boilerplate {
+                    if !boilerplate && harness != HarnessId::Antigravity {
                         prompt_stall_deadline = None;
                     }
                     if method == "session/update" {
@@ -5232,9 +7386,28 @@ async fn run_session(session: Session) {
                         session_update_events(&method, &params, &session_id, &mut subagents);
                     for ev in events {
                         track_open_tools(&ev, &mut open_tools);
+                        if (preempt_sent
+                            || stopping
+                            || interrupted
+                            || cancel_flush_deadline.is_some())
+                            && is_synthetic_cancel_chunk(harness, &ev)
+                        {
+                            continue;
+                        }
                         if !send(&event_tx, ev).await {
                             break 'main;
                         }
+                    }
+                    // Antigravity keeps a sliding stall watchdog across the whole
+                    // turn whenever no local tool or user question is open, so a
+                    // post-tool wedge cannot spin Working forever while long tool
+                    // executions and permission prompts remain unpenalized.
+                    if harness == HarnessId::Antigravity && !boilerplate && turn.is_some() {
+                        prompt_stall_deadline = if open_tools.is_empty() && questions.is_empty() {
+                            prompt_stall.map(|d| tokio::time::Instant::now() + d)
+                        } else {
+                            None
+                        };
                     }
                     // A waiting steer preempts once no tool is open and the
                     // agent is generating again.
@@ -5245,6 +7418,7 @@ async fn run_session(session: Session) {
                     {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                         preempt_sent = true;
+                        preempt_deadline = Some(tokio::time::Instant::now() + stop_timeout);
                     }
                 }
                 Some(Incoming::Request { id, method, params }) => {
@@ -5353,6 +7527,14 @@ async fn run_session(session: Session) {
                                     let events =
                                         session_update_events(&method, &params, &session_id, &mut subagents);
                                     for ev in events {
+                                        if (preempt_sent
+                                            || stopping
+                                            || interrupted
+                                            || cancel_flush_deadline.is_some())
+                                            && is_synthetic_cancel_chunk(harness, &ev)
+                                        {
+                                            continue;
+                                        }
                                         if !send(&event_tx, ev).await {
                                             consumer_gone = true;
                                             break;
@@ -5762,6 +7944,7 @@ async fn run_session(session: Session) {
                         {
                             client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                             preempt_sent = true;
+                            preempt_deadline = Some(tokio::time::Instant::now() + stop_timeout);
                         }
                     }
                 }
@@ -5787,6 +7970,7 @@ async fn run_session(session: Session) {
                 deferred.clear();
                 released = None;
                 preempt_pending = false;
+                preempt_deadline = None;
                 if turn.is_some() {
                     stopping = true;
                     stop_deadline = Some(tokio::time::Instant::now() + stop_timeout);
@@ -5856,27 +8040,108 @@ async fn run_session(session: Session) {
                 }
             },
 
+            // A steer's preempt cancel went unanswered: retire the wedged
+            // process with Done { Errored } (NOT Interrupted!) so the engine
+            // re-dispatches the unconfirmed steer in a fresh process once
+            // `child.shutdown` finishes reaping this one.
+            _ = tokio::time::sleep_until(preempt_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if preempt_deadline.is_some() && !interrupted && !stopping =>
+            {
+                preempt_deadline = None;
+                if turn.is_some() && preempt_sent {
+                    tracing::warn!(
+                        target: "zeron_harness::acp",
+                        "{agent_name} did not settle a steer-preempt cancel within {}s; retiring the process",
+                        stop_timeout.as_secs()
+                    );
+                    let (prev, _next) = rotate(&mut assistant_message_id);
+                    let _ = send(
+                        &event_tx,
+                        AgentEvent::AssistantMessageCompleted { assistant_message_id: prev },
+                    )
+                    .await;
+                    done_current = true;
+                    let _ = send(
+                        &event_tx,
+                        AgentEvent::Done {
+                            status: DoneStatus::Errored,
+                            result: None,
+                            error: Some(format!(
+                                "{agent_name} did not cancel the current turn in time to apply the steer; retiring the process."
+                            )),
+                            session_id: Some(session_id.clone()),
+                        },
+                    )
+                    .await;
+                    break 'main;
+                }
+            },
+
+            // Antigravity CCPA liveness heartbeat: any LLM request start or
+            // streaming SSE chunk through the loopback thoughts proxy (including
+            // subagents, workflows, and post-timer wakeups) proves the server is
+            // actively working even while ACP stdout is quiet.
+            changed = async {
+                match ccpa_activity.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if ccpa_activity.is_some() => {
+                if changed.is_err() {
+                    ccpa_activity = None;
+                } else if harness == HarnessId::Antigravity
+                    && turn.is_some()
+                    && open_tools.is_empty()
+                    && questions.is_empty()
+                {
+                    prompt_stall_deadline =
+                        prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                }
+            },
+
             // Prompt-stall watchdog: a prompt was sent and NOTHING has come
-            // back on the wire at all — no queue bookkeeping, no updates, no
-            // requests. Healthy grok acknowledges within milliseconds; total
-            // silence past the bound is a wedged agent (stale shared leader,
-            // launch-time update check). Surface a visible error instead of
+            // back on the wire at all (or for Antigravity, total silence past
+            // the bound with no open tools, user questions, CCPA HTTP activity,
+            // or active background tasks). Surface a visible error instead of
             // indefinite Working.
             _ = tokio::time::sleep_until(
                 prompt_stall_deadline.unwrap_or_else(tokio::time::Instant::now),
-            ), if prompt_stall_deadline.is_some() && turn.is_some() && !interrupted => {
-                let _ = send(
-                    &event_tx,
-                    AgentEvent::Error {
-                        message: format!(
-                            "{agent_name} did not respond to the prompt at all \
-                             (no wire activity for {}s). {}",
-                            prompt_stall.map(|d| d.as_secs()).unwrap_or(0),
-                            stall_hint,
-                        ),
-                    },
-                )
-                .await;
+            ), if prompt_stall_deadline.is_some()
+                && turn.is_some()
+                && open_tools.is_empty()
+                && questions.is_empty()
+                && !interrupted
+                && !stopping
+                && !preempt_sent =>
+            {
+                if harness == HarnessId::Antigravity
+                    && antigravity_has_active_background_task(&request.env, &session_id).await
+                {
+                    tracing::debug!(
+                        target: "zeron_harness::acp",
+                        %session_id,
+                        "deferring Antigravity prompt-stall watchdog while a background task is active"
+                    );
+                    prompt_stall_deadline =
+                        prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                    continue;
+                }
+                let message = if progress_seq == prompt_seq {
+                    format!(
+                        "{agent_name} stopped responding mid-turn \
+                         (no wire activity for {}s). {}",
+                        prompt_stall.map(|d| d.as_secs()).unwrap_or(0),
+                        stall_hint,
+                    )
+                } else {
+                    format!(
+                        "{agent_name} did not respond to the prompt at all \
+                         (no wire activity for {}s). {}",
+                        prompt_stall.map(|d| d.as_secs()).unwrap_or(0),
+                        stall_hint,
+                    )
+                };
+                let _ = send(&event_tx, AgentEvent::Error { message }).await;
                 done_current = true;
                 let _ = send(
                     &event_tx,
@@ -5972,21 +8237,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_gateway_rejects_system_admin_overrides_without_reading_secrets() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("admin_settings.json");
-        assert!(check_managed_gateway_policy(&path).is_ok());
-        std::fs::write(
-            &path,
-            r#"{"gateway":{"url":"https://another-gateway.invalid"}}"#,
-        )
-        .unwrap();
-        assert!(check_managed_gateway_policy(&path).is_err());
-        std::fs::write(&path, "invalid admin configuration").unwrap();
-        assert!(check_managed_gateway_policy(&path).is_err());
-    }
-
-    #[test]
     fn unix_browser_suppression_falls_back_to_zerons_noop_mode() {
         let present = std::env::current_exe().unwrap();
         assert_eq!(
@@ -6045,8 +8295,24 @@ mod tests {
                 .as_deref(),
             Some("1.2.1")
         );
+        assert_eq!(
+            antigravity_build_version("1.5.15\n").as_deref(),
+            Some("1.5.15")
+        );
         assert_eq!(antigravity_build_version("Build label: nightly"), None);
         assert_eq!(antigravity_build_version("Built on Sep 2"), None);
+        assert_eq!(antigravity_build_version("agy 9.9.9"), None);
+    }
+
+    #[test]
+    fn is_unified_antigravity_cli_distinguishes_cli_from_legacy_server() {
+        assert!(is_unified_antigravity_cli(Path::new("/opt/antigravity")));
+        assert!(is_unified_antigravity_cli(Path::new("C:\\bin\\antigravity.exe")));
+        assert!(is_unified_antigravity_cli(Path::new("/usr/local/bin/agy")));
+        assert!(is_unified_antigravity_cli(Path::new("/tmp/cli_linux_x64")));
+        assert!(!is_unified_antigravity_cli(Path::new("/opt/agy_acp_server.par")));
+        assert!(!is_unified_antigravity_cli(Path::new("C:\\bin\\agy_acp_server.exe")));
+        assert!(!is_unified_antigravity_cli(Path::new("/tmp/fake-antigravity-acp.sh")));
     }
 
     #[test]
@@ -6091,6 +8357,55 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, body).unwrap();
         (home, path)
+    }
+
+    /// Zeron's Antigravity reads the token file once it holds a Google login
+    /// (a sign-in through Zeron), and the Keychain otherwise.
+    #[test]
+    fn antigravity_reads_its_token_file_once_it_holds_a_google_login() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!antigravity_reads_token_file(home.path()));
+        let file = antigravity_token_file(home.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert!(!antigravity_reads_token_file(home.path()), "no login in it");
+        std::fs::write(&file, r#"{"refresh_token":"","client_id":"c"}"#).unwrap();
+        assert!(!antigravity_reads_token_file(home.path()));
+        std::fs::write(&file, r#"{"refresh_token":"grt","client_id":"c"}"#).unwrap();
+        assert!(antigravity_reads_token_file(home.path()));
+
+        // Zero-friction migration from legacy acp_token.json to antigravity-oauth-token.
+        ensure_antigravity_oauth_token(home.path());
+        let migrated: Value = serde_json::from_slice(
+            &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrated["auth_method"], "consumer");
+        assert_eq!(migrated["token"]["refresh_token"], "grt");
+        assert_eq!(migrated["token"]["access_token"], "expired");
+
+        // Deleting legacy file leaves unified file recognized.
+        std::fs::remove_file(&file).unwrap();
+        assert!(antigravity_reads_token_file(home.path()));
+    }
+
+    /// A sign-in into a home of its own reads that home's method, never this
+    /// computer's (a live home set to Gemini Enterprise would otherwise turn
+    /// a Google sign-in into an Enterprise one).
+    #[test]
+    fn a_sign_in_into_its_own_home_reads_that_homes_method() {
+        let live = Path::new("/live/.gemini");
+        assert_eq!(signs_in_to(&[], Some(live)).as_deref(), Some(live));
+        let env = vec![
+            ("GEMINI_HOME".to_string(), "/tmp/first".into()),
+            ("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".into()),
+            ("GEMINI_HOME".to_string(), "/tmp/.login-1".into()),
+        ];
+        assert_eq!(
+            signs_in_to(&env, Some(live)).as_deref(),
+            Some(Path::new("/tmp/.login-1"))
+        );
+        assert_eq!(signs_in_to(&[], None), None);
     }
 
     #[test]
@@ -6366,33 +8681,49 @@ mod tests {
             return;
         };
         let root = PathBuf::from(adapters).join(ANTIGRAVITY_ARCHIVE_NAME);
-        let install = |version: &str, marker: &str| {
+        let install_entry = |version: &str, marker: &str, entry_name: &str| {
             let dir = root.join(version);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(crate::adapter_install::OK_MARKER), marker).unwrap();
-            let server = dir.join(antigravity_entry());
+            let server = dir.join(entry_name);
             std::fs::write(&server, "").unwrap();
             server
         };
+        let install = |version: &str, marker: &str| install_entry(version, marker, antigravity_entry());
         let harness = AcpHarness::antigravity();
         assert!(!harness.installed());
 
-        let legacy_server = install(legacy.version, legacy.sha512);
+        let legacy_server = install_entry(legacy.version, legacy.sha512, legacy.entry);
         assert!(harness.installed());
         assert_eq!(harness.executable_path(), Some(legacy_server.clone()));
         assert!(is_managed_antigravity_server(&legacy_server));
+        assert!(!harness.uses_unified_antigravity_cli());
+        // Earlier pinned legacy builds stay trusted until superseded.
+        if let Some(previous) = antigravity_previous_archive() {
+            let previous_server = install_entry(previous.version, previous.sha512, previous.entry);
+            assert_eq!(harness.executable_path(), Some(previous_server));
+        }
+        if let Some(legacy_150) = antigravity_legacy_1_5_0_archive() {
+            let legacy_150_server =
+                install_entry(legacy_150.version, legacy_150.sha512, legacy_150.entry);
+            assert_eq!(harness.executable_path(), Some(legacy_150_server));
+        }
 
-        let current_server = install(current.version, current.sha512);
+        let current_server = install_entry(current.version, current.sha512, current.entry);
         install("9.0.0", "tampered");
+        install("9.1.0", "manifest-sha512:not-a-valid-hex-digest");
         install("not-a-version", ANTIGRAVITY_SIGNED_MARKER);
         assert_eq!(harness.executable_path(), Some(current_server.clone()));
+        assert!(harness.uses_unified_antigravity_cli());
         assert!(!is_managed_antigravity_server(&legacy_server));
 
         let signed_server = install("99.0.0", ANTIGRAVITY_SIGNED_MARKER);
+        let sha512_marker = format!("{ANTIGRAVITY_SHA512_MARKER_PREFIX}{}", "a".repeat(128));
+        let sha512_server = install("98.0.0", &sha512_marker);
         let newest = if crate::code_signature::SUPPORTED {
             signed_server
         } else {
-            current_server.clone()
+            sha512_server
         };
         assert_eq!(harness.executable_path(), Some(newest.clone()));
         assert!(is_managed_antigravity_server(&newest));
@@ -6430,6 +8761,10 @@ mod tests {
             root.join("9.0.0").is_dir(),
             "untrusted installs are left alone"
         );
+        assert!(
+            root.join("9.1.0").is_dir(),
+            "malformed sha512 markers are left alone"
+        );
         assert!(root.join("not-a-version").is_dir());
 
         running.kill().unwrap();
@@ -6452,7 +8787,7 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
-    /// downloads google's real archive (~110 MB). run with
+    /// downloads google's real archive. run with
     /// `ZERON_TEST_AGY_LIVE_SIGNED=1 ZERON_ADAPTERS_DIR=<empty dir>`.
     #[tokio::test]
     async fn antigravity_live_release_is_refused_when_it_misreports_its_version() {
@@ -6464,6 +8799,7 @@ mod tests {
         let release = AntigravityRelease {
             version: "9.9.9".into(),
             archive_url: Some(pin.url.to_owned()),
+            sha512: Some(pin.sha512.to_owned()),
         };
         assert!(release.installable());
         let error = install_antigravity_release(&release).await.unwrap_err();
@@ -6484,52 +8820,115 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_registry_release_accepts_only_google_hosted_archives() {
-        let Some(platform) = antigravity_registry_platform() else {
-            return;
+    fn antigravity_manifest_release_accepts_only_google_hosted_artifacts() {
+        let manifest = |version: &str, url: &str, sha512: Option<&str>| {
+            let mut body = json!({"version": version, "url": url});
+            if let Some(sha512) = sha512 {
+                body["sha512"] = json!(sha512);
+            }
+            body
         };
-        let manifest = |version: &str, archive: &str, cmd: &str| {
-            json!({
-                "id": "antigravity-acp",
-                "version": version,
-                "distribution": {"binary": {platform: {"archive": archive, "cmd": cmd}}}
-            })
+        let url = if cfg!(windows) {
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-12345/windows-x64/cli_windows_x64.exe"
+        } else {
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-12345/linux-x64/cli_linux_x64.tar.gz"
         };
-        let url = "https://dl.google.com/agy-extensions/releases/x/agy-acp-server-1.3.0.zip";
-        let cmd = format!("./{}", antigravity_entry());
-        let release = antigravity_release(&manifest("1.3.0", url, &cmd)).unwrap();
-        assert_eq!(release.version, "1.3.0");
-        assert_eq!(release.archive_url.as_deref(), Some(url));
-        assert_eq!(release.installable(), crate::code_signature::SUPPORTED);
+        let release_without_sha = antigravity_release(&manifest("1.6.0", url, None)).unwrap();
+        assert_eq!(release_without_sha.version, "1.6.0");
+        assert_eq!(release_without_sha.archive_url.as_deref(), Some(url));
+        assert_eq!(release_without_sha.sha512, None);
+        assert_eq!(
+            release_without_sha.installable(),
+            crate::code_signature::SUPPORTED
+        );
+
+        let upper_digest = "A1B2C3D4".repeat(16);
+        let release_with_sha =
+            antigravity_release(&manifest("1.6.0", url, Some(&upper_digest))).unwrap();
+        assert_eq!(
+            release_with_sha.sha512.as_deref(),
+            Some(upper_digest.to_ascii_lowercase().as_str())
+        );
+        assert!(
+            release_with_sha.installable(),
+            "a Google-hosted artifact with a valid SHA-512 is installable on every platform"
+        );
+
+        let bad_sha =
+            antigravity_release(&manifest("1.6.0", url, Some("not-a-sha512"))).unwrap();
+        assert_eq!(bad_sha.sha512, None);
+        assert_eq!(bad_sha.installable(), crate::code_signature::SUPPORTED);
 
         for rejected in [
-            "http://dl.google.com/agy-extensions/releases/x.zip",
-            "https://dl.google.com.evil.test/agy-extensions/releases/x.zip",
-            "https://dl.google.com:8443/agy-extensions/releases/x.zip",
-            "https://user@dl.google.com/agy-extensions/releases/x.zip",
-            "https://dl.google.com/other/x.zip",
-            "https://example.com/agy-extensions/releases/x.zip",
+            "http://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
+            "https://storage.googleapis.com.evil.test/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
+            "https://storage.googleapis.com:8443/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
+            "https://user@storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
+            "https://storage.googleapis.com/other-bucket/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz?token=1",
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/other.tar.gz",
+            "https://example.com/antigravity-public/antigravity-cli/1.6.0-1/linux-x64/cli_linux_x64.tar.gz",
         ] {
-            let release = antigravity_release(&manifest("1.3.0", rejected, &cmd)).unwrap();
+            let release =
+                antigravity_release(&manifest("1.6.0", rejected, Some(&upper_digest))).unwrap();
             assert_eq!(release.archive_url, None, "{rejected}");
+            assert_eq!(release.sha512, None, "{rejected}");
             assert!(!release.installable(), "{rejected}");
         }
-        let renamed = antigravity_release(&manifest("1.3.0", url, "./other_server")).unwrap();
-        assert_eq!(renamed.archive_url, None);
 
-        assert!(antigravity_release(&manifest("latest", url, &cmd)).is_none());
-        assert!(antigravity_release(&manifest("../1.3.0", url, &cmd)).is_none());
-        assert!(antigravity_release(&json!({"id": "other", "version": "1.3.0"})).is_none());
+        assert!(antigravity_release(&manifest("latest", url, None)).is_none());
+        assert!(antigravity_release(&manifest("../1.6.0", url, None)).is_none());
 
         if let Some(pin) = antigravity_archive() {
-            let pinned =
-                antigravity_release(&json!({"id": "antigravity-acp", "version": pin.version}))
-                    .unwrap();
+            let pinned = antigravity_release(&json!({"version": pin.version})).unwrap();
             assert!(
                 pinned.installable(),
-                "the pinned digest needs no registry archive"
+                "the pinned digest needs no manifest URL"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_install_target_prefers_newer_registry_release_and_falls_back_cleanly() {
+        let Some(pin) = antigravity_archive() else {
+            return;
+        };
+        let url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/9.9.9-1/linux-x64/cli_linux_x64.tar.gz";
+        let newer = AntigravityRelease {
+            version: "9.9.9".into(),
+            archive_url: Some(url.into()),
+            sha512: Some("a".repeat(128)),
+        };
+        assert_eq!(
+            select_antigravity_install_target(Some(newer.clone()), Some(pin)),
+            Some(AntigravityInstallTarget::Registry(newer))
+        );
+
+        let older = AntigravityRelease {
+            version: "1.0.0".into(),
+            archive_url: Some(url.into()),
+            sha512: Some("a".repeat(128)),
+        };
+        assert_eq!(
+            select_antigravity_install_target(Some(older), Some(pin)),
+            Some(AntigravityInstallTarget::Fallback(pin))
+        );
+
+        let uninstallable = AntigravityRelease {
+            version: "9.9.9".into(),
+            archive_url: None,
+            sha512: None,
+        };
+        assert_eq!(
+            select_antigravity_install_target(Some(uninstallable), Some(pin)),
+            Some(AntigravityInstallTarget::Fallback(pin))
+        );
+
+        assert_eq!(
+            select_antigravity_install_target(None, Some(pin)),
+            Some(AntigravityInstallTarget::Fallback(pin))
+        );
+        assert_eq!(select_antigravity_install_target(None, None), None);
     }
 
     #[test]
@@ -6647,6 +9046,57 @@ mod tests {
         // permission requests (see `initialize_params`).
         assert!(initialize_params(HarnessId::Grok).get("_meta").is_none());
         assert!(initialize_params(HarnessId::Hermes).get("_meta").is_none());
+    }
+
+    #[test]
+    fn grok_offers_auto_and_full_access_only() {
+        assert_eq!(
+            AcpHarness::grok().access_modes(),
+            &[AccessMode::Auto, AccessMode::FullAccess]
+        );
+    }
+
+    #[test]
+    fn only_grok_in_auto_names_a_client_type() {
+        let auto = run_initialize_params(HarnessId::Grok, AccessMode::Auto);
+        assert_eq!(auto["_meta"], json!({ "clientType": "extension" }));
+        for access in [AccessMode::FullAccess, AccessMode::Supervised] {
+            assert_eq!(
+                run_initialize_params(HarnessId::Grok, access),
+                initialize_params(HarnessId::Grok)
+            );
+        }
+        for harness in [HarnessId::Hermes, HarnessId::Devin, HarnessId::Cursor] {
+            assert_eq!(
+                run_initialize_params(harness, AccessMode::Auto),
+                initialize_params(harness)
+            );
+        }
+    }
+
+    #[test]
+    fn grok_session_params_carry_the_permission_mode() {
+        let base = json!({ "cwd": "/w", "mcpServers": [] });
+        let auto = with_permission_meta(HarnessId::Grok, AccessMode::Auto, base.clone());
+        assert_eq!(auto["_meta"], json!({ "autoMode": true }));
+        let full = with_permission_meta(HarnessId::Grok, AccessMode::FullAccess, base.clone());
+        assert_eq!(full["_meta"], json!({ "yoloMode": true }));
+        // An Auto restore never writes `yoloMode` (see the resume-only
+        // integration test for the restore requests themselves).
+        assert!(auto["_meta"].get("yoloMode").is_none());
+        // Merged with an existing `_meta`, not replacing it.
+        let merged = with_permission_meta(
+            HarnessId::Grok,
+            AccessMode::Auto,
+            json!({ "cwd": "/w", "_meta": { "other": 1 } }),
+        );
+        assert_eq!(merged["_meta"], json!({ "other": 1, "autoMode": true }));
+        // Everything else is byte-for-byte unchanged.
+        for harness in [HarnessId::Devin, HarnessId::Hermes, HarnessId::Codex] {
+            for access in [AccessMode::Auto, AccessMode::FullAccess] {
+                assert_eq!(with_permission_meta(harness, access, base.clone()), base);
+            }
+        }
     }
 
     #[test]
@@ -6972,6 +9422,44 @@ mod tests {
         );
     }
 
+    /// Hermes names a model `<provider>:<model>` and labels it `<Provider> ·
+    /// <model>`: the picker gets the model as its name and the provider
+    /// apart, named as people say it; a provider the map doesn't know keeps
+    /// the agent's own wording. A label without the shape stays as it is.
+    #[test]
+    fn a_provider_glued_to_a_models_label_rides_apart() {
+        let response = json!({
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "anthropic:claude-fable-5.1",
+                    "options": [
+                        { "value": "anthropic:claude-fable-5.1", "name": "Anthropic \u{b7} claude-fable-5.1" },
+                        { "value": "openai-codex:gpt-6-luna", "name": "ChatGPT or Codex Subscription \u{b7} gpt-6-luna" },
+                        { "value": "nous-portal:hermes-4-405b", "name": "Nous Portal Plus \u{b7} hermes-4-405b" },
+                        { "value": "local-model", "name": "Local Model" },
+                    ],
+                },
+            ],
+        });
+        let models = models_from_session(&response, &[]);
+        let row = |id: &str| models.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("{id}"));
+        let fable = row("anthropic:claude-fable-5.1");
+        assert_eq!(fable.label, "claude-fable-5.1");
+        assert_eq!(fable.provider.as_ref().map(|p| (p.id.as_str(), p.name.as_str())), Some(("anthropic", "Anthropic")));
+        let luna = row("openai-codex:gpt-6-luna");
+        assert_eq!(luna.label, "gpt-6-luna");
+        assert_eq!(luna.provider.as_ref().map(|p| p.name.as_str()), Some("Codex"));
+        let nous = row("nous-portal:hermes-4-405b");
+        assert_eq!(nous.provider.as_ref().map(|p| p.name.as_str()), Some("Nous Portal Plus"));
+        let plain = row("local-model");
+        assert_eq!(plain.label, "Local Model");
+        assert!(plain.provider.is_none());
+    }
+
     #[test]
     fn model_1m_variants_collapse_into_a_context_window_trait() {
         let response = json!({
@@ -7072,7 +9560,7 @@ mod tests {
         let models = models_from_session(&response, &crate::claude::catalog::static_models());
         assert_eq!(
             models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            vec!["Opus 5.5", "Fable 5.2", "Sonnet 5", "Haiku 4.5"]
+            vec!["Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"]
         );
         // The alias rows carry the catalog's per-model ladders.
         assert!(
@@ -7080,7 +9568,8 @@ mod tests {
                 .reasoning_levels
                 .contains(&ReasoningLevel::Ultracode)
         );
-        assert!(models[3].reasoning_levels.is_empty());
+        // Haiku 5.5, unlike Haiku 4.5, takes an effort.
+        assert!(models[3].reasoning_levels.contains(&ReasoningLevel::XHigh));
         // Versioned ids never fuzzy-match: a foreign id passes through.
         let foreign = json!({
             "sessionId": "s-1",
@@ -7240,6 +9729,52 @@ mod tests {
         );
     }
 
+    /// agy_acp_server 1.2.1 signed in on a Cloud machine (wire capture): the
+    /// Gemini 4 family beside 3.8 Flash, each in its own efforts, and the
+    /// session opening on 3.8 Flash. Every family reaches the picker.
+    #[test]
+    fn antigravity_1_2_lists_every_gemini_4_family() {
+        let names = [
+            ("gemini-4-neon", "Gemini 4 Neon", &["high", "xhigh", "medium", "low"][..]),
+            ("gemini-4-carbon", "Gemini 4 Carbon", &["medium", "high", "low"][..]),
+            ("gemini-4-argon", "Gemini 4 Argon", &["medium", "high", "low"][..]),
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen", &["high", "xhigh", "medium", "low"][..]),
+            ("gemini-3.8-flash", "Gemini 3.8 Flash", &["high", "medium", "low"][..]),
+        ];
+        let title = |e: &str| if e == "xhigh" { "XHigh".to_owned() } else { format!("{}{}", e[..1].to_uppercase(), &e[1..]) };
+        let options: Vec<Value> = names
+            .iter()
+            .flat_map(|(id, name, efforts)| efforts.iter().map(move |e| json!({"value": format!("{id}-{e}"), "name": format!("{name} ({})", title(e))})))
+            .collect();
+        let live = json!({
+            "models": {
+                "currentModelId": "gemini-3.8-flash-high",
+                "availableModels": options.iter().map(|o| json!({"modelId": o["value"], "name": o["name"], "description": o["value"]})).collect::<Vec<_>>(),
+            },
+            "configOptions": [
+                {"id": "model", "category": "model", "type": "select", "currentValue": "gemini-3.8-flash-high", "options": options},
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default", "name": "Default"}]}
+            ]
+        });
+        let models = models_from_session(&live, &(antigravity_spec().models)());
+        let rows: Vec<(String, Vec<ReasoningLevel>)> =
+            group_effort_variants(models).into_iter().map(|m| (m.id, m.reasoning_levels)).collect();
+        use ReasoningLevel::{High, Low, Medium, XHigh};
+        assert_eq!(
+            rows,
+            [
+                ("gemini-4-neon".to_owned(), vec![Low, Medium, High, XHigh]),
+                ("gemini-4-carbon".to_owned(), vec![Low, Medium, High]),
+                ("gemini-4-argon".to_owned(), vec![Low, Medium, High]),
+                ("gemini-4-hydrogen".to_owned(), vec![Low, Medium, High, XHigh]),
+                ("gemini-3.8-flash".to_owned(), vec![Low, Medium, High]),
+            ]
+        );
+        // A pick of XHigh runs that variant; one a model lacks, its strongest.
+        assert_eq!(effort_variant_id(&live, "gemini-4-neon", Some(XHigh)), "gemini-4-neon-xhigh");
+        assert_eq!(effort_variant_id(&live, "gemini-4-carbon", Some(XHigh)), "gemini-4-carbon-high");
+    }
+
     /// the pinned server fetches a signed-in account's flash list
     /// dynamically, so a newer flagship than the static catalog knows about can
     /// arrive on the wire; it has to reach the picker on its own merits rather
@@ -7363,173 +9898,6 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_supports_xhigh_extra_high_and_max_across_flat_and_grouped_wire_shapes() {
-        let flat = json!({
-            "configOptions": [{
-                "id": "model",
-                "category": "model",
-                "type": "select",
-                "options": [
-                    {"value": "gemini-4-argon-max", "name": "Gemini 4 Argon (Max)"},
-                    {"value": "gemini-4-argon-xhigh", "name": "Gemini 4 Argon (Extra)"},
-                    {"value": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)"},
-                    {"value": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)"},
-                    {"value": "gemini-4-argon-low", "name": "Gemini 4 Argon (Low)"},
-                    {"value": "gemini-4-carbon-extra_high", "name": "Gemini 4 Carbon (Extra High)"},
-                    {"value": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"}
-                ]
-            }]
-        });
-        let flat_rows: Vec<(String, String, Vec<ReasoningLevel>)> =
-            group_session_effort_variants(&flat, models_from_session(&flat, &[]))
-                .into_iter()
-                .map(|m| (m.id, m.label, m.reasoning_levels))
-                .collect();
-        assert_eq!(
-            flat_rows,
-            vec![
-                (
-                    "gemini-4-argon".into(),
-                    "Gemini 4 Argon".into(),
-                    vec![
-                        ReasoningLevel::Low,
-                        ReasoningLevel::Medium,
-                        ReasoningLevel::High,
-                        ReasoningLevel::XHigh,
-                        ReasoningLevel::Max,
-                    ],
-                ),
-                (
-                    "gemini-4-carbon".into(),
-                    "Gemini 4 Carbon".into(),
-                    vec![ReasoningLevel::High, ReasoningLevel::XHigh],
-                ),
-            ]
-        );
-        assert_eq!(
-            effort_variant_id(&flat, "gemini-4-argon", Some(ReasoningLevel::XHigh)),
-            "gemini-4-argon-xhigh"
-        );
-        assert_eq!(
-            effort_variant_id(&flat, "gemini-4-argon", Some(ReasoningLevel::Max)),
-            "gemini-4-argon-max"
-        );
-        // Requesting Max on a model topping out at XHigh clamps to XHigh, while
-        // an unset reasoning still defaults to High.
-        assert_eq!(
-            effort_variant_id(&flat, "gemini-4-carbon", Some(ReasoningLevel::Max)),
-            "gemini-4-carbon-extra_high"
-        );
-        assert_eq!(
-            effort_variant_id(&flat, "gemini-4-argon", None),
-            "gemini-4-argon-high"
-        );
-
-        // agy_acp_server 1.4.4+ shape: grouped `configOptions.model` + active
-        // family `thinking_level` + full `models.availableModels`.
-        let grouped = json!({
-            "configOptions": [
-                {
-                    "id": "model",
-                    "category": "model",
-                    "type": "select",
-                    "currentValue": "gemini-3.8-flash",
-                    "options": [
-                        {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
-                        {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
-                        {"value": "gemini-3.7-flash", "name": "Gemini 3.7 Flash"},
-                        {"value": "gemini-legacy", "name": "Gemini Legacy"}
-                    ]
-                },
-                {
-                    "id": "thinking_level",
-                    "category": "thought_level",
-                    "type": "select",
-                    "currentValue": "high",
-                    "options": [
-                        {"value": "low", "name": "Low"},
-                        {"value": "medium", "name": "Medium"},
-                        {"value": "high", "name": "High"}
-                    ]
-                }
-            ],
-            "models": {
-                "currentModelId": "gemini-3.8-flash-high",
-                "availableModels": [
-                    {"modelId": "gemini-4-argon-max", "name": "Gemini 4 Argon (Max)"},
-                    {"modelId": "gemini-4-argon-xhigh", "name": "Gemini 4 Argon (Extra)"},
-                    {"modelId": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)"},
-                    {"modelId": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)"},
-                    {"modelId": "gemini-4-argon-low", "name": "Gemini 4 Argon (Low)"},
-                    {"modelId": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)"},
-                    {"modelId": "gemini-3.8-flash-medium", "name": "Gemini 3.8 Flash (Medium)"},
-                    {"modelId": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)"},
-                    {"modelId": "gemini-3.7-flash-extra_high", "name": "Gemini 3.7 Flash (Extra High)"},
-                    {"modelId": "gemini-3.7-flash-high", "name": "Gemini 3.7 Flash (High)"},
-                    {"modelId": "gemini-legacy", "name": "Gemini Legacy"}
-                ]
-            }
-        });
-        let grouped_rows: Vec<(String, Vec<ReasoningLevel>)> = group_session_effort_variants(
-            &grouped,
-            models_from_session(&grouped, &(antigravity_spec().models)()),
-        )
-        .into_iter()
-        .map(|m| (m.id, m.reasoning_levels))
-        .collect();
-        assert_eq!(
-            grouped_rows,
-            vec![
-                (
-                    "gemini-4-argon".into(),
-                    vec![
-                        ReasoningLevel::Low,
-                        ReasoningLevel::Medium,
-                        ReasoningLevel::High,
-                        ReasoningLevel::XHigh,
-                        ReasoningLevel::Max,
-                    ],
-                ),
-                (
-                    "gemini-3.8-flash".into(),
-                    vec![
-                        ReasoningLevel::Low,
-                        ReasoningLevel::Medium,
-                        ReasoningLevel::High,
-                    ],
-                ),
-                (
-                    "gemini-3.7-flash".into(),
-                    vec![ReasoningLevel::High, ReasoningLevel::XHigh],
-                ),
-                ("gemini-legacy".into(), vec![]),
-            ]
-        );
-        assert_eq!(
-            resolve_session_effort_model(
-                &grouped,
-                "gemini-4-argon-max",
-                Some(ReasoningLevel::High),
-            ),
-            ("gemini-4-argon".into(), Some(ReasoningLevel::Max))
-        );
-        assert!(
-            validate_config_model_selection(
-                &grouped,
-                Some("gemini-4-argon-unavailable"),
-                &serde_json::Map::new(),
-            )
-            .is_err()
-        );
-        assert_eq!(reasoning_from_value("extra_high"), Some(ReasoningLevel::XHigh));
-        assert!(default_effort_values(Some(ReasoningLevel::XHigh), None).contains(&"extra_high"));
-        assert_eq!(
-            default_effort_values(Some(ReasoningLevel::Max), None).first(),
-            Some(&"max")
-        );
-    }
-
-    #[test]
     fn skills_list_from_their_frontmatter_first_folder_winning() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
@@ -7600,6 +9968,209 @@ mod tests {
         assert_eq!(commands[0].name, "compact");
         assert!(scan_available_commands(&json!({ "protocolVersion": 1 })).is_empty());
     }
+
+    fn antigravity_1_5_session_response() -> Value {
+        json!({
+            "sessionId": "agy-150",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-3.8-flash",
+                    "options": [
+                        { "value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash" },
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" },
+                        { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" },
+                        { "value": "gemini-4-argon", "name": "Gemini 4 Argon" },
+                        { "value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro" }
+                    ]
+                },
+                {
+                    "id": "thinking_level",
+                    "name": "Thinking Level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "name": "Session Mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "default",
+                    "options": [
+                        { "value": "default", "name": "Default" },
+                        { "value": "auto_edit", "name": "Auto Edit" },
+                        { "value": "yolo", "name": "YOLO" }
+                    ]
+                }
+            ],
+            "models": {
+                "currentModelId": "gemini-3.8-flash-high",
+                "availableModels": [
+                    { "modelId": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)" },
+                    { "modelId": "gemini-3.8-flash-medium", "name": "Gemini 3.8 Flash (Medium)" },
+                    { "modelId": "gemini-3.8-flash-high", "name": "Gemini 3.8 Flash (High)" },
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
+                    { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                    { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (Extra High)" },
+                    { "modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)" },
+                    { "modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)" },
+                    { "modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)" },
+                    { "modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (Extra High)" },
+                    { "modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)" },
+                    { "modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon (Medium)" },
+                    { "modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)" },
+                    { "modelId": "gemini-4-argon-low", "name": "Gemini 4 Argon (Low)" },
+                    { "modelId": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)" },
+                    { "modelId": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)" },
+                    { "modelId": "gemini-pro-agent", "name": "Gemini 3.1 Pro (High)" },
+                    { "modelId": "gemini-3.1-pro-low", "name": "Gemini 3.1 Pro (Low)" }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn antigravity_1_5_discovers_per_model_effort_levels_from_available_models() {
+        let models = models_from_session_wire(&antigravity_1_5_session_response(), &[]);
+        let levels = |id: &str| {
+            models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap_or_else(|| panic!("missing model {id}: {models:?}"))
+                .reasoning_levels
+                .clone()
+        };
+        assert_eq!(
+            levels("gemini-4-neon"),
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+            ]
+        );
+        assert_eq!(
+            levels("gemini-4-hydrogen"),
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+            ]
+        );
+        for id in ["gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon"] {
+            assert_eq!(
+                levels(id),
+                vec![
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                ],
+                "unexpected levels for {id}"
+            );
+        }
+        assert_eq!(
+            levels("gemini-3.1-pro"),
+            vec![ReasoningLevel::Low, ReasoningLevel::High]
+        );
+    }
+
+    #[test]
+    fn antigravity_1_5_maps_legacy_variant_ids_and_infers_effort() {
+        let session = antigravity_1_5_session_response();
+        assert_eq!(
+            resolve_effort_model(&session, "gemini-4-neon-xhigh", None),
+            ("gemini-4-neon".into(), Some(ReasoningLevel::XHigh))
+        );
+        assert_eq!(
+            resolve_effort_model(&session, "gemini-4-neon-xhigh", Some(ReasoningLevel::Low)),
+            ("gemini-4-neon".into(), Some(ReasoningLevel::Low))
+        );
+        assert_eq!(
+            resolve_effort_model(&session, "gemini-pro-agent", None),
+            ("gemini-3.1-pro".into(), Some(ReasoningLevel::High))
+        );
+        assert_eq!(
+            resolve_effort_model(&session, "gemini-4-neon", Some(ReasoningLevel::XHigh)),
+            ("gemini-4-neon".into(), Some(ReasoningLevel::XHigh))
+        );
+        let (unknown, level) = resolve_effort_model(&session, "unknown-model", None);
+        assert_eq!(unknown, "unknown-model");
+        assert_eq!(level, None);
+        assert!(
+            validate_config_model_selection(&session, Some(&unknown), &Default::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn antigravity_session_unrestorable_matches_corrupt_trajectory_db_but_keeps_transient_errors() {
+        for corrupt in [
+            "session/resume failed (code -32603): failed to setup trajectory: file is not a database",
+            "session/resume failed (code -32603): failed to load/create db trajectory",
+            "session/load failed (code -32603): doneCh for checkpoint never closed",
+            "session/resume failed (code -32603): sqlite3: database disk image is malformed",
+            "session/resume failed (code -32603): malformed database schema (steps)",
+            "session/resume failed (code -32603): failed to load trajectory from store",
+        ] {
+            assert!(
+                session_unrestorable(HarnessId::Antigravity, &HarnessError::Protocol(corrupt.into())),
+                "expected unrestorable: {corrupt}"
+            );
+        }
+        for retryable in [
+            "session/resume failed (code -32000): Authentication required",
+            "session/resume timed out after 30s",
+            "session/resume failed (code -32603): connection reset by peer",
+            "session/resume failed (code -32603): MCP server failed to start",
+        ] {
+            assert!(
+                !session_unrestorable(
+                    HarnessId::Antigravity,
+                    &HarnessError::Protocol(retryable.into())
+                ),
+                "expected retryable: {retryable}"
+            );
+        }
+        assert!(!session_unrestorable(
+            HarnessId::Antigravity,
+            &HarnessError::Io(std::io::Error::other("broken pipe"))
+        ));
+        let load_hint = HarnessError::Protocol(
+            "session/resume: Failed to read session abc; retry, or load it with session/load (code -32603)"
+                .into(),
+        );
+        assert!(resume_suggests_load(HarnessId::Antigravity, &load_hint));
+        assert!(!resume_suggests_load(HarnessId::Grok, &load_hint));
+        assert!(!resume_suggests_load(
+            HarnessId::Antigravity,
+            &HarnessError::Protocol("session/resume: connection reset by peer".into()),
+        ));
+    }
+
+    #[test]
+    fn antigravity_synthetic_cancel_chunk_detection() {
+        let cancel = AgentEvent::TextDelta {
+            text: "The request was cancelled by the client.\n".into(),
+        };
+        let real = AgentEvent::TextDelta {
+            text: "Here is the answer.".into(),
+        };
+        assert!(is_synthetic_cancel_chunk(HarnessId::Antigravity, &cancel));
+        assert!(!is_synthetic_cancel_chunk(HarnessId::Antigravity, &real));
+        assert!(!is_synthetic_cancel_chunk(HarnessId::Grok, &cancel));
+        assert!(!is_synthetic_cancel_chunk(HarnessId::Devin, &cancel));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -7657,6 +10228,7 @@ mod mcp_injection_tests {
             env: [("ZERON_IPC_PORT".to_owned(), "27654".to_owned())]
                 .into_iter()
                 .collect(),
+            http: None,
         };
         let servers = acp_mcp_servers(Some(&mcp));
         assert_eq!(
@@ -7669,74 +10241,63 @@ mod mcp_injection_tests {
             })]
         );
     }
-
     #[test]
-    fn antigravity_computer_use_injects_eager_mcp_server_and_strips_internal_flag() {
-        let mcp = zeron_proto::McpServer {
+    fn acp_session_mcp_servers_list_plugin_servers_after_zeron() {
+        let zeron = zeron_proto::McpServer {
             name: "zeron".into(),
-            command: "/Applications/Crew Staging.app/Contents/MacOS/Crew Engine".into(),
+            command: "/opt/zeron/zeron".into(),
             args: vec!["mcp".into()],
-            env: [
-                ("ZERON_IPC_PORT".to_owned(), "27957".to_owned()),
-                (
-                    zeron_proto::McpServer::COMPUTER_USE_ENV.to_owned(),
-                    "1".to_owned(),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        };
-        let req = RunRequest {
-            prompt: "hi".into(),
-            harness: Some(HarnessId::Antigravity),
-            model: None,
-            reasoning: None,
-            model_options: serde_json::Map::new(),
-            cwd: "/tmp".into(),
-            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
-            auto_approve: true,
-            access: zeron_proto::AccessMode::default(),
-            plan: false,
-            resume: None,
-            attachments: vec![],
-            worktree: None,
-            mcp: Some(mcp),
             env: Default::default(),
+            http: None,
         };
-        let params = open_session_params(HarnessId::Antigravity, &req);
-        assert_eq!(
-            params["_meta"]["antigravity"]["eagerMcpServers"],
-            json!(["computer_use"])
-        );
-        let servers = params["mcpServers"].as_array().unwrap();
+        let extra = zeron_proto::McpServer {
+            name: "plugin-focus".into(),
+            command: "/data/plugins/.loaded/focus/0123/bin/server".into(),
+            args: vec![],
+            env: [("FOCUS".to_owned(), "1".to_owned())].into_iter().collect(),
+            http: None,
+        };
+        let servers = acp_session_mcp_servers(Some(&zeron), std::slice::from_ref(&extra), false);
         assert_eq!(servers.len(), 2);
-        assert_eq!(
-            servers[0],
-            json!({
-                "name": "zeron",
-                "command": "/Applications/Crew Staging.app/Contents/MacOS/Crew Engine",
-                "args": ["mcp"],
-                "env": [{ "name": "ZERON_IPC_PORT", "value": "27957" }],
-            })
-        );
+        assert_eq!(servers[0]["name"], "zeron");
         assert_eq!(
             servers[1],
             json!({
-                "name": "computer_use",
-                "command": "/Applications/Crew Staging.app/Contents/MacOS/Crew Engine",
-                "args": ["mcp", "--computer-use"],
-                "env": [],
-                "_meta": {
-                    "antigravity": {
-                        "forceAllToolsEager": true,
-                    }
-                },
+                "name": "plugin-focus",
+                "command": "/data/plugins/.loaded/focus/0123/bin/server",
+                "args": [],
+                "env": [{ "name": "FOCUS", "value": "1" }],
             })
         );
+        assert_eq!(acp_session_mcp_servers(None, &[extra], false).len(), 1);
+    }
 
-        // Other ACP harnesses never receive Antigravity's eager computer-use injection.
-        let grok_params = open_session_params(HarnessId::Grok, &req);
-        assert!(grok_params.get("_meta").is_none());
-        assert_eq!(grok_params["mcpServers"].as_array().unwrap().len(), 1);
+    /// An agent that takes HTTP servers gets the engine's endpoint for
+    /// Zeron's own (no process); one that doesn't gets the stdio proxy.
+    #[test]
+    fn zeron_s_server_is_http_only_where_the_agent_takes_it() {
+        let zeron = zeron_proto::McpServer {
+            name: "zeron".into(),
+            command: "/opt/zeron/zeron-engine".into(),
+            args: vec!["mcp-proxy".into()],
+            env: [("ZERON_MCP_TOKEN".to_owned(), "t".to_owned())].into_iter().collect(),
+            http: Some(zeron_proto::McpHttp {
+                url: "http://127.0.0.1:4321/mcp".into(),
+                headers: [("Authorization".to_owned(), "Bearer t".to_owned())]
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+        let http = acp_session_mcp_servers(Some(&zeron), &[], true);
+        assert_eq!(http[0]["type"], "http");
+        assert_eq!(http[0]["url"], "http://127.0.0.1:4321/mcp");
+        assert_eq!(http[0]["headers"], json!([{ "name": "Authorization", "value": "Bearer t" }]));
+        let stdio = acp_session_mcp_servers(Some(&zeron), &[], false);
+        assert_eq!(stdio[0]["command"], "/opt/zeron/zeron-engine");
+        assert_eq!(stdio[0]["args"], json!(["mcp-proxy"]));
+        assert!(stdio[0].get("type").is_none());
+        let init = json!({ "agentCapabilities": { "mcpCapabilities": { "http": true } } });
+        assert!(takes_http_mcp(&init));
+        assert!(!takes_http_mcp(&json!({ "agentCapabilities": {} })));
     }
 }

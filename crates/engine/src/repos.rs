@@ -4,9 +4,9 @@
 //! Repos are device-local (paths differ per machine), so the known set is a plain
 //! JSON list (`{data_dir}/repos.json`) — no sync. Existing repos can live anywhere
 //! the user points us; cloned/created ones land in `{data_dir}/repos`. Worktrees are
-//! created under `{data_dir}/worktrees/<repoName>/<worktreeName>` so an isolated
-//! Crew installation never writes into another client's default worktree root.
-//! Names and matching `zeron/<name>` branches are generated; device preferences can choose another root.
+//! created under `~/.zeron/worktrees/<repoName>/<worktreeName>` (NOT the data
+//! dir — worktrees are user-facing working checkouts), with an auto-generated name +
+//! matching `zeron/<name>` branch. Device preferences can choose another root;
 //! `ZERON_WORKTREES_DIR` takes precedence over those preferences.
 //!
 //! All git access is via subprocess (`tokio::process`) — never libgit2.
@@ -184,13 +184,13 @@ impl Repos {
     }
 
     /// Device preferences live in `data_dir`. New worktrees use the custom
-    /// location or `{data_dir}/worktrees`; a nonempty `$ZERON_WORKTREES_DIR`
+    /// location or `~/.zeron/worktrees`; a nonempty `$ZERON_WORKTREES_DIR`
     /// overrides both (including test isolation).
     pub fn new(data_dir: &Path, device_id: &str) -> Self {
         Self::with_worktree_preferences(
             data_dir,
             device_id,
-            data_dir.join("worktrees"),
+            home_dir().join(".zeron").join("worktrees"),
             std::env::var_os("ZERON_WORKTREES_DIR")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
@@ -282,10 +282,6 @@ impl Repos {
             // Let Git handle long native paths without persisting user config.
             cmd.args(["-c", "core.longpaths=true"]);
         }
-        // Automated engine operations must not kick off detached `git gc --auto`
-        // or `git maintenance run --auto` repacks (especially catastrophic on
-        // blobless partial clones with thousands of `.promisor` packs).
-        cmd.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
@@ -324,7 +320,6 @@ impl Repos {
             use std::os::windows::process::CommandExt;
             cmd.as_std_mut().creation_flags(0x08000000);
         }
-        cmd.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
         cmd.args(args);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -370,6 +365,21 @@ impl Repos {
             .ok()?;
         let (owner, name) = parse_github_remote(&remote)?;
         Some(format!("{owner}/{name}"))
+    }
+
+    /// [`Self::github_repo`], telling "no GitHub origin" (`Ok(None)`) from
+    /// a git call that failed (`Err`).
+    pub async fn github_repo_checked(&self, path: &Path) -> Result<Option<String>, EngineError> {
+        // Exit 1 with nothing said: no `origin` configured.
+        if self
+            .git_probe(&["config", "--get", "remote.origin.url"], Some(path))
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let remote = self.git(&["remote", "get-url", "origin"], Some(path)).await?;
+        Ok(parse_github_remote(&remote).map(|(owner, name)| format!("{owner}/{name}")))
     }
 
     pub async fn is_repo(&self, path: &Path) -> bool {
@@ -3470,12 +3480,7 @@ tmpfs /run tmpfs rw 0 0
         query: &str,
         featured_paths: &[String],
     ) -> Result<Vec<FileSearchMatch>, EngineError> {
-        let root = canonical_search_root(root)?;
-        let search = WorkspaceSearch::new();
-        search.warm(&root).unwrap();
-        // Assert search contents only after the scan, not its interactive wait budget.
-        assert!(search.wait_until_indexed(&root, Duration::from_secs(20)));
-        super::search_files_blocking(&search, &root, query, featured_paths)
+        super::search_files_blocking(&WorkspaceSearch::new(), root, query, featured_paths)
     }
 
     #[test]

@@ -24,22 +24,25 @@ async fn main() {
         .unwrap_or_else(|| "/tmp/probe-opencode-viz".into());
     std::fs::create_dir_all(&cwd).unwrap();
     let (_steer_tx, steering) = mpsc::channel(8);
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(move |questions| {
-        let (tx, rx) = oneshot::channel();
-        let answers: Vec<UserInputAnswer> = questions
-            .iter()
-            .map(|q| UserInputAnswer {
-                question_id: q.id.clone(),
-                labels: q.options.first().cloned().into_iter().collect(),
-            })
-            .collect();
-        let _ = tx.send(answers);
-        rx
-    }),
-    steering,
-    interrupt: CancellationToken::new(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |questions| {
+            let (tx, rx) = oneshot::channel();
+            let answers: Vec<UserInputAnswer> = questions
+                .iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: q.options.first().cloned().into_iter().collect(),
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        }),
+        steering,
+        interrupt: CancellationToken::new(),
+        turn: Default::default(),
+    };
     // Optional second arg overrides the prompt (e.g. the mock rig's
     // "TWO subagents" variant exercising concurrent binding).
     let prompt = std::env::args().nth(2).unwrap_or_else(|| {
@@ -60,10 +63,13 @@ async fn main() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         resume: None,
         worktree: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let mut stream = OpencodeHarness::new()
         .run(request, controls)

@@ -37,11 +37,14 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
 
     let harness = AcpHarness::grok();
     let (_steer_tx, steering) = mpsc::channel(1);
-    let controls = RunControls { context: None, realtime: None, execution_lease: None,
-    request_input: Box::new(|_| tokio::sync::oneshot::channel().1),
-    steering,
-    interrupt: CancellationToken::new(),
-    turn: Default::default(), };
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(|_| tokio::sync::oneshot::channel().1),
+        steering,
+        interrupt: CancellationToken::new(),
+        turn: Default::default(),
+    };
     let request = RunRequest {
         mcp: None,
         prompt: "hi".into(),
@@ -54,10 +57,13 @@ async fn silent_npm_enoent_death_surfaces_decoded_error() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
 
     let err = match harness.run(request, controls).await {

@@ -57,12 +57,18 @@ const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
 pub struct RegistryTuning {
     /// Send a liveness probe after this much protocol-frame silence.
     pub probe_quiet: Duration,
+    /// A (re)join beats at once only if the host asked for presence within
+    /// this long: a host that stopped beating on purpose (a phone in the
+    /// background) must not be shown online by every network change.
+    pub rejoin_beat_window: Duration,
 }
 
 impl Default for RegistryTuning {
     fn default() -> Self {
         Self {
             probe_quiet: PROBE_QUIET_DEFAULT,
+            // About two of the 15 s heartbeats engines and phones send.
+            rejoin_beat_window: Duration::from_secs(35),
         }
     }
 }
@@ -76,9 +82,11 @@ pub enum RegistryEvent {
     Disconnected,
     /// Rows/acks were applied to the doc — republish and persist.
     Applied,
-    /// A remote device's presence beat arrived.
+    /// A remote device's presence beat arrived, or a rejoin's own beat went out.
     Presence,
 }
+
+// ── who can't follow the relay layer ────────────────────────────────────────
 
 // ── wire frames (JSON text; mirror edge/src/registry-room.ts) ───────────────
 
@@ -164,69 +172,27 @@ impl TextConnector for WsTextConnector {
     fn connect(&self) -> BoxFuture<'static, Result<TextPipe, SyncError>> {
         let provider = self.url.clone();
         Box::pin(async move {
-            let lease = provider.url().await?;
-            let generation = lease.generation;
-            let ws = crate::dial::connect_ws(&lease.url)
+            let url = provider.url().await?;
+            let ws = crate::dial::connect_ws(&url)
                 .await
-                .map_err(|e| {
-                    if matches!(&e, tokio_tungstenite::tungstenite::Error::Http(response) if response.status().as_u16() == 401) {
-                        if let Some(generation) = generation {
-                            provider.invalidate(generation);
-                        }
-                    }
-                    SyncError::WebSocket(e.to_string())
-                })?;
+                .map_err(|e| SyncError::WebSocket(e.to_string()))?;
             let (out_tx, out_rx) = mpsc::channel(64);
             let (in_tx, in_rx) = mpsc::channel(64);
-            tokio::spawn(async move {
-                let rejected = crate::socket::pump(
-                    ws,
-                    out_rx,
-                    in_tx,
-                    WsMessage::Text,
-                    |frame| match frame {
-                        WsMessage::Text(text) if text != "pong" => Some(text),
-                        _ => None,
-                    },
-                ).await;
-                if rejected {
-                    if let Some(generation) = generation {
-                        provider.invalidate(generation);
-                    }
-                }
-            });
+            tokio::spawn(crate::socket::pump(
+                ws,
+                out_rx,
+                in_tx,
+                WsMessage::Text,
+                |frame| match frame {
+                    WsMessage::Text(text) if text != "pong" => Some(text),
+                    _ => None,
+                },
+            ));
             Ok(TextPipe {
                 tx: out_tx,
                 rx: in_rx,
             })
         })
-    }
-}
-
-#[cfg(test)]
-mod auth_feedback_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn websocket_auth_feedback_uses_the_dialed_generation() {
-        use crate::dial::tests::{AUTH_RESPONSES, FeedbackPeer};
-
-        for managed in [true, false] {
-            for (status, close) in AUTH_RESPONSES {
-                let peer = FeedbackPeer::start(status, close, managed).await;
-                let connector = WsTextConnector { url: peer.provider.clone() };
-                let result = tokio::time::timeout(Duration::from_secs(5), connector.connect())
-                    .await.unwrap();
-                if status == 101 {
-                    let mut pipe = result.unwrap();
-                    assert!(tokio::time::timeout(Duration::from_secs(5), pipe.rx.recv())
-                        .await.unwrap().is_none());
-                } else {
-                    assert!(matches!(result, Err(SyncError::WebSocket(_))));
-                }
-                peer.finish(status == 401 || close == Some(4401)).await;
-            }
-        }
     }
 }
 
@@ -310,6 +276,8 @@ pub struct RegistryClient {
     redial: mpsc::Sender<()>,
     presence_out: mpsc::Sender<i64>,
     presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    own_beat: Arc<std::sync::atomic::AtomicI64>,
+    last_asked: Arc<Mutex<Option<tokio::time::Instant>>>,
     stats: Arc<Stats>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -385,6 +353,8 @@ impl RegistryClient {
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
         let presence = Arc::new(Mutex::new(HashMap::new()));
+        let own_beat = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let last_asked = Arc::new(Mutex::new(None));
         let stats = Arc::new(Stats::default());
 
         let actor = Actor {
@@ -399,6 +369,8 @@ impl RegistryClient {
             redial_rx,
             presence_rx,
             presence: presence.clone(),
+            own_beat: own_beat.clone(),
+            last_asked: last_asked.clone(),
             stats: stats.clone(),
             transport,
             sync_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -415,6 +387,8 @@ impl RegistryClient {
                 redial: redial_tx,
                 presence_out: presence_tx,
                 presence,
+                own_beat,
+                last_asked,
                 stats,
                 task: Some(task),
             }),
@@ -444,6 +418,7 @@ impl RegistryClient {
 
     /// Publish this device's presence beat (epoch ms).
     pub fn set_presence(&self, at: i64) {
+        *lock(&self.last_asked) = Some(tokio::time::Instant::now());
         let _ = self.presence_out.try_send(at);
     }
 
@@ -456,6 +431,17 @@ impl RegistryClient {
             .filter(|(_, (_, seen))| now.duration_since(*seen) < PRESENCE_TTL)
             .map(|(device, (at, _))| (device.clone(), *at))
             .collect()
+    }
+
+    /// This device's own latest beat (epoch ms) that went out on a live
+    /// session. The room never echoes a device's beat back to its sender,
+    /// so [`Self::presence`] never holds our own entry; this is the self
+    /// view of the same heartbeat. `None` until the first beat is sent.
+    pub fn own_presence(&self) -> Option<i64> {
+        match self.own_beat.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            at => Some(at),
+        }
     }
 
     /// Liveness hint: probe the room now (deadline-checked).
@@ -515,6 +501,13 @@ struct Actor {
     redial_rx: mpsc::Receiver<()>,
     presence_rx: mpsc::Receiver<i64>,
     presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    /// Our own last beat that went out on a live session (0 = none yet).
+    own_beat: Arc<std::sync::atomic::AtomicI64>,
+    /// When the host last asked for a beat ([`RegistryClient::set_presence`]).
+    /// A (re)join within `tuning.rejoin_beat_window` of it beats at once, so
+    /// peers see this device live again right after a reset instead of up
+    /// to one heartbeat later; a host that stopped beating stays quiet.
+    last_asked: Arc<Mutex<Option<tokio::time::Instant>>>,
     stats: Arc<Stats>,
     /// Plain-HTTPS pull/push (None = socket-only: tests, dev bearers).
     transport: Option<Arc<dyn RegistryTransport>>,
@@ -562,6 +555,13 @@ impl Actor {
             if *self.shutdown.borrow() {
                 return;
             }
+            if crate::wake::is_resting() {
+                tokio::select! {
+                    _ = crate::wake::until_awake() => {}
+                    _ = self.shutdown.changed() => {}
+                }
+                continue;
+            }
             let attempt = self
                 .stats
                 .dial_seq
@@ -603,7 +603,11 @@ impl Actor {
             };
 
             let session_started = tokio::time::Instant::now();
-            match self.run_session(pipe, &mut ready).await {
+            let end = tokio::select! {
+                _ = crate::wake::until_resting() => SessionEnd::Reconnect,
+                end = self.run_session(pipe, &mut ready) => end,
+            };
+            match end {
                 SessionEnd::Stop => return,
                 SessionEnd::Reconnect => {
                     lock(&self.doc).mark_disconnected();
@@ -748,19 +752,12 @@ impl Actor {
         };
         {
             let mut doc = lock(&self.doc);
-            // An HTTPS pull may have moved the cursor since the hello went out.
-            let asked = cursor.unwrap_or(0);
-            match doc.apply_answer(asked, seq, full, gc_floor, rows) {
-                None => tracing::info!(asked, cursor = doc.cursor(),
-                    "registry: dropped a hello answer a pull overtook"),
-                Some(outcome) => {
-                    if full {
-                        self.stats.full_resyncs.fetch_add(1, Relaxed);
-                    }
-                    if outcome == StateOutcome::Reseeded {
-                        tracing::info!("registry: server behind local state; re-seeding");
-                    }
-                }
+            let outcome = doc.apply_state(seq, full, gc_floor, rows);
+            if full {
+                self.stats.full_resyncs.fetch_add(1, Relaxed);
+            }
+            if outcome == StateOutcome::Reseeded {
+                tracing::info!("registry: server behind local state; re-seeding");
             }
         }
         {
@@ -788,6 +785,19 @@ impl Actor {
         if !self.push_pending(&mut pipe).await {
             return SessionEnd::Reconnect;
         }
+        // Beats queued while the socket was down are stale; a fresh one
+        // goes out now if the host is still beating (the room may have
+        // forgotten us when every socket dropped).
+        while self.presence_rx.try_recv().is_ok() {}
+        let beating = lock(&self.last_asked)
+            .is_some_and(|at| at.elapsed() < self.tuning.rejoin_beat_window);
+        if beating {
+            if !self.send_beat(&mut pipe, epoch_ms()).await {
+                return SessionEnd::Reconnect;
+            }
+            // Shown at once (steady beats show at the host's next publish).
+            let _ = self.events.send(RegistryEvent::Presence);
+        }
 
         // ── steady state ────────────────────────────────────────────────────
         let mut last_frame = tokio::time::Instant::now();
@@ -814,9 +824,7 @@ impl Actor {
                 }
                 at = self.presence_rx.recv() => {
                     if let Some(at) = at {
-                        let frame = serde_json::to_string(&ClientFrame::Presence { at })
-                            .expect("presence serializes");
-                        if pipe.tx.send(frame).await.is_err() {
+                        if !self.send_beat(&mut pipe, at).await {
                             return SessionEnd::Reconnect;
                         }
                     }
@@ -850,6 +858,18 @@ impl Actor {
         }
     }
 
+    /// Send one presence beat; on success it becomes our own self-view stamp.
+    async fn send_beat(&mut self, pipe: &mut TextPipe, at: i64) -> bool {
+        let frame =
+            serde_json::to_string(&ClientFrame::Presence { at }).expect("presence serializes");
+        if pipe.tx.send(frame).await.is_err() {
+            return false;
+        }
+        self.own_beat
+            .fetch_max(at, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     async fn send_probe(
         &self,
         pipe: &mut TextPipe,
@@ -873,6 +893,9 @@ impl Actor {
     /// and retried on the next backoff cycle.
     fn spawn_offline_sync(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if crate::wake::is_resting() {
+            return;
+        }
         let Some(transport) = self.transport.clone() else {
             return;
         };
@@ -945,12 +968,7 @@ impl Actor {
                     match serde_json::from_str::<PullBody>(&body) {
                         Ok(pull) => {
                             let mut d = lock(&doc);
-                            // The socket may have applied newer frames while
-                            // this pull was in flight.
-                            if d.apply_answer(since, pull.seq, pull.full, pull.gc_floor, pull.rows).is_none() {
-                                tracing::debug!(since, cursor = d.cursor(),
-                                    "registry: dropped a pull answer the socket overtook");
-                            }
+                            d.apply_state(pull.seq, pull.full, pull.gc_floor, pull.rows);
                             drop(d);
                             let now = tokio::time::Instant::now();
                             let mut map = lock(&presence);
@@ -1025,12 +1043,25 @@ impl Actor {
             ServerFrame::ProbeOk { .. } => {
                 self.stats.last_pushed_ms.store(epoch_ms(), Relaxed);
             }
-            ServerFrame::State { seq, .. } => {
-                // Servers send state only as the hello answer, applied during
-                // the handshake. A late duplicate answers a cursor this session
-                // has since moved past: applying it would roll the cursor back
-                // and, below the cursor, read as a server reset.
-                tracing::debug!(seq, "registry: ignored a late state frame");
+            ServerFrame::State {
+                seq,
+                full,
+                gc_floor,
+                rows,
+                presence,
+                ..
+            } => {
+                // Servers only send state as a hello answer, but applying a
+                // late duplicate is harmless and simpler than special-casing.
+                let mut doc = lock(&self.doc);
+                doc.apply_state(seq, full, gc_floor, rows);
+                drop(doc);
+                let now = tokio::time::Instant::now();
+                let mut map = lock(&self.presence);
+                for (device, at) in presence {
+                    map.insert(device, (at, now));
+                }
+                let _ = self.events.send(RegistryEvent::Applied);
             }
             ServerFrame::Error { code, message } => {
                 self.stats.rejected.fetch_add(1, Relaxed);

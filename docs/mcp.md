@@ -125,13 +125,6 @@ the MCP child when the Pi session shuts down.
 Title runs never carry it. A run with no served port (embedded engine that
 lost the bind) gets no Zeron tools rather than a dead server.
 
-On macOS, Antigravity runs also inject a separate `computer_use` stdio MCP
-server (`args: ["mcp", "--computer-use"]`) marked eager via Antigravity's ACP
-`_meta.antigravity.eagerMcpServers` / `forceAllToolsEager` extension so its
-desktop tools (`computer_displays`, `computer_screenshot`, `computer_action`)
-appear as native prompt tools while `zeron`'s chat-orchestration tools stay
-lazy. Set `ZERON_DISABLE_COMPUTER_USE=1` on the engine to opt out.
-
 ### Forks and the session card
 
 `ForkSideChat { chatId, sourceChatId, parentChatId? }` copies a chat's
@@ -156,9 +149,7 @@ native execution state. `statusStale` distinguishes expired live reports, and
 can return `interrupted`; a lost host is never interpreted as successful
 completion. See [agent and terminal status](program-status.md).
 
-Chats are referenced by full id, a unique id prefix, or an exact title —
-resolved among the candidates `FindChats {key}` returns, not the whole chat
-list (engines without `FindChats` still serve the `WatchChats` snapshot).
+Chats are referenced by full id, a unique id prefix, or an exact title.
 Projects by id, path, display name, or unique path suffix. Devices by id or
 name (default: the local engine's device).
 
@@ -169,7 +160,7 @@ name (default: the local engine's device).
 | `list_projects`    | `WatchSpaces` snapshot                                    |
 | `list_harnesses`   | `ListHarnesses` + `ListAgentAccounts` (`targetDeviceId?`) |
 | `list_models`      | `ListModels {harness, targetDeviceId?}`                                    |
-| `list_chats`       | `WatchChats {includeArchived}` + `WatchSessions` snapshots (status merged) |
+| `list_chats`       | `WatchChats` + `WatchSessions` snapshots (status merged)  |
 | `get_chat`         | above + `WatchDocMessages` opening frame (pending input)  |
 | `create_chat`      | `Mutate createChat` (+ `renameChat`; optional first send) |
 | `create_chats`     | Concurrent `create_chat` requests with per-request results |
@@ -439,27 +430,6 @@ first, then collect replies with `wait_for_turn`. Waiting on each individual
 launch before issuing the next serializes work at the caller, even though
 both the MCP transport and engine support concurrent chat runs.
 
-## Computer use (`mcp --computer-use`)
-
-`zeron mcp --computer-use` (and `zeron-engine mcp --computer-use`) runs a
-standalone macOS desktop automation MCP server over stdio with three tools:
-
-- `computer_displays` — reports active displays, logical bounds, scale factor,
-  and macOS Accessibility / Screen Recording permission status.
-- `computer_screenshot` — captures the main display (default), a specific
-  display (`display: "<id>"`), or the full virtual desktop (`display: "all"`)
-  via `/usr/sbin/screencapture`, scales it to fit within 1280×896 (PNG,
-  falling back to JPEG if > 1.5 MiB), and returns the image plus the exact
-  coordinate mapping back to display points.
-- `computer_action` — executes up to 25 validated mouse/keyboard/scroll/wait
-  actions in one call (`click`, `double_click`, `right_click`, `move`, `drag`,
-  `type`, `keypress`, `scroll`, `wait`) using coordinates from the latest
-  screenshot, optionally capturing a fresh post-action screenshot.
-
-Because `zeron-engine` is spawned inside the signed macOS app bundle (e.g.
-`Crew Staging.app`), Screen Recording and Accessibility permissions granted to
-the Crew app apply directly to the computer-use server.
-
 ## Smoke recipe
 
 ```sh
@@ -485,6 +455,4 @@ changing your running app's sessions or requiring provider credentials.
 The `mcp_standalone_session_executes_on_the_selected_device` test in
 `device_routing` additionally runs two engines with a shared registry and device
 relay, verifies execution on the selected host (and absence of execution on the
-caller), and retrieves responses through MCP. Both `read_chat` and `get_chat`
-read the selected chat's host, just like turn waits; a completed remote reply
-does not depend on the caller's asynchronously replicated transcript.
+caller), and retrieves responses through MCP.

@@ -20,8 +20,7 @@
 //!   desktop).
 //! - Windows: no-op for now — toasts require a registered AppUserModelID
 //!   (an installer concern); the app's chime still covers it.
-//! - `COMET_DISABLE_NOTIFICATIONS` (and the legacy upstream alias) kill-switch
-//!   (callers also check the
+//! - `ZERON_DISABLE_NOTIFICATIONS` env kill-switch (callers also check the
 //!   `notificationsEnabled` setting);
 //! - failures are logged and swallowed — a missing notifier must never
 //!   bother the session flow.
@@ -29,58 +28,67 @@
 // objc 0.2's `msg_send!` checks a `cargo-clippy` feature this crate lacks.
 #![allow(unexpected_cfgs)]
 
+
+pub mod links;
+
 use std::sync::Mutex;
 
-const DISABLE_ENVS: [&str; 2] = ["COMET_DISABLE_NOTIFICATIONS", "ZERON_DISABLE_NOTIFICATIONS"];
+const DISABLE_ENV: &str = "ZERON_DISABLE_NOTIFICATIONS";
 
 /// Reserved notification target routed to Settings → Agents rather than a
 /// conversation. Session ids are generated UUIDs, so this cannot collide
 /// with a real chat.
-pub const AGENT_UPDATES_TARGET: &str = "__crew_agent_updates__";
+pub const AGENT_UPDATES_TARGET: &str = "__zeron_agent_updates__";
 
 /// The app-side link a clicked banner opens when the engine posted it from
-/// its own process. [`set_app_bundle_id`] selects the matching Crew flavor.
-pub const LINK_PREFIX: &str = "comet://notification/";
+/// its own process: `zeron://notification/<target>`.
+pub const LINK_PREFIX: &str = "zeron://notification/";
 
-/// A Crew notification URL for a banner's target.
+// Crew: this build's links are in its flavour's own scheme
+// (`zeron_cli::crew::URL_SCHEME`), set once as the app or the engine starts
+// ([`set_scheme`]), so none opens Zeron or another Crew; Zeron's until then.
+static SCHEME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Make and open every link of this process in `scheme` (the first call
+/// wins).
+pub fn set_scheme(scheme: &'static str) {
+    let _ = SCHEME.set(scheme);
+}
+
+/// The scheme this process's links are in: the one set, else `zeron`.
+pub fn scheme() -> &'static str {
+    SCHEME.get().copied().unwrap_or("zeron")
+}
+
+/// `<scheme>://notification/<target>` for a banner's target.
 pub fn link(target: &str) -> String {
-    format!("{}{target}", link_prefix())
+    link_in(scheme(), target)
 }
 
 /// The target a [`link`] carries, or `None` for any other URL.
 pub fn link_target(url: &str) -> Option<&str> {
-    [
-        "comet://notification/",
-        "comet-staging://notification/",
-        "crew-upstream-canary://notification/",
-    ]
-    .into_iter()
-    .find_map(|prefix| url.strip_prefix(prefix))
+    link_target_in(scheme(), url)
+}
+
+fn link_in(scheme: &str, target: &str) -> String {
+    format!("{scheme}://notification/{target}")
+}
+
+fn link_target_in<'a>(scheme: &str, url: &'a str) -> Option<&'a str> {
+    url.strip_prefix(scheme)?
+        .strip_prefix("://notification/")
         .filter(|target| !target.is_empty())
-}
-
-fn link_prefix() -> &'static str {
-    link_prefix_for_bundle_id(APP_BUNDLE_ID.get().map(String::as_str))
-}
-
-fn link_prefix_for_bundle_id(id: Option<&str>) -> &'static str {
-    match id {
-        Some("ai.ashler.comet.staging") => "comet-staging://notification/",
-        Some("ai.ashler.crew.upstream-canary") => "crew-upstream-canary://notification/",
-        _ => LINK_PREFIX,
-    }
 }
 
 type ClickHandler = Box<dyn Fn(String) + Send>;
 
 static CLICK: Mutex<Option<ClickHandler>> = Mutex::new(None);
-static APP_BUNDLE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Post a desktop banner, optionally linked to `target` (a chat id, or
 /// [`AGENT_UPDATES_TARGET`]). Any thread. Silently a no-op when disabled or
 /// no notifier is available.
 pub fn post(title: &str, body: &str, target: Option<&str>) {
-    if DISABLE_ENVS.iter().any(|name| std::env::var_os(name).is_some()) {
+    if std::env::var_os(DISABLE_ENV).is_some() {
         return;
     }
     post_impl(title, body, target);
@@ -110,13 +118,12 @@ fn clicked(target: String) {
 }
 
 /// The bundle identifier banners are attributed to when this process has
-/// none of its own. Call before the first [`post`].
+/// none of its own: the app's (`sh.zeron.app`, `sh.zeron.app.dev` for the
+/// development bundle). Call before the first [`post`].
 pub fn set_app_bundle_id(id: &str) {
-    let id = id.replace('\0', "");
-    let _ = APP_BUNDLE_ID.set(id.clone());
     #[cfg(target_os = "macos")]
     {
-        let _ = macos::APP_BUNDLE_ID.set(id);
+        let _ = macos::APP_BUNDLE_ID.set(id.replace('\0', ""));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = id;
@@ -221,8 +228,8 @@ mod macos {
         })
     }
 
-    /// The production Crew app's id: the default identity to adopt.
-    const DEFAULT_BUNDLE_ID: &str = "ai.ashler.comet";
+    /// The production app's id: the default identity to adopt.
+    const DEFAULT_BUNDLE_ID: &str = "sh.zeron.app";
 
     pub(super) static APP_BUNDLE_ID: OnceLock<String> = OnceLock::new();
 
@@ -465,7 +472,7 @@ fn post_impl(title: &str, body: &str, _target: Option<&str>) {
         // `--` ends option parsing: session titles are model-generated, so a
         // `-`-leading one must land as the summary, not as a flag.
         let result = std::process::Command::new("notify-send")
-            .args(["--app-name=Crew", "--", &title, &body])
+            .args(["--app-name=Zeron", "--", &title, &body])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -497,34 +504,33 @@ mod tests {
 
     #[test]
     fn links_round_trip_their_target() {
-        assert_eq!(link("chat-1"), format!("{LINK_PREFIX}chat-1"));
+        assert_eq!(link("chat-1"), "zeron://notification/chat-1");
         assert_eq!(link_target(&link("chat-1")), Some("chat-1"));
+        // Crew: a flavour's own scheme, and no other's.
+        let crew = link_in("crew-zgx-canary", "chat-1");
+        assert_eq!(crew, "crew-zgx-canary://notification/chat-1");
+        assert_eq!(link_target_in("crew-zgx-canary", &crew), Some("chat-1"));
+        assert_eq!(link_target_in("crew-zgx-canary", "zeron://notification/chat-1"), None);
+        assert_eq!(link_target_in("crew-zgx-canary", "crew-zgx-canary-x://notification/chat-1"), None);
+        assert_eq!(link_target_in("zeron", &crew), None);
         assert_eq!(link_target(LINK_PREFIX), None);
         assert_eq!(link_target("zeron://chat/x"), None);
-        assert_eq!(
-            link_prefix_for_bundle_id(Some("ai.ashler.comet.staging")),
-            "comet-staging://notification/"
-        );
-        assert_eq!(
-            link_prefix_for_bundle_id(Some("ai.ashler.crew.upstream-canary")),
-            "crew-upstream-canary://notification/"
-        );
     }
 
     #[test]
     fn reads_the_bundle_id_from_an_app_plist() {
-        let dir = std::env::temp_dir().join(format!("crew-notify-{}", std::process::id()));
-        let contents = dir.join("Crew Canary.app").join("Contents");
+        let dir = std::env::temp_dir().join(format!("zeron-notify-{}", std::process::id()));
+        let contents = dir.join("Zeron Dev.app").join("Contents");
         std::fs::create_dir_all(&contents).unwrap();
         std::fs::write(
             contents.join("Info.plist"),
-            "<dict>\n<key>CFBundleName</key>\n<string>Crew Canary</string>\n\
-             <key>CFBundleIdentifier</key>\n    <string>ai.ashler.comet.canary</string>\n</dict>",
+            "<dict>\n<key>CFBundleName</key>\n<string>Zeron Dev</string>\n\
+             <key>CFBundleIdentifier</key>\n    <string>sh.zeron.app.dev</string>\n</dict>",
         )
         .unwrap();
         assert_eq!(
-            bundle_id_of(&dir.join("Crew Canary.app")).as_deref(),
-            Some("ai.ashler.comet.canary")
+            bundle_id_of(&dir.join("Zeron Dev.app")).as_deref(),
+            Some("sh.zeron.app.dev")
         );
         assert_eq!(bundle_id_of(&dir.join("Missing.app")), None);
         let _ = std::fs::remove_dir_all(dir);

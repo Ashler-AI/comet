@@ -48,10 +48,13 @@ fn run_request(prompt: &str, cwd: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     }
 }
 
@@ -140,8 +143,12 @@ impl Harness for RecordingHarness {
 fn assemble(dir: &std::path::Path, harness: RecordingHarness) -> EngineCore {
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(harness));
-    EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None)
-        .expect("engine core assembles")
+    let core = EngineCore::assemble(dir, Arc::new(registry), HarnessId::Mock, None)
+        .expect("engine core assembles");
+    // Served, as the engine's port is right after assembly: a turn revived on
+    // boot waits for it (see `a_revived_turn_waits_for_the_port_its_zeron_tools_dial`).
+    core.sessions.set_ipc_port(27699);
+    core
 }
 
 fn queue_run(core: &EngineCore, prompt: &str, cwd: &str, message_id: &str) {
@@ -441,6 +448,8 @@ struct PersistentHarness {
     id: HarnessId,
     /// Per launch: whether its Zeron server was side-chats-only.
     side_chats_only: Arc<Mutex<Vec<bool>>>,
+    /// Per launch: whether Code Mode was enabled.
+    code_mode: Arc<Mutex<Vec<bool>>>,
 }
 
 #[async_trait]
@@ -475,6 +484,7 @@ impl Harness for PersistentHarness {
                 .as_ref()
                 .is_some_and(|mcp| mcp.side_chats_only()),
         );
+        self.code_mode.lock().unwrap().push(request.code_mode);
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
         let mut steering = controls.steering;
         let harness = self.id;
@@ -544,6 +554,7 @@ async fn persistent_session_serves_multiple_turns_on_one_child() {
         runs_started: runs_started.clone(),
         id: HarnessId::Mock,
         side_chats_only: Default::default(),
+        code_mode: Default::default(),
     }));
     let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
         .expect("engine core assembles");
@@ -586,10 +597,15 @@ struct SwitchableCredential(Arc<Mutex<String>>);
 
 #[async_trait]
 impl zeron_engine::registry::RunEnvironment for SwitchableCredential {
-    async fn prepare(&self, _harness: HarnessId, _request: &mut RunRequest) -> Result<(), String> {
+    async fn prepare(
+        &self,
+        _harness: HarnessId,
+        _chat_id: Option<&str>,
+        _request: &mut RunRequest,
+    ) -> Result<(), String> {
         Ok(())
     }
-    async fn credential(&self, _harness: HarnessId) -> Option<String> {
+    async fn credential(&self, _harness: HarnessId, _chat_id: Option<&str>) -> Option<String> {
         Some(self.0.lock().unwrap().clone())
     }
 }
@@ -609,6 +625,7 @@ async fn a_switched_credential_replaces_the_parked_session() {
         runs_started: runs_started.clone(),
         id: HarnessId::Mock,
         side_chats_only: Default::default(),
+        code_mode: Default::default(),
     }));
     registry.set_run_environment(Arc::new(SwitchableCredential(credential.clone())));
     let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
@@ -644,6 +661,65 @@ async fn a_switched_credential_replaces_the_parked_session() {
     core.shutdown().await;
 }
 
+/// An environment that decides a chat's credential while preparing its first
+/// run (a plugin's `run.preparing` pin): unknown before, known after.
+struct DecidedWhilePreparing(Arc<Mutex<Option<String>>>);
+
+#[async_trait]
+impl zeron_engine::registry::RunEnvironment for DecidedWhilePreparing {
+    async fn prepare(
+        &self,
+        _harness: HarnessId,
+        chat_id: Option<&str>,
+        _request: &mut RunRequest,
+    ) -> Result<(), String> {
+        if chat_id.is_some() {
+            self.0.lock().unwrap().get_or_insert_with(|| "pinned:1".into());
+        }
+        Ok(())
+    }
+    async fn credential(&self, _harness: HarnessId, _chat_id: Option<&str>) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A credential decided while the first run was prepared is the one its
+/// session parks on: the next turn keeps the warm child.
+#[tokio::test]
+async fn a_credential_decided_while_preparing_keeps_the_parked_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let runs_started = Arc::new(Mutex::new(0usize));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(PersistentHarness {
+        runs_started: runs_started.clone(),
+        id: HarnessId::Mock,
+        side_chats_only: Default::default(),
+        code_mode: Default::default(),
+    }));
+    registry.set_run_environment(Arc::new(DecidedWhilePreparing(Arc::new(Mutex::new(None)))));
+    let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
+        .expect("engine core assembles");
+    pre_title(&core);
+
+    queue_run(&core, "first", "/tmp", "msg-user-1");
+    wait_for(
+        || complete_assistant_count(&core) == 1,
+        "first turn to complete",
+    )
+    .await;
+    queue_run(&core, "second", "/tmp", "msg-user-2");
+    wait_for(
+        || complete_assistant_count(&core) == 2,
+        "second turn on the warm child",
+    )
+    .await;
+    assert_eq!(*runs_started.lock().unwrap(), 1, "decided at the first run: same child");
+    core.shutdown().await;
+}
+
 /// Turning a provider's native subagents off (Settings → Providers) between
 /// turns replaces the parked child, whose successor's Zeron server is
 /// side-chats-only; an unchanged setting keeps it warm.
@@ -660,6 +736,7 @@ async fn switched_native_subagents_replace_the_parked_session() {
         runs_started: runs_started.clone(),
         id: HarnessId::ClaudeCode,
         side_chats_only: side_chats_only.clone(),
+        code_mode: Default::default(),
     }));
     let core = EngineCore::assemble(&dir, registry.clone(), HarnessId::ClaudeCode, None)
         .expect("engine core assembles");
@@ -714,6 +791,7 @@ async fn a_parked_side_chat_stays_warm_when_native_subagents_switch() {
         runs_started: runs_started.clone(),
         id: HarnessId::ClaudeCode,
         side_chats_only: side_chats_only.clone(),
+        code_mode: Default::default(),
     }));
     let core = EngineCore::assemble(&dir, registry.clone(), HarnessId::ClaudeCode, None)
         .expect("engine core assembles");
@@ -758,15 +836,63 @@ async fn a_parked_side_chat_stays_warm_when_native_subagents_switch() {
     core.shutdown().await;
 }
 
+/// Turning a provider's Code Mode on (Settings → Providers) between turns
+/// replaces the parked child, whose successor receives `code_mode = true`;
+/// an unchanged setting keeps it warm.
 #[tokio::test]
-async fn fresh_crash_auto_resumes_and_notes_the_interruption() {
+async fn switched_code_mode_replaces_the_parked_session() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("data");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("device-id"), "dev-crash").unwrap();
 
-    // Same manufactured kill -9 state as above, but FRESH: the streaming entry
-    // crashed moments ago, inside the 12h revival window.
+    let runs_started = Arc::new(Mutex::new(0usize));
+    let code_mode = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(PersistentHarness {
+        runs_started: runs_started.clone(),
+        id: HarnessId::Codex,
+        side_chats_only: Default::default(),
+        code_mode: code_mode.clone(),
+    }));
+    let core = EngineCore::assemble(&dir, registry.clone(), HarnessId::Codex, None)
+        .expect("engine core assembles");
+    pre_title(&core);
+
+    queue_run(&core, "first", "/tmp", "msg-user-1");
+    wait_for(
+        || complete_assistant_count(&core) == 1,
+        "first turn to complete",
+    )
+    .await;
+    queue_run(&core, "second", "/tmp", "msg-user-2");
+    wait_for(
+        || complete_assistant_count(&core) == 2,
+        "second turn on the warm child",
+    )
+    .await;
+    assert_eq!(*runs_started.lock().unwrap(), 1, "same setting: same child");
+
+    registry.set_code_mode(HarnessId::Codex, true).unwrap();
+    queue_run(&core, "third", "/tmp", "msg-user-3");
+    wait_for(
+        || complete_assistant_count(&core) == 3,
+        "third turn after enabling code mode",
+    )
+    .await;
+    assert_eq!(
+        *runs_started.lock().unwrap(),
+        2,
+        "enabling code mode starts a new child"
+    );
+    assert_eq!(*code_mode.lock().unwrap(), [false, true]);
+    core.shutdown().await;
+}
+
+/// Same manufactured kill -9 state as above, but FRESH: the streaming entry
+/// crashed moments ago, inside the 12h revival window.
+fn seed_fresh_crash(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("device-id"), "dev-crash").unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -829,6 +955,13 @@ async fn fresh_crash_auto_resumes_and_notes_the_interruption() {
             )
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn fresh_crash_auto_resumes_and_notes_the_interruption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    seed_fresh_crash(&dir);
 
     let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
     let core = assemble(
@@ -891,6 +1024,60 @@ async fn fresh_crash_auto_resumes_and_notes_the_interruption() {
         revived.resume.as_deref(),
         Some("hs-crash"),
         "auto-resume must reattach the crashed harness session"
+    );
+    core.shutdown().await;
+}
+
+/// Boot recovery revives a cut-off turn while the engine is still being
+/// assembled, before it serves its IPC port. Dispatched then, the run went out
+/// with no Zeron MCP server: its agent found its Zeron tools gone. It waits for
+/// the port, and carries the server once it's recorded.
+#[tokio::test]
+async fn a_revived_turn_waits_for_the_port_its_zeron_tools_dial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data");
+    seed_fresh_crash(&dir);
+
+    let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(RecordingHarness {
+        requests: requests.clone(),
+        session_id: "hs-after-crash".into(),
+        fail_starts: Default::default(),
+    }));
+    // Assembled, the port not served yet.
+    let core = EngineCore::assemble(&dir, Arc::new(registry), HarnessId::Mock, None)
+        .expect("engine core assembles");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the revived turn must not go out before the port"
+    );
+
+    core.sessions.set_ipc_port(27699);
+    wait_for(
+        || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.prompt.contains("Continue where you left off"))
+        },
+        "the revived turn to dispatch",
+    )
+    .await;
+    let recorded = requests.lock().unwrap().clone();
+    let revived = recorded
+        .iter()
+        .find(|r| r.prompt.contains("Continue where you left off"))
+        .unwrap();
+    let zeron = revived
+        .mcp
+        .as_ref()
+        .expect("the revived run carries Zeron's MCP server");
+    assert_eq!(
+        zeron.env.get("ZERON_IPC_PORT").map(String::as_str),
+        Some("27699")
     );
     core.shutdown().await;
 }
@@ -1243,10 +1430,13 @@ async fn real_claude_remembers_codeword_across_engine_restart() {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     };
     let assemble_real = || {
         EngineCore::assemble(
@@ -1370,311 +1560,4 @@ async fn steer_after_restart_dispatches_new_turn_with_resume() {
         );
     }
     core.shutdown().await;
-}
-
-/// A send admitted while its run waits to start (here behind an agent update
-/// holding the gate) is marked until the run journals; the marker clears as
-/// soon as the run's first event lands.
-#[tokio::test]
-async fn a_send_waiting_to_start_is_marked_until_its_run_journals() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("data");
-    let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
-    run_one_turn_and_shutdown(&dir, &requests, "hs-waiting").await;
-
-    let registry = Arc::new(HarnessRegistry::new());
-    registry.register(Arc::new(RecordingHarness {
-        requests: requests.clone(),
-        session_id: "hs-waiting".into(),
-        fail_starts: Default::default(),
-    }));
-    let core = EngineCore::assemble(&dir, registry.clone(), HarnessId::Mock, None)
-        .expect("engine core assembles");
-    let journals = dir.join("orgs/dev-org/dev-user/journals");
-    let journal = RunJournal::open(&journals).unwrap();
-    registry.begin_update(HarnessId::Mock);
-    queue_run(&core, "second ask", "/tmp", "msg-user-2");
-    wait_for(
-        || journal.pending_starts().unwrap() == vec![CHAT.to_string()],
-        "the waiting send to be marked",
-    )
-    .await;
-    // Its journal still ends in the first turn's Done: without the marker a
-    // crash now would leave this send looking answered.
-    assert!(journal.stale_sessions().unwrap().is_empty());
-    assert_eq!(requests.lock().unwrap().len(), 1, "the run is still waiting");
-
-    registry.end_update(HarnessId::Mock);
-    wait_for(
-        || complete_assistant_count(&core) == 2,
-        "the waiting send to run once the update ends",
-    )
-    .await;
-    assert!(journal.pending_starts().unwrap().is_empty());
-    core.shutdown().await;
-}
-
-/// The 2026-11-09 shape: a kill while a send waited to start left the
-/// journal ending in the previous turn's Done, so boot read the chat as idle
-/// and the user's message sat unanswered. A marked send is picked back up,
-/// resuming the conversation; an answered chat with no marker is left alone.
-#[tokio::test]
-async fn a_kill_before_a_send_started_redispatches_it() {
-    for marked in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("data");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("device-id"), "dev-crash").unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        {
-            let store = DocsStore::open(dir.join("orgs/dev-org/dev-user")).unwrap();
-            let doc = SessionDoc::init(CHAT).unwrap();
-            let entry = |id: &str, role, text: &str, at| SessionMessageEntry {
-                id: id.into(),
-                role,
-                parts: vec![MessagePart::Text {
-                    id: "t0".into(),
-                    text: text.into(),
-                }],
-                created_at: at,
-                device_id: "dev-crash".into(),
-                status: Some(MessageStatus::Complete),
-                continuation_of: None,
-                duration_ms: None,
-            };
-            doc.push_message(&entry("msg-user-1", MessageRole::User, "first ask", now - 120_000))
-                .unwrap();
-            doc.push_message(&entry(
-                "msg-assistant-1",
-                MessageRole::Assistant,
-                "first answer",
-                now - 110_000,
-            ))
-            .unwrap();
-            doc.push_message(&entry("msg-user-2", MessageRole::User, "second ask", now - 5_000))
-                .unwrap();
-            store
-                .save_snapshot(CHAT, &doc.export_snapshot().unwrap())
-                .unwrap();
-            let journal = RunJournal::open(dir.join("orgs/dev-org/dev-user/journals")).unwrap();
-            for event in [
-                AgentEvent::SessionStarted {
-                    harness: HarnessId::Mock,
-                    model: "mock-1".into(),
-                    tools: vec![],
-                    cwd: "/tmp".into(),
-                    session_id: "hs-before".into(),
-                    assistant_message_id: "msg-assistant-1".into(),
-                },
-                AgentEvent::TextDelta {
-                    text: "first answer".into(),
-                },
-                AgentEvent::Done {
-                    status: DoneStatus::Completed,
-                    result: None,
-                    error: None,
-                    session_id: Some("hs-before".into()),
-                },
-            ] {
-                journal.append(CHAT, &event).unwrap();
-            }
-            if marked {
-                journal.note_pending_start(CHAT);
-            }
-        }
-
-        let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
-        let core = assemble(
-            &dir,
-            RecordingHarness {
-                requests: requests.clone(),
-                session_id: "hs-after".into(),
-                fail_starts: Default::default(),
-            },
-        );
-        if !marked {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(
-                requests.lock().unwrap().is_empty(),
-                "a closed journal without a marker must not be revived"
-            );
-            core.shutdown().await;
-            continue;
-        }
-        wait_for(
-            || complete_assistant_count(&core) == 2,
-            "the stranded send to be picked back up",
-        )
-        .await;
-        let recorded = requests.lock().unwrap().clone();
-        let revived = recorded
-            .iter()
-            .find(|r| r.prompt == "second ask")
-            .expect("the stranded send reached the harness");
-        assert_eq!(revived.resume.as_deref(), Some("hs-before"));
-        let users = entries_now(&core)
-            .into_iter()
-            .filter(|e| e.role == MessageRole::User)
-            .count();
-        assert_eq!(users, 2, "re-dispatch reuses the stranded message id");
-        let journal = RunJournal::open(dir.join("orgs/dev-org/dev-user/journals")).unwrap();
-        assert!(journal.pending_starts().unwrap().is_empty());
-        core.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn managed_state_root_persists_across_engine_restarts_and_isolates_profiles() {
-    struct ContextRecordingHarness {
-        contexts: Arc<Mutex<Vec<Option<zeron_harness::RunContext>>>>,
-        resumes: Arc<Mutex<Vec<Option<String>>>>,
-    }
-
-    #[async_trait]
-    impl Harness for ContextRecordingHarness {
-        fn id(&self) -> HarnessId {
-            HarnessId::Mock
-        }
-        fn display_name(&self) -> &str {
-            "ContextRecording"
-        }
-        fn supports_steering(&self) -> bool {
-            false
-        }
-        fn steering_mode(&self) -> SteeringMode {
-            SteeringMode::TurnBoundary
-        }
-        fn reasoning_levels(&self) -> &[ReasoningLevel] {
-            &[ReasoningLevel::Medium]
-        }
-        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-            Ok(vec![])
-        }
-        async fn run(
-            &self,
-            request: RunRequest,
-            controls: RunControls,
-        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-            self.contexts.lock().unwrap().push(controls.context.clone());
-            self.resumes.lock().unwrap().push(request.resume.clone());
-            Ok(futures::stream::iter(vec![
-                Ok(AgentEvent::SessionStarted {
-                    harness: HarnessId::Mock,
-                    model: "mock-1".into(),
-                    tools: vec![],
-                    cwd: request.cwd.clone(),
-                    session_id: "sess-managed-1".into(),
-                    assistant_message_id: "a-1".into(),
-                }),
-                Ok(AgentEvent::TextDelta {
-                    text: format!("ack: {}", request.prompt),
-                }),
-                Ok(AgentEvent::Done {
-                    status: DoneStatus::Completed,
-                    result: None,
-                    error: None,
-                    session_id: Some("sess-managed-1".into()),
-                }),
-            ])
-            .boxed())
-        }
-    }
-
-    let data = tempfile::tempdir().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let cwd = workspace.path().display().to_string();
-
-    let profile_a = zeron_engine::EngineProfile::synced(data.path(), "org-a", "user-a");
-    let expected_root_a =
-        std::path::absolute(profile_a.store_root().join("managed-homes")).unwrap();
-
-    let contexts_a = Arc::new(Mutex::new(Vec::new()));
-    let resumes_a = Arc::new(Mutex::new(Vec::new()));
-    {
-        let registry = HarnessRegistry::new();
-        registry.register(Arc::new(ContextRecordingHarness {
-            contexts: contexts_a.clone(),
-            resumes: resumes_a.clone(),
-        }));
-        let core = EngineCore::assemble_with_profile(
-            profile_a.clone(),
-            Arc::new(registry),
-            HarnessId::Mock,
-            None,
-        )
-        .unwrap();
-        queue_run(&core, "turn 1", &cwd, "u-1");
-        wait_for(|| complete_assistant_count(&core) == 1, "first turn completes").await;
-        core.shutdown().await;
-    }
-
-    // Restart the engine on the same profile and send a follow-up turn.
-    {
-        let registry = HarnessRegistry::new();
-        registry.register(Arc::new(ContextRecordingHarness {
-            contexts: contexts_a.clone(),
-            resumes: resumes_a.clone(),
-        }));
-        let core = EngineCore::assemble_with_profile(
-            profile_a,
-            Arc::new(registry),
-            HarnessId::Mock,
-            None,
-        )
-        .unwrap();
-        queue_run(&core, "turn 2", &cwd, "u-2");
-        wait_for(|| complete_assistant_count(&core) == 2, "second turn completes").await;
-        core.shutdown().await;
-    }
-
-    let recorded_a = contexts_a.lock().unwrap().clone();
-    assert_eq!(recorded_a.len(), 2);
-    for ctx in &recorded_a {
-        let root = ctx
-            .as_ref()
-            .expect("RunContext must be present")
-            .managed_state_root
-            .as_ref()
-            .expect("managed_state_root must be populated");
-        assert!(root.is_absolute());
-        assert_eq!(root, &expected_root_a);
-    }
-    assert_eq!(
-        *resumes_a.lock().unwrap(),
-        vec![None, Some("sess-managed-1".into())]
-    );
-
-    // A distinct profile under the same data_dir receives its own isolated managed-homes root.
-    let profile_b = zeron_engine::EngineProfile::synced(data.path(), "org-b", "user-b");
-    let expected_root_b =
-        std::path::absolute(profile_b.store_root().join("managed-homes")).unwrap();
-    assert_ne!(expected_root_a, expected_root_b);
-    let contexts_b = Arc::new(Mutex::new(Vec::new()));
-    let registry = HarnessRegistry::new();
-    registry.register(Arc::new(ContextRecordingHarness {
-        contexts: contexts_b.clone(),
-        resumes: Arc::new(Mutex::new(Vec::new())),
-    }));
-    let core = EngineCore::assemble_with_profile(
-        profile_b,
-        Arc::new(registry),
-        HarnessId::Mock,
-        None,
-    )
-    .unwrap();
-    queue_run(&core, "turn b", &cwd, "u-b");
-    wait_for(|| complete_assistant_count(&core) == 1, "profile b turn completes").await;
-    core.shutdown().await;
-
-    let recorded_b = contexts_b.lock().unwrap().clone();
-    assert_eq!(recorded_b.len(), 1);
-    assert_eq!(
-        recorded_b[0]
-            .as_ref()
-            .and_then(|ctx| ctx.managed_state_root.as_ref()),
-        Some(&expected_root_b)
-    );
 }

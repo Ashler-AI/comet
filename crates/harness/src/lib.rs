@@ -7,8 +7,7 @@
 //! ([`OpencodeHarness`] — what the opencode desktop app speaks). The shared
 //! [`AcpHarness`] remains ONLY for agents built ground-up on ACP — Devin
 //! (`devin acp`), Grok (`grok agent stdio`) Hermes (`hermes acp`) and
-//! Antigravity. Pi uses native JSONL RPC ([`PiHarness`]); OMP has its own
-//! native adapter ([`OmpHarness`]), exact journal ownership, and process supervisor.
+//! Antigravity. Pi uses native JSONL RPC ([`PiHarness`]).
 //! Adapter-mediated ACP for claude/codex/cursor was retired — and opencode's
 //! ACP layer with it: the adapters held prompt turns open for background
 //! work the CLIs themselves settle eagerly (and opencode's settles on the
@@ -43,10 +42,6 @@ pub enum HarnessError {
     /// nothing connected for it). The message says where to sign in.
     #[error("{0}")]
     NotSignedIn(String),
-    #[error("the native session {session_id} already has a writer")]
-    SessionBusy { session_id: String },
-    #[error("the native session writer's ownership could not be verified")]
-    SessionOwnerUnverified,
 }
 
 /// A steer prompt pushed into a live run; delivered at the harness's steering boundary.
@@ -86,6 +81,13 @@ impl SteerMessage {
 pub struct TurnControl {
     stop: std::sync::Arc<tokio::sync::Notify>,
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    processes: std::sync::Arc<background::BackgroundWork>,
+    /// The agent process's pid (0: none, or not known).
+    agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Host-prepared prompt carrying the chat's prior transcript, consumed by
+    /// a driver ONLY when resuming `RunRequest::resume` fails as unrestorable
+    /// and it falls back to a fresh session in-place.
+    recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl TurnControl {
@@ -99,16 +101,139 @@ impl TurnControl {
         self.stop.notified().await;
     }
 
+    /// Host: supply the transcript-wrapped prompt a driver should send if
+    /// resuming `RunRequest::resume` fails as unrestorable and it starts fresh.
+    pub fn set_recovery_prompt(&self, prompt: Option<String>) {
+        *self
+            .recovery_prompt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prompt;
+    }
+
+    /// Driver: consume the host's recovery prompt when falling back from an
+    /// unrestorable resumed session to a fresh one.
+    pub fn take_recovery_prompt(&self) -> Option<String> {
+        self.recovery_prompt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     /// Driver: how many background tasks the runtime currently holds.
     pub fn set_background(&self, tasks: usize) {
         self.background
             .store(tasks, std::sync::atomic::Ordering::Release);
     }
 
+    /// Driver: the agent CLI process the runtime runs now (`None` once it
+    /// has gone). The host checks its live children before stopping an idle
+    /// runtime ([`process::unexpected_descendants`]), whatever the agent
+    /// reports of its background work.
+    pub fn set_agent_pid(&self, pid: Option<u32>) {
+        self.agent_pid
+            .store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Host: the agent CLI's pid, while the driver knows it.
+    pub fn agent_pid(&self) -> Option<u32> {
+        Some(self.agent_pid.load(std::sync::atomic::Ordering::Acquire)).filter(|pid| *pid != 0)
+    }
+
     /// Host: the runtime reports live background work, so retiring it now
     /// would kill work nobody asked to stop.
     pub fn background_live(&self) -> bool {
         self.background.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Driver: the background processes the runtime runs now, oldest first —
+    /// its whole set, not a delta. (Background agents are subagents, shown as
+    /// such; they count in [`Self::set_background`] only.)
+    pub fn set_background_processes(&self, processes: Vec<zeron_proto::BackgroundTask>) {
+        self.processes.set(processes);
+    }
+
+    /// Driver: where a listed process's output can be read.
+    pub fn set_background_output(&self, id: &str, source: OutputSource) {
+        self.processes.set_output(id, source);
+    }
+
+    /// Driver: output the wire delivered for a process, kept as its tail.
+    pub fn append_background_output(&self, id: &str, chunk: &str) {
+        self.processes.append_output(id, chunk);
+    }
+
+    /// Driver: drop the output kept for a process that ended unlisted.
+    pub fn clear_background_output(&self, id: &str) {
+        self.processes.clear_output(id);
+    }
+
+    /// Driver: resolves with each process the host asked to stop.
+    pub async fn background_stop_requested(&self) -> String {
+        self.processes.stop_requested().await
+    }
+
+    /// Host: the runtime's background processes as they change.
+    pub fn watch_background_processes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Vec<zeron_proto::BackgroundTask>> {
+        self.processes.watch()
+    }
+
+    /// Host: ask the driver to stop one process. False when the runtime does
+    /// not list it (it ended meanwhile).
+    pub fn stop_background_process(&self, id: &str) -> bool {
+        self.processes.request_stop(id)
+    }
+
+    /// Host: the tail of a listed process's output; `None` when it is not
+    /// listed. May read a file: call it off the async runtime.
+    pub fn background_output(&self, id: &str) -> Option<zeron_proto::BackgroundTaskOutput> {
+        self.processes.output(id)
+    }
+
+    /// Driver: this runtime wakes its agent on its own when background work
+    /// ends (a wake turn), so what the agent waits on can be shown as a wait
+    /// rather than a finish. Drivers that can't say so leave it off.
+    pub fn set_wakes_on_background(&self, wakes: bool) {
+        self.processes.set_wakes(wakes);
+    }
+
+    /// Driver: the runtime's background agents now, its whole set: each
+    /// reports back, so each is waited on.
+    pub fn set_background_agents(&self, agents: Vec<zeron_proto::WaitingOn>) {
+        self.processes.set_agents(agents);
+    }
+
+    /// Driver: the runtime started a turn nobody sent (a background task
+    /// ended and woke the agent).
+    pub fn note_wake(&self) {
+        self.processes.note_wake();
+    }
+
+    /// Host: resolves once per [`Self::note_wake`].
+    pub async fn woke(&self) {
+        self.processes.woke().await;
+    }
+
+    /// Host: the agent says it waits on these background processes (or, with
+    /// `waiting` false, no longer).
+    pub fn mark_awaited(
+        &self,
+        ids: &[String],
+        waiting: bool,
+    ) -> Result<background::MarkOutcome, background::MarkRefused> {
+        self.processes.mark(ids, waiting)
+    }
+
+    /// Host: the person's Stop waiting: the processes the agent marked are no
+    /// longer waited on.
+    pub fn clear_awaited(&self) {
+        self.processes.clear_marks();
+    }
+
+    /// Host: what the agent waits on now, as it changes.
+    pub fn watch_waiting(&self) -> tokio::sync::watch::Receiver<Vec<zeron_proto::WaitingOn>> {
+        self.processes.watch_waiting()
     }
 }
 
@@ -130,54 +255,6 @@ pub fn same_model_options(
     let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     keys.into_iter()
         .all(|key| a.get(key).and_then(canonical) == b.get(key).and_then(canonical))
-}
-
-/// Host-owned launch authority; never serialized into a request or chat document.
-#[derive(Clone, PartialEq, Eq)]
-pub struct InferenceRoute {
-    pub base_url: String,
-    pub token: String,
-    pub provider: String,
-    pub model: String,
-}
-
-impl std::fmt::Debug for InferenceRoute {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InferenceRoute")
-            .field("base_url", &self.base_url)
-            .field("token", &"<redacted>")
-            .field("provider", &self.provider)
-            .field("model", &self.model)
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct RunContext {
-    pub session_id: String,
-    pub ipc_port: u16,
-    /// Ephemeral capability for this exact run's native supervision subscription.
-    pub supervision_token: Option<String>,
-    pub inference: Option<InferenceRoute>,
-    /// One-shot native fork source; never exported to the child environment.
-    pub fork_from: Option<String>,
-    /// Profile-scoped persistent root for Crew-managed harness homes (isolated
-    /// from host credentials, survives child restarts). `None` falls back to a
-    /// disposable scratch directory (used by one-shot metadata probes).
-    pub managed_state_root: Option<std::path::PathBuf>,
-}
-
-impl std::fmt::Debug for RunContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RunContext")
-            .field("session_id", &self.session_id)
-            .field("ipc_port", &self.ipc_port)
-            .field("supervision_token", &"<redacted>")
-            .field("inference", &self.inference)
-            .field("fork_from", &self.fork_from)
-            .field("managed_state_root", &self.managed_state_root)
-            .finish()
-    }
 }
 
 /// Host-side controls handed to a run: input-request bridge + steering mailbox.
@@ -203,8 +280,6 @@ pub struct RunControls {
     pub interrupt: CancellationToken,
     /// Turn-level stop and background-work reporting (see [`TurnControl`]).
     pub turn: TurnControl,
-    /// Engine-owned session identity and optional managed inference authority.
-    pub context: Option<RunContext>,
 }
 
 /// Catalog provenance stays internal; RPC clients retain the Vec<Model> shape.
@@ -254,11 +329,44 @@ pub trait Harness: Send + Sync {
     fn authoritative_prompt_end(&self) -> bool {
         self.deterministic_turn_end()
     }
+    /// Whether the runtime brings its agent back on its own when background
+    /// work ends (a new turn, unprompted), so a turn that ends on that work
+    /// isn't the agent's last: the driver declares it as the run goes
+    /// ([`TurnControl::set_wakes_on_background`]), and the host offers the
+    /// agent Zeron's `wait_on_background` only where this is true.
+    fn wakes_on_background(&self) -> bool {
+        false
+    }
+    /// Whether a runtime parked between turns, with nothing pending, may be
+    /// stopped once idle a short while (the engine's `AGENT_IDLE_STOP`) and
+    /// its session resumed by the next message — for drivers whose resume
+    /// is proven to bring the whole context back. Elsewhere the runtime
+    /// stays warm for the long idle window, as before.
+    fn stops_when_idle(&self) -> bool {
+        false
+    }
+    /// The stdio MCP servers the agent starts on its own, from its user's
+    /// configuration, beyond the ones in the run request: children of its
+    /// process that aren't background work ([`process::unexpected_descendants`]).
+    /// Never their `env`. Blocking (reads files); once per run, off the
+    /// async threads.
+    fn configured_mcp_servers(&self, _request: &RunRequest) -> Vec<process::KnownServer> {
+        Vec::new()
+    }
     /// Whether this driver honors [`TurnControl::stop_turn`]: it ends only
     /// the in-flight turn (`Done { Interrupted }`) and the runtime stays up
     /// with its background work. Otherwise stopping a turn tears the runtime
     /// down through the `interrupt` token.
     fn stops_turn_in_place(&self) -> bool {
+        false
+    }
+    /// Whether an explicit steer that arrives while a tool call is open (a
+    /// command running, a wait) stops that call's turn in place so the
+    /// agent reads the steer at once, rather than at the next step boundary
+    /// once the call returns. Only for drivers whose in-place stop
+    /// ([`Self::stops_turn_in_place`]) ends the foreground call and keeps
+    /// the runtime's background work (shells, terminals, agents) running.
+    fn steer_stops_tool(&self) -> bool {
         false
     }
     /// Whether a live runtime started for `live` can take `next` as its
@@ -285,7 +393,10 @@ pub trait Harness: Send + Sync {
     }
     /// The [`AccessMode`]s this driver honors, least to most trusting. A
     /// request for any other runs with full access (the composer offers
-    /// only these).
+    /// only these), except Auto: it falls back only to a stricter mode
+    /// listed here, and the engine refuses it when there is none. A request
+    /// for Supervised or Auto-accept edits, when Auto is listed and they
+    /// are not, runs in Auto ([`AccessMode::honored_by`]).
     fn access_modes(&self) -> &[AccessMode] {
         &[AccessMode::FullAccess]
     }
@@ -340,6 +451,40 @@ pub trait Harness: Send + Sync {
         ))
     }
 
+    /// Whether this driver can start a new chat's runtime before its first
+    /// message ([`Harness::prewarm`]): a process that parks with no prompt,
+    /// as a session does between turns, and reaches no model until it gets
+    /// one.
+    fn prewarms(&self) -> bool {
+        false
+    }
+
+    /// A warm start: launch the runtime `request` describes (its prompt is
+    /// ignored) and park it under `key`, asking no model anything, until
+    /// [`Harness::run_warm`] takes it or [`Harness::discard_warm`] ends it.
+    /// A runtime already parked under `key` is ended first. Nothing else
+    /// ever ends it: the caller owns its lifetime (the engine's leases).
+    async fn prewarm(&self, _key: &str, _request: RunRequest) -> Result<(), HarnessError> {
+        Err(HarnessError::Protocol("warm start unsupported".into()))
+    }
+
+    /// [`Harness::run`], in the runtime parked under `key` when it launched
+    /// with this very configuration; otherwise that runtime is ended and a
+    /// fresh one starts, as `run` would.
+    async fn run_warm(
+        &self,
+        key: &str,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        self.discard_warm(key).await;
+        self.run(request, controls).await
+    }
+
+    /// End the runtime parked under `key`, if any, returning once it has
+    /// (Claude: after any login refresh in flight is saved, never mid-way).
+    async fn discard_warm(&self, _key: &str) {}
+
     /// Bootstrap without a synthetic user prompt; providers opt in explicitly.
     async fn start_idle(
         &self,
@@ -355,24 +500,30 @@ pub trait Harness: Send + Sync {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError>;
-    /// Explicit takeover only; never signal a process without verifying ownership.
-    async fn stop_session(&self, _session_id: &str) -> Result<(), HarnessError> {
-        Err(HarnessError::SessionOwnerUnverified)
-    }
 }
 
 pub mod acp;
+pub mod acp_registry;
 pub(crate) mod adapter_install;
 pub mod approval;
 pub mod archive_install;
+mod background;
+pub use background::{MarkOutcome, MarkRefused, OutputSource};
+pub mod bounded_file;
 mod catalog;
+pub mod catalog_env;
 mod catalog_failure;
 pub(crate) mod code_signature;
-pub mod redact;
+/// Secret redaction, shared with the doc fold (command output tails).
+pub use zeron_proto::redact;
 pub use catalog_failure::{CatalogFailure, CatalogFailureCode};
-pub mod agent_ports;
 pub mod claude;
 pub mod codex;
+/// Crew: a managed (Agent Auth) run's launch contract.
+pub mod crew_inference;
+// Crew: OMP, Crew's build of the Pi coding agent (docs/crew/zgx-thin-port.md).
+pub mod crew_omp;
+pub mod agent_ports;
 pub mod cursor;
 pub(crate) mod executable;
 pub mod install;
@@ -380,15 +531,9 @@ pub(crate) mod jsonl_tail;
 pub(crate) mod jsonrpc;
 pub(crate) mod lossy_lines;
 pub mod mock;
-mod model_context;
 pub mod muse;
-pub mod omp;
+mod model_context;
 pub mod opencode;
-pub use omp::OmpHarness;
-mod managed_home;
-pub(crate) use managed_home::{ManagedHome, apply_managed_home, uses_managed_home};
-mod run_context;
-pub(crate) use run_context::{apply_run_context, validate_inference_route};
 pub mod pi;
 pub mod process;
 mod scratch;
@@ -405,6 +550,16 @@ pub fn compose_login_shell_path(cmd: &mut tokio::process::Command) {
     apply_login_shell_env(cmd.as_std_mut());
 }
 
+/// The user's own PATH (the login shell's, with this process's) and the
+/// login shell's TLS, SSH-agent and locale variables, for a child that runs
+/// whatever the user would type: a shell running an agent's command. Unlike
+/// [`compose_child_path`], no executable's directory goes first (the
+/// shell's own `/bin` must not shadow the user's toolchain).
+pub fn compose_user_path(cmd: &mut process::Command) {
+    compose_path(cmd.as_std_mut(), std::iter::empty());
+    apply_login_shell_env(cmd.as_std_mut());
+}
+
 /// Compose the child's PATH: the resolved executable's directory first, then
 /// the user's own PATH (the login shell's), then this process's — deduped.
 /// npm-shim CLIs are `#!/usr/bin/env node` scripts whose `node` lives beside
@@ -413,12 +568,27 @@ pub fn compose_login_shell_path(cmd: &mut tokio::process::Command) {
 /// Also hands the child the login shell's TLS, SSH-agent and locale
 /// variables when this process has none of its own.
 pub fn compose_child_path(cmd: &mut process::Command, exe: &std::path::Path) {
-    // Every child starts without a stale nested Crew identity. Run launchers
-    // apply their host-owned context after composing the executable environment.
-    apply_run_context(cmd, None);
     compose_path(
         cmd.as_std_mut(),
         exe.parent().filter(|d| !d.as_os_str().is_empty()),
+    );
+    apply_login_shell_env(cmd.as_std_mut());
+}
+
+/// [`compose_child_path`], with `ahead` before even the executable's own
+/// directory: what the program must find first (pnpm's global bin, which it
+/// refuses to install without).
+pub fn compose_child_path_ahead(
+    cmd: &mut process::Command,
+    exe: &std::path::Path,
+    ahead: &[std::path::PathBuf],
+) {
+    compose_path(
+        cmd.as_std_mut(),
+        ahead
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .chain(exe.parent().filter(|d| !d.as_os_str().is_empty())),
     );
     apply_login_shell_env(cmd.as_std_mut());
 }
@@ -427,17 +597,54 @@ pub fn compose_child_path(cmd: &mut process::Command, exe: &std::path::Path) {
 /// broker output on a Cloud device) to an agent child. Call it after the
 /// driver's own env setup so the host's values win. Values are never logged.
 pub fn apply_run_env(cmd: &mut process::Command, env: &std::collections::BTreeMap<String, String>) {
+    // Crew: a managed run's child inherits no provider credential.
+    crew_inference::strip_inherited(cmd, env);
     for (key, value) in env {
         cmd.env(key, value);
     }
+}
+
+static PREFERRED_NODE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Put `dir` (a Node install's `bin`) right after an agent's own directory
+/// on every agent child's PATH and on installers' (once per process). A
+/// Cloud machine sets it to its newest Node: the image's default `node` can
+/// be older than npm-distributed agents need (Pi 1.5 needs Node 22's
+/// `module.enableCompileCache`; @cursor/sdk's native bindings need 22.13),
+/// and a script agent runs on whichever `node` its PATH finds first.
+pub fn prefer_node_dir(dir: std::path::PathBuf) {
+    let _ = PREFERRED_NODE_DIR.set(dir);
+}
+
+/// The directory [`prefer_node_dir`] set, if any.
+pub fn preferred_node_dir() -> Option<&'static std::path::Path> {
+    PREFERRED_NODE_DIR.get().map(std::path::PathBuf::as_path)
+}
+
+/// The newest Node on this machine (its version managers' installs and the
+/// PATH's), as its `bin` directory and version.
+pub fn newest_node_dir() -> Option<(std::path::PathBuf, (u64, u64, u64))> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    executable::node_manager_bins()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .chain(executable::find_on_paths("node", Vec::new()))
+        .filter_map(|node| {
+            let version = adapter_install::node_version(&node)?;
+            Some((node.parent()?.to_path_buf(), version))
+        })
+        .max_by_key(|(_, version)| *version)
 }
 
 fn compose_path<'a>(
     cmd: &mut std::process::Command,
     executable_dir: impl IntoIterator<Item = &'a std::path::Path>,
 ) {
-    let executable_dir: Vec<std::path::PathBuf> =
+    let mut executable_dir: Vec<std::path::PathBuf> =
         executable_dir.into_iter().map(Into::into).collect();
+    if let Some(node) = preferred_node_dir() {
+        executable_dir.push(node.to_path_buf());
+    }
     let own = std::env::var_os("PATH");
     let user = shell_env::user_path();
     #[cfg(windows)]
@@ -676,35 +883,10 @@ pub use acp::AcpHarness;
 pub use claude::ClaudeHarness;
 pub use codex::CodexHarness;
 pub use cursor::CursorHarness;
-pub use muse::MuseHarness;
 pub use opencode::OpencodeHarness;
+pub use muse::MuseHarness;
 pub use pi::PiHarness;
-
-/// Offline choices only. Agent Auth checks account/model access when a run starts;
-/// catalog discovery must not launch a CLI or load local provider credentials.
-pub fn managed_models(harness: HarnessId) -> Option<Vec<Model>> {
-    match harness {
-        HarnessId::Omp => Some(omp::scaffold_models()),
-        // Google entitlement/catalog metadata comes from Agent Auth; no invented
-        // offline list may survive an empty or failed account catalog response.
-        HarnessId::Antigravity => Some(Vec::new()),
-        HarnessId::ClaudeCode => Some(claude::catalog::static_models()),
-        // Managed Codex uses the shared provider catalog, not the native CLI's
-        // offline fallback. Only the selector prefix differs on its wire.
-        HarnessId::Codex => {
-            let mut models = omp::scaffold_models();
-            models.retain_mut(|model| {
-                if !model.id.starts_with("openai-codex/") {
-                    return false;
-                }
-                model.id.drain(.."openai-codex/".len());
-                true
-            });
-            Some(models)
-        }
-        _ => None,
-    }
-}
+pub use crew_omp::OmpHarness;
 
 // ---------------------------------------------------------------------------
 // Child lifecycle (shared by the codex and ACP harnesses)
@@ -747,6 +929,15 @@ pub(crate) async fn shutdown_agent(
 /// terminated, descendants included — at once for a child with no stdin
 /// pipe, one whose stdin is still held elsewhere, or one that ignores EOF.
 pub(crate) async fn shutdown_child(child: &mut process::Child, kill_grace: std::time::Duration) {
+    let pid = child.id();
+    end_child(child, kill_grace).await;
+    // Off the engine's agent ledger only once it is gone.
+    if let Some(pid) = pid {
+        process::registry::forget(pid);
+    }
+}
+
+async fn end_child(child: &mut process::Child, kill_grace: std::time::Duration) {
     #[cfg(windows)]
     {
         if !matches!(child.try_wait(), Ok(Some(_))) && child.stdin_eof_coming().await {
@@ -829,6 +1020,29 @@ pub fn supports_titles(id: HarnessId) -> bool {
 /// a chat that ran while they were off.
 pub fn switches_native_subagents(id: HarnessId) -> bool {
     matches!(id, HarnessId::ClaudeCode)
+}
+
+/// Drivers that support an opt-in Code Mode where the agent scripts tool calls
+/// in JavaScript instead of emitting one JSON tool call per turn:
+/// - Codex (`features.code_mode = true` on `thread/start` and `thread/resume`)
+/// - Muse Code (`-c run.code_mode="additive"` on `muse serve`)
+///
+/// Claude Code's experimental Code Mode is excluded because Claude Code
+/// refuses it outside an interactive terminal (`-p` / `stream-json`).
+/// OpenCode 2.x and Hermes enable their code-execution tools by default rather
+/// than behind an opt-in mode switch.
+pub fn supports_code_mode(id: HarnessId) -> bool {
+    matches!(id, HarnessId::Codex | HarnessId::Muse)
+}
+
+/// Whether a harness can run with only the MCP servers Zeron hands it
+/// (`RunRequest::zeron_mcp_only`), its own hidden for the run without
+/// touching its user's files: Codex (`features.apps` off and each of its
+/// config's servers disabled, per thread), Claude Code
+/// (`--strict-mcp-config`), Pi (`--no-mcp`, 1.0.4 on). Others either have
+/// no per-run switch or only one that costs more than MCP servers.
+pub fn supports_zeron_mcp_only(id: HarnessId) -> bool {
+    matches!(id, HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Pi)
 }
 
 #[cfg(test)]

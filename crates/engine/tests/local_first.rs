@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Request as WsRequest, Response as WsResponse,
 };
 use zeron_engine::{AuthState, Engine, EngineConfig, EngineInfo, HarnessId, WorkspaceScope};
-use zeron_rpc::{connect_ipc, memory_client, methods};
+use zeron_rpc::{connect_ipc, connect_ws, memory_client, methods};
 
 fn config(
     data_dir: &std::path::Path,
@@ -30,8 +30,6 @@ fn config(
         workos_client_id: workos_client_id.map(str::to_string),
         scaffold: None,
         device: None,
-        managed_inference: false,
-        device_bootstrap_file: None,
     }
 }
 
@@ -48,8 +46,13 @@ async fn rejecting_edge() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<
             let seen = seen.clone();
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
-                let _ = stream.read(&mut request).await;
-                seen.fetch_add(1, Ordering::SeqCst);
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                // A `HEAD /` is preview discovery probing this listener on
+                // localhost (seen from the Zeron engine already running on a
+                // developer's Mac), not a request to the edge.
+                if !request[..n].starts_with(b"HEAD / ") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
                 let body = r#"{"error":"revoked"}"#;
                 let response = format!(
                     "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -305,18 +308,56 @@ async fn signed_out_workos_boot_serves_local_data_without_dev_identity() {
 async fn clean_local_auth_construction_does_not_probe_edge_health() {
     let dir = tempfile::tempdir().unwrap();
     let (edge_url, requests, edge_task) = rejecting_edge().await;
-    for workos_client_id in [Some("client_test"), None] {
-        let config = config(dir.path(), edge_url.clone(), workos_client_id, None);
-        let auth = Engine::build_auth(&config).await;
+    let config = config(dir.path(), edge_url, Some("client_test"), None);
 
-        assert_eq!(
-            Engine::initial_workspace_scope(&auth),
-            WorkspaceScope::Local
-        );
-        assert_eq!(auth.state(), AuthState::SignedOut);
-        assert_eq!(auth.access_token().await, Err(zeron_rpc::TokenError::SignedOut));
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-    }
+    let auth = Engine::build_auth(&config).await;
+
+    assert_eq!(
+        Engine::initial_workspace_scope(&auth),
+        WorkspaceScope::Local
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    edge_task.abort();
+}
+
+#[tokio::test]
+async fn local_runtime_checks_public_releases_without_starting_edge_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let (edge_url, requests, edge_task) = rejecting_edge().await;
+    let config = config(dir.path(), edge_url, Some("client_test"), None);
+    let auth = Engine::build_auth(&config).await;
+    let scope = Engine::initial_workspace_scope(&auth);
+    let profile = Engine::resolve_profile(&config, &auth, scope)
+        .unwrap()
+        .expect("local profile is ready");
+
+    let runtime = Engine::assemble_runtime(&config, auth, profile)
+        .await
+        .unwrap();
+
+    assert_eq!(scope, WorkspaceScope::Local);
+    assert!(runtime.core().links().is_none());
+    let updater = runtime
+        .core()
+        .updater()
+        .expect("local runtime starts the public release checker");
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    updater.check_now();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while requests.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("release checker requested manifest.json and latest.txt");
+    assert!(runtime.core().links().is_none());
+
+    runtime.shutdown().await;
+    let stopped_at = requests.load(Ordering::SeqCst);
+    updater.check_now();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), stopped_at);
     edge_task.abort();
 }
 
@@ -359,6 +400,79 @@ async fn revoked_captured_session_stays_on_its_synced_cache() {
     assert!(requests.load(Ordering::SeqCst) >= 1);
     runtime.shutdown().await;
     edge_task.abort();
+}
+
+#[tokio::test]
+async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("session.json"),
+        r#"{"refreshToken":"dead","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
+    )
+    .unwrap();
+    zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
+    // An edge that refuses everything and notes each request's line.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let edge_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or("").to_string();
+                if !line.starts_with("HEAD / ") {
+                    seen.lock().unwrap().push(line);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let config = config(dir.path(), edge_url, Some("client_test"), None);
+    let auth = Engine::build_auth(&config).await;
+    let scope = Engine::initial_workspace_scope(&auth);
+
+    // Signed in, but the workspace is the local one.
+    assert!(auth.loaded_workos_session());
+    assert!(auth.keeps_chats_local());
+    assert_eq!(scope, WorkspaceScope::Local);
+    let profile = Engine::resolve_profile(&config, &auth, scope)
+        .unwrap()
+        .expect("the local profile always resolves");
+    let runtime = Engine::assemble_runtime(&config, auth.clone(), profile)
+        .await
+        .unwrap();
+    assert_eq!(runtime.workspace_scope(), WorkspaceScope::Local);
+    assert!(dir.path().join("profiles/local").is_dir());
+    assert!(!dir.path().join("orgs").exists());
+
+    // No rooms: the only requests are the sign-in's own refresh and the
+    // public release checks a local workspace makes signed out too.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for line in requests.lock().unwrap().iter() {
+        assert!(
+            line.starts_with("POST /auth/refresh ") || line.starts_with("GET /releases/"),
+            "a local workspace reached the edge: {line}"
+        );
+    }
+    runtime.shutdown().await;
+    edge_task.abort();
+
+    // Turned off, a saved session opens the synced workspace again. (The
+    // refusing edge revoked the first one, so it's saved afresh.)
+    std::fs::write(
+        dir.path().join("session.json"),
+        r#"{"refreshToken":"dead","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
+    )
+    .unwrap();
+    zeron_proto::set_keep_chats_local(dir.path(), false).unwrap();
+    let synced = self::config(dir.path(), "http://127.0.0.1:9".into(), Some("client_test"), None);
+    let auth = Engine::build_auth(&synced).await;
+    assert_eq!(Engine::initial_workspace_scope(&auth), WorkspaceScope::Synced);
 }
 
 #[tokio::test]
@@ -450,6 +564,34 @@ async fn workspace_recovers_from_an_unreachable_edge_without_restarting() {
     runtime.shutdown().await;
 }
 
+/// Crew: upstream made this development (signed in as `dev-user`, offline);
+/// with no WorkOS client id and no explicit bearer this build is signed out
+/// and local instead — no dev identity, no Edge.
+#[tokio::test]
+async fn no_client_id_and_no_bearer_is_signed_out_and_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let (edge_url, requests, edge_task) = rejecting_edge().await;
+    let config = config(dir.path(), edge_url, None, None);
+    let auth = Engine::build_auth(&config).await;
+    let scope = Engine::initial_workspace_scope(&auth);
+    let profile = Engine::resolve_profile(&config, &auth, scope)
+        .unwrap()
+        .expect("local profile is ready");
+
+    assert_eq!(scope, WorkspaceScope::Local);
+    assert_eq!(profile.scope(), WorkspaceScope::Local);
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert_eq!(auth.user_id(), None);
+    assert_eq!(
+        auth.access_token().await,
+        Err(zeron_rpc::TokenError::SignedOut)
+    );
+    assert!(auth.start_sign_in().await.is_err(), "nothing to sign in with");
+    assert!(!dir.path().join("orgs/dev-org/dev-user").exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    edge_task.abort();
+}
+
 #[tokio::test]
 async fn explicit_dev_bearer_keeps_online_routing_enabled() {
     let dir = tempfile::tempdir().unwrap();
@@ -477,9 +619,6 @@ async fn explicit_dev_bearer_keeps_online_routing_enabled() {
 
 #[tokio::test]
 async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
-    // Provider discovery starts real login-shell/version probes even with Mock.
-    // Keep that cold catalog work outside the shutdown/IPC lifecycle deadline.
-    let _ = zeron_engine::default_registry().descriptors();
     let dir = tempfile::tempdir().unwrap();
     let port = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -492,27 +631,40 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
         None,
     );
     engine_config.ipc_port = port;
-    let mut daemon = tokio::spawn(Engine::new(engine_config).run());
-    let mut last_connect_error = None;
+    let daemon = tokio::spawn(Engine::new(engine_config).run());
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            result = &mut daemon => panic!("headless engine exited before IPC connected: {result:?}"),
-            client = async {
-                loop {
-                    match connect_ipc(port, Some(dir.path())).await {
-                        Ok(client) => break client,
-                        Err(error) => last_connect_error = Some(error),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            } => client,
+        loop {
+            if let Ok(client) = connect_ipc(port, Some(dir.path())).await {
+                break client;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap_or_else(|error| {
-        panic!("headless IPC did not start: {error}; last connection error: {last_connect_error:?}")
-    });
+    .expect("headless IPC did not start");
+
+    // The daemon published an owner-only bearer and refuses dials without it.
+    let token_file = zeron_rpc::ipc_auth::token_path(dir.path());
+    assert!(
+        token_file.is_file(),
+        "headless start must publish its IPC token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "IPC token must be owner-only");
+    }
+    let url = format!("ws://127.0.0.1:{port}");
+    assert!(
+        connect_ws(&url, None).await.is_err(),
+        "a dial without the token must be refused"
+    );
+    assert!(
+        connect_ws(&url, Some("0000")).await.is_err(),
+        "a dial with a wrong token must be refused"
+    );
 
     assert_eq!(
         client
@@ -534,9 +686,6 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
 
 #[tokio::test]
 async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
-    // Mock selection still builds the real provider catalog. Warm its shared
-    // login-shell and executable-version caches before timing the IPC lifecycle.
-    let _ = zeron_engine::default_registry().descriptors();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("session.json"),
@@ -550,27 +699,18 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
     };
     let mut engine_config = config(dir.path(), edge.url.clone(), Some("client_test"), None);
     engine_config.ipc_port = port;
-    let mut daemon = tokio::spawn(Engine::new(engine_config).run());
-    let mut last_connect_error = None;
+    let daemon = tokio::spawn(Engine::new(engine_config).run());
 
     let client = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            result = &mut daemon => panic!("headless engine exited before IPC connected: {result:?}"),
-            client = async {
-                loop {
-                    match connect_ipc(port, Some(dir.path())).await {
-                        Ok(client) => break client,
-                        Err(error) => last_connect_error = Some(error),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            } => client,
+        loop {
+            if let Ok(client) = connect_ipc(port, Some(dir.path())).await {
+                break client;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap_or_else(|error| {
-        panic!("headless IPC did not start: {error}; last connection error: {last_connect_error:?}")
-    });
+    .expect("headless IPC did not start");
     wait_until(
         || edge.active_matching("/registry/") > 0,
         "registry room did not connect",

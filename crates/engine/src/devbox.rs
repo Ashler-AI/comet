@@ -1,4 +1,17 @@
-//! Explicit Namespace/Boat control only. Registry observation never starts a machine.
+//! Crew: a devbox, one of the person's own machines at Boat or Namespace that
+//! runs Crew headless and hosts chats (docs/crew/crew-devboxes.md), ported from
+//! Crew's `crates/engine/src/devbox.rs` (Ashler-AI/comet). Explicit control
+//! only: registry observation never starts a machine.
+//!
+//! - On the devbox, [`host_binding`] is its verified identity: the provider and
+//!   machine id the devbox skill configures (`COMET_DEVBOX_PROVIDER`,
+//!   `COMET_DEVBOX_ID`), which Boat's own `BOAT_ID` must match. The engine
+//!   writes it beside its device row and [`crate::boat_lease`] keeps a Boat
+//!   box awake while its turns run.
+//! - On a desktop, [`wake`] starts a stopped devbox with the provider's CLI
+//!   (signed in on that desktop), runs this build's channel there
+//!   (`crew-devbox-autostart zgx-canary`, ashler-platform `skills/devbox`), and
+//!   waits for that exact engine to answer.
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
@@ -7,7 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use zeron_harness::CancellationToken;
-use zeron_proto::{Device, DeviceEnvironment};
+use zeron_proto::{DevboxBinding, Device, DeviceEnvironment};
 use zeron_rpc::{LinkCache, PeerLiveness};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -21,35 +34,33 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(zeron_proto::DEVBOX_WAKE_TIME
 const _: () = assert!(
     CLI_TIMEOUT.as_secs() + 2 * START_TIMEOUT.as_secs() + PEER_TIMEOUT.as_secs() <= WAKE_TIMEOUT.as_secs()
 );
-// ponytail: one explicit wake at a time; use per-device gates if parallel wakes are needed.
+// One explicit wake at a time; use per-device gates if parallel wakes are needed.
 static GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// The `crew-devbox-autostart` channel wake starts on the machine. A controller
-/// lists only devices in its own deployment, so the machine runs the channel
-/// that the devbox skill (ashler-platform `skills/devbox`) configures for it.
+/// The `crew-devbox-autostart` channel a wake starts on the machine: this
+/// build's own. Crew's controllers pick theirs by deployment, but this build
+/// signs in to Crew Staging's (`ashler-staging`) with an Edge of its own, so
+/// only the build can say which engine the machine must run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostChannel {
-    Production,
-    Staging,
-    Canary,
+    ZgxCanary,
 }
 
 impl HostChannel {
-    pub(crate) fn for_controller(scope: &zeron_proto::CollaborationScope) -> Result<Self, String> {
-        match (scope.project_id.as_str(), scope.deployment_id.as_deref()) {
-            // Production leaves deployment selection to device bootstrap.
-            ("ashler-production", _) => Ok(Self::Production),
-            ("ashler-staging", Some("ashler-staging")) => Ok(Self::Staging),
-            ("crew-upstream-canary", Some("crew-upstream-canary")) => Ok(Self::Canary),
-            _ => Err("This Crew deployment has no devbox setup. Wake devboxes from Crew, Crew Staging or Crew Canary".into()),
+    pub(crate) fn for_build() -> Result<Self, String> {
+        Self::for_flavor(option_env!("CREW_FLAVOR"))
+    }
+
+    fn for_flavor(flavor: Option<&str>) -> Result<Self, String> {
+        match flavor {
+            Some("zgx-canary") => Ok(Self::ZgxCanary),
+            _ => Err("This Crew build has no devbox setup. Wake devboxes from Crew zgx Canary".into()),
         }
     }
 
     fn start_helper(self) -> &'static str {
         match self {
-            Self::Production => "exec \"$HOME/.local/bin/crew-devbox-autostart\" production",
-            Self::Staging => "exec \"$HOME/.local/bin/crew-devbox-autostart\" staging",
-            Self::Canary => "exec \"$HOME/.local/bin/crew-devbox-autostart\" canary",
+            Self::ZgxCanary => "exec \"$HOME/.local/bin/crew-devbox-autostart\" zgx-canary",
         }
     }
 }
@@ -58,7 +69,10 @@ pub fn namespace_host() -> bool {
     cfg!(target_os = "linux") && Path::new("/.namespace/tasks").is_dir()
 }
 
-pub fn host_binding() -> Result<Option<(DeviceEnvironment, String)>, String> {
+/// This host's devbox, verified: none on an ordinary host, an error when the
+/// configuration names one the native identity doesn't match (the engine then
+/// refuses to start, as Crew's does).
+pub fn host_binding() -> Result<Option<DevboxBinding>, String> {
     resolve_host_binding(
         cfg!(target_os = "linux"),
         namespace_host(),
@@ -69,8 +83,7 @@ pub fn host_binding() -> Result<Option<(DeviceEnvironment, String)>, String> {
 }
 
 pub(crate) fn boat_binding() -> Result<Option<String>, String> {
-    Ok(host_binding()?
-        .and_then(|(provider, id)| (provider == DeviceEnvironment::Boat).then_some(id)))
+    Ok(host_binding()?.and_then(|binding| (binding.provider == DeviceEnvironment::Boat).then_some(binding.id)))
 }
 
 fn resolve_host_binding(
@@ -79,7 +92,7 @@ fn resolve_host_binding(
     native: Option<&str>,
     provider: Option<&str>,
     configured: Option<&str>,
-) -> Result<Option<(DeviceEnvironment, String)>, String> {
+) -> Result<Option<DevboxBinding>, String> {
     if native.is_none() && !namespace && provider.is_none() && configured.is_none() {
         return Ok(None);
     }
@@ -88,10 +101,8 @@ fn resolve_host_binding(
         Some("namespace") if linux && namespace && native.is_none() => DeviceEnvironment::Namespace,
         _ => return Err("Devbox identity is unverified: configure COMET_DEVBOX_PROVIDER and COMET_DEVBOX_ID on the matching native Linux host (Boat must match BOAT_ID)".into()),
     };
-    let id = configured
-        .filter(|id| kind.valid_devbox_id(id))
-        .ok_or("Invalid immutable Devbox ID")?;
-    Ok(Some((kind, id.to_owned())))
+    let id = configured.filter(|id| kind.valid_devbox_id(id)).ok_or("Invalid immutable Devbox ID")?;
+    Ok(Some(DevboxBinding { provider: kind, id: id.to_owned() }))
 }
 
 fn executable(provider: DeviceEnvironment) -> Result<PathBuf, String> {
@@ -415,37 +426,40 @@ async fn prepare_host(
     }
 }
 
-fn verify_peer<'a>(
-    value: &'a serde_json::Value,
-    device_id: &str,
-    provider: DeviceEnvironment,
-    box_id: &str,
-) -> Result<&'a [serde_json::Value], String> {
+/// Capabilities only one side of a check lists: the device row's own
+/// (a Cloud session, the relay layer) and `EngineInfo`'s own (desktop
+/// notifications). The rest name what the engine that wrote the row supports.
+const ONE_SIDED: [&str; 3] = [
+    zeron_proto::CLOUD_SESSION_CAPABILITY,
+    zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY,
+    zeron_proto::capabilities::DESKTOP_NOTIFICATIONS_V1,
+];
+
+fn shared_capabilities<'a>(capabilities: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut shared: Vec<&str> = capabilities.into_iter().filter(|c| !ONE_SIDED.contains(c)).collect();
+    shared.sort_unstable();
+    shared
+}
+
+/// The peer that answered is the selected synced device, on the selected
+/// machine; its capabilities, as it states them.
+fn verify_peer<'a>(value: &'a serde_json::Value, device_id: &str, binding: &DevboxBinding) -> Result<Vec<&'a str>, String> {
     if value.get("deviceId").and_then(serde_json::Value::as_str) != Some(device_id)
-        || value
-            .get("workspaceScope")
-            .and_then(serde_json::Value::as_str)
-            != Some("synced")
-        || value.get("devboxProvider") != Some(&serde_json::json!(provider))
-        || value.get("devboxId").and_then(serde_json::Value::as_str) != Some(box_id)
+        || value.get("workspaceScope").and_then(serde_json::Value::as_str) != Some("synced")
+        || value.get("devboxProvider").and_then(serde_json::Value::as_str) != Some(binding.provider.as_str())
+        || value.get("devboxId").and_then(serde_json::Value::as_str) != Some(binding.id.as_str())
     {
-        return Err(
-            "The responding peer does not match the selected synced device and native Devbox"
-                .into(),
-        );
+        return Err("The responding peer does not match the selected synced device and native Devbox".into());
     }
     let capabilities = value
         .get("capabilities")
         .and_then(serde_json::Value::as_array)
         .filter(|items| items.len() <= 128)
         .ok_or("Peer capabilities are unavailable")?;
-    if capabilities
+    capabilities
         .iter()
-        .any(|item| item.as_str().is_none_or(|text| text.len() > 128))
-    {
-        return Err("Peer returned invalid capabilities".into());
-    }
-    Ok(capabilities)
+        .map(|item| item.as_str().filter(|text| text.len() <= 128).ok_or_else(|| "Peer returned invalid capabilities".to_owned()))
+        .collect()
 }
 
 async fn wait_for_readiness_change(
@@ -465,32 +479,31 @@ async fn await_peer(
     workspace: &crate::WorkspaceHost,
     links: &Arc<LinkCache>,
     device_id: &str,
-    provider: DeviceEnvironment,
-    box_id: &str,
+    binding: &DevboxBinding,
 ) -> Result<Device, String> {
     let mut devices = workspace.watch_devices();
     let mut online = zeron_sync::wake::subscribe_online();
     tokio::time::timeout(PEER_TIMEOUT, async {
         loop {
-            {
-                let rows = devices.borrow_and_update();
-                let device = rows.iter().find(|device| device.id == device_id)
-                    .ok_or("The selected device is no longer registered")?;
-                if device.devbox_binding() != Some((provider, box_id)) { return Err("The selected Devbox binding changed during wake".into()); }
+            devices.borrow_and_update();
+            if workspace.crew_device_devbox(device_id).as_ref() != Some(binding) {
+                return Err("The selected Devbox binding changed during wake".into());
             }
             if workspace.peer_liveness(device_id) != PeerLiveness::Dark {
                 match links.client(device_id).await {
                     Ok(client) => {
                         match tokio::time::timeout(Duration::from_secs(15), client.call(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))).await {
                             Ok(Ok(info)) => {
-                                let capabilities = verify_peer(&info, device_id, provider, box_id)?;
+                                let capabilities = verify_peer(&info, device_id, binding)?;
                                 let current = devices.borrow_and_update().iter().find(|row| row.id == device_id).cloned()
                                     .ok_or("The selected device disappeared during identity verification")?;
-                                if current.devbox_binding() != Some((provider, box_id)) {
+                                if workspace.crew_device_devbox(device_id).as_ref() != Some(binding) {
                                     return Err("The selected Devbox binding changed during identity verification".into());
                                 }
-                                if current.capabilities.len() == capabilities.len() && current.capabilities.iter().zip(capabilities)
-                                    .all(|(local, remote)| remote.as_str() == Some(local.as_str())) { return Ok(current); }
+                                // The row this desktop reads is the woken engine's own.
+                                if shared_capabilities(current.capabilities.iter().map(String::as_str)) == shared_capabilities(capabilities) {
+                                    return Ok(current);
+                                }
                             }
                             _ => {
                                 links.invalidate(device_id);
@@ -507,6 +520,9 @@ async fn await_peer(
     }).await.map_err(|_| "Devbox started but its exact Crew peer did not become ready; the original draft was not submitted".to_owned())?
 }
 
+/// Start the selected device's devbox and wait for its exact engine.
+/// `authorize` is checked again before every provider command (a sign-out or
+/// a change of workspace stops the wake there).
 pub(crate) async fn wake(
     workspace: &crate::WorkspaceHost,
     links: &Arc<LinkCache>,
@@ -530,32 +546,30 @@ async fn wake_inner(
     if !cfg!(unix) {
         return Err("Devbox wake requires a macOS or Linux controller".into());
     }
-    let device = workspace
+    workspace
         .read_devices()
         .map_err(|_| "Could not read the device registry")?
         .into_iter()
         .find(|device| device.id == device_id)
         .ok_or("Unknown selected device")?;
-    let (provider, id) = device
-        .devbox_binding()
+    let binding = workspace
+        .crew_device_devbox(device_id)
         .ok_or("The selected device has no valid immutable Devbox binding")?;
     let _guard = GATE.lock().await;
     // Consent belongs to the original binding and live controller authority,
     // revalidated after gate contention and before every provider command.
     let authorize_host = || {
         authorize()?;
-        let current = workspace.read_devices().map_err(|_| "Could not read the device registry")?;
-        if current.iter().find(|row| row.id == device_id).and_then(Device::devbox_binding)
-            != Some((provider, id)) {
+        if workspace.crew_device_devbox(device_id).as_ref() != Some(&binding) {
             return Err("The selected Devbox binding changed during wake".into());
         }
         Ok(())
     };
     authorize_host()?;
     let stop = CancellationToken::new();
-    prepare_host(&executable(provider)?, provider, id, channel, &stop, &authorize_host).await?;
+    prepare_host(&executable(binding.provider)?, binding.provider, &binding.id, channel, &stop, &authorize_host).await?;
     links.invalidate(device_id);
-    await_peer(workspace, links, device_id, provider, id).await
+    await_peer(workspace, links, device_id, &binding).await
 }
 
 #[cfg(test)]

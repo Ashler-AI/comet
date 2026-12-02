@@ -37,6 +37,14 @@ pub type WsStream = crate::socket::Connection<MaybeTlsStream<crate::socket::Prog
 /// [`crate::wake::notify_online`] so sibling sockets waiting out a reconnect
 /// backoff redial immediately instead of sleeping through the recovery.
 pub async fn connect_ws(url: &str) -> Result<WsStream, WsError> {
+    connect_ws_with_headers(url).await.map(|(ws, _)| ws)
+}
+
+/// [`connect_ws`], with the upgrade response's headers (what the server
+/// said about the connection, e.g. the device room's verified caller).
+pub async fn connect_ws_with_headers(
+    url: &str,
+) -> Result<(WsStream, tokio_tungstenite::tungstenite::http::HeaderMap), WsError> {
     // Bound DNS, all TCP attempts, TLS and HTTP upgrade together. Some
     // callers (notably the host relay) have no outer connection deadline.
     tokio::time::timeout(Duration::from_secs(20), connect_ws_inner(url))
@@ -49,7 +57,22 @@ pub async fn connect_ws(url: &str) -> Result<WsStream, WsError> {
         })?
 }
 
-async fn connect_ws_inner(url: &str) -> Result<WsStream, WsError> {
+/// tungstenite's default refuses any frame over 16 MiB, and a Durable Object
+/// sends each message as one frame however the sender fragmented it: a host's
+/// large reply then ended the whole link in the reader. The cap only stops
+/// runaways, like the local socket's (`zeron_rpc`'s `ws::config`).
+fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    const MAX_MESSAGE_BYTES: usize = 512 << 20;
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        max_message_size: Some(MAX_MESSAGE_BYTES),
+        max_frame_size: Some(MAX_MESSAGE_BYTES),
+        ..Default::default()
+    }
+}
+
+async fn connect_ws_inner(
+    url: &str,
+) -> Result<(WsStream, tokio_tungstenite::tungstenite::http::HeaderMap), WsError> {
     let request = url.into_client_request()?;
     let uri = request.uri();
     let host = uri
@@ -71,13 +94,17 @@ async fn connect_ws_inner(url: &str) -> Result<WsStream, WsError> {
     // Best-effort: a socket that works without NODELAY beats no socket.
     let _ = stream.set_nodelay(true);
     let (stream, progress) = crate::socket::ProgressIo::new(stream);
-    let (ws, _response) =
-        tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await?;
+    let (ws, response) =
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config()), None)
+            .await?;
     crate::wake::notify_online();
-    Ok(crate::socket::Connection {
-        socket: ws,
-        progress,
-    })
+    Ok((
+        crate::socket::Connection {
+            socket: ws,
+            progress,
+        },
+        response.headers().clone(),
+    ))
 }
 
 /// Race TCP connects over an already-ordered address list: one new attempt per
@@ -144,91 +171,8 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use futures::SinkExt;
-    use crate::{SyncError, UrlLease, UrlProvider};
-
-    pub(crate) const AUTH_RESPONSES: [(u16, Option<u16>); 8] = [
-        (401, None), (403, None), (429, None), (503, None),
-        (101, Some(4401)), (101, Some(4403)), (101, Some(1013)), (101, Some(1000)),
-    ];
-
-    pub(crate) struct FeedbackUrl {
-        url: String,
-        managed: bool,
-        current: AtomicU64,
-        invalidated: AtomicU64,
-    }
-
-    impl UrlProvider for FeedbackUrl {
-        fn url(&self) -> futures::future::BoxFuture<'static, Result<UrlLease, SyncError>> {
-            let lease = UrlLease {
-                url: self.url.clone(),
-                generation: self.managed.then(|| self.current.load(Ordering::SeqCst)),
-            };
-            Box::pin(async move { Ok(lease) })
-        }
-
-        fn invalidate(&self, generation: u64) {
-            assert_eq!(self.invalidated.swap(generation, Ordering::SeqCst), 0);
-            let _ = self.current.compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst);
-        }
-    }
-
-    pub(crate) struct FeedbackPeer {
-        pub(crate) provider: Arc<FeedbackUrl>,
-        server: tokio::task::JoinHandle<()>,
-    }
-
-    impl FeedbackPeer {
-        pub(crate) async fn start(status: u16, close: Option<u16>, managed: bool) -> Self {
-            use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-            use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let provider = Arc::new(FeedbackUrl {
-                url: format!("ws://{}/?token=41", listener.local_addr().unwrap()),
-                managed,
-                current: AtomicU64::new(41),
-                invalidated: AtomicU64::new(0),
-            });
-            let source = provider.clone();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let result = tokio_tungstenite::accept_hdr_async(stream, move |request: &Request, response: Response| {
-                    assert_eq!(request.uri().query(), Some("token=41"));
-                    // A refresh wins before the old connection's rejection arrives.
-                    source.current.store(42, Ordering::SeqCst);
-                    if status == 101 {
-                        Ok(response)
-                    } else {
-                        Err(tokio_tungstenite::tungstenite::http::Response::builder()
-                            .status(status).body(Some(String::new())).unwrap())
-                    }
-                }).await;
-                if let Some(code) = close {
-                    let mut ws = result.unwrap();
-                    ws.send(Message::Close(Some(CloseFrame {
-                        code: code.into(),
-                        reason: "test rejection".into(),
-                    }))).await.unwrap();
-                } else {
-                    assert!(matches!(result, Err(WsError::Http(response)) if response.status().as_u16() == status));
-                }
-            });
-            Self { provider, server }
-        }
-
-        pub(crate) async fn finish(self, rejected: bool) {
-            tokio::time::timeout(Duration::from_secs(5), self.server).await.unwrap().unwrap();
-            let expected = if rejected && self.provider.managed { 41 } else { 0 };
-            assert_eq!(self.provider.invalidated.load(Ordering::SeqCst), expected);
-            assert_eq!(self.provider.current.load(Ordering::SeqCst), 42);
-        }
-    }
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()

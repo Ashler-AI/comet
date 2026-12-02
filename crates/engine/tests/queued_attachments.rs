@@ -103,10 +103,9 @@ where
 fn entries(core: &EngineCore) -> Vec<SessionMessageEntry> {
     core.doc_host
         .open(CHAT)
-        .expect("open attachment test chat")
-        .doc()
-        .read_entries()
-        .expect("read attachment test transcript")
+        .ok()
+        .and_then(|h| h.doc().read_entries().ok())
+        .unwrap_or_default()
 }
 
 fn complete_assistant_count(core: &EngineCore) -> usize {
@@ -132,10 +131,13 @@ fn run_payload(message_id: &str, pending_ref: &str) -> SessionCommandPayload {
             auto_approve: true,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             attachments: vec![pending_ref.to_string()],
             worktree: None,
             resume: None,
             env: Default::default(),
+            extra_mcp: Vec::new(),
         },
         message_id: message_id.into(),
     }
@@ -337,12 +339,6 @@ async fn run_with_a_non_image_file_defers_executes_and_reads_back() {
 /// files, exactly like a Run command — never the raw refs.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_row_waits_for_attachment_bytes_then_sends_resolved_paths() {
-    if std::env::var_os("RUST_LOG").is_some() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
-    }
     let tmp = tempfile::tempdir().unwrap();
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(AckHarness));

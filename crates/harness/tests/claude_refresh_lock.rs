@@ -88,6 +88,8 @@ async fn a_run_is_torn_down_only_once_no_login_refresh_is_in_flight() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: Vec::new(),
         worktree: None,
@@ -97,10 +99,10 @@ async fn a_run_is_torn_down_only_once_no_login_refresh_is_in_flight() {
             config.display().to_string(),
         )]
         .into(),
+        extra_mcp: Vec::new(),
     };
     let (_steer, steering) = tokio::sync::mpsc::channel(1);
     let controls = RunControls {
-        context: None,
         realtime: None,
         execution_lease: None,
         steering,

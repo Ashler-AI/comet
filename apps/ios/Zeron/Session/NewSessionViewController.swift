@@ -12,10 +12,6 @@ struct NewSessionDraft: Equatable, Codable {
     var effort: String?
     /// Run on its own Cloud machine (optional: drafts saved before Cloud).
     var cloud: Bool?
-    /// Run in a new Scaffold sandbox with this database (a `CrewDatabase`
-    /// key) instead of on a device. Project and host are kept for when the
-    /// user picks a device again.
-    var scaffold: String?
 }
 
 /// Options the pickers offer (from the core's workspace + host catalogs).
@@ -57,23 +53,16 @@ struct ModelChoice: Equatable {
 /// "Ask anything" → a composer-first canvas. Context is set with native menus
 /// (project, branch/worktree, model, effort) that load lazily; the composer is
 /// focused immediately so the common case is: tap, type, send.
-final class NewSessionViewController: UIViewController, UIGestureRecognizerDelegate, ScaffoldLaunchPresenter {
+final class NewSessionViewController: UIViewController, UIGestureRecognizerDelegate {
     private let app: AppModel
     private let onCreated: (String, DraftHandoff?) -> Void
     private let composer = ComposerBar()
     private let hero = UILabel()
     private let wallpaper = WallpaperView()
     private let mark = UIImageView()
+    private let heroStack = UIStackView()
     private var draft: NewSessionDraft
     private var models: [ModelChoice] = []
-    /// Shown while a sandbox starts (the launch outlives this page).
-    private let launchSpinner = UIActivityIndicatorView(style: .medium)
-    private var appToken: AnyObject?
-    /// The device-side provider and model to return to when the user picks
-    /// a device again after a Scaffold destination.
-    private var beforeScaffold: (harness: String, model: String?, effort: String?)?
-    /// The desktop controller a sandbox would start through, once known.
-    private var controllerName: String?
 
     /// Embedded in the iPad split's main column (no sheet chrome).
     private let embedded: Bool
@@ -101,6 +90,9 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     /// A session was created from this page: nothing to keep.
     private var created = false
+    fileprivate var cloudStarting = false
+    fileprivate func markCreated() { created = true }
+    fileprivate var onCreatedHandler: (String, DraftHandoff?) -> Void { onCreated }
 
     /// Closed (swipe down, ✕, or replaced in the iPad column) without
     /// sending: keep what was typed and picked for next time.
@@ -114,12 +106,6 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         rememberDraft()
-        if app.scaffoldLaunchPresenter === self { app.scaffoldLaunchPresenter = nil }
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        app.scaffoldLaunchPresenter = self
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -151,9 +137,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         hero.font = Fonts.ui(.sansSemibold, 22)
         hero.textColor = Palette.text
         hero.textAlignment = .center
-        launchSpinner.hidesWhenStopped = true
-        launchSpinner.color = Palette.secondary
-        let heroStack = UIStackView(arrangedSubviews: [mark, hero, launchSpinner])
+        heroStack.addArrangedSubview(mark)
+        heroStack.addArrangedSubview(hero)
         heroStack.axis = .vertical
         heroStack.spacing = 14
         heroStack.alignment = .center
@@ -171,19 +156,14 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         // The model chip opens the picker sheet (tabs per provider).
         composer.onChipTap = { [weak self] id, _ in
             guard let self, id == "model" else { return }
-            // The picker needs at least one provider tab.
-            guard !self.models.isEmpty else { return self.showNoManagedModels() }
             self.present(self.modelPicker(), animated: true)
         }
         composer.mentionSearch = { [weak self] q in
-            // A sandbox can't read this computer's files: no @mentions.
-            guard let self, self.scaffold == nil, let p = self.project else { return [] }
+            guard let self, let p = self.project else { return [] }
             return await self.app.searchFiles(deviceId: p.device, spaceId: p.id, query: q)
         }
         composer.onSend = { [weak self] text, images, _ in
-            guard let self else { return .kept }
-            if let database = self.scaffold { return self.launchScaffold(database, text: text, images: images) }
-            return self.create(text: text, images: images) ? .sent : .kept
+            self?.create(text: text, images: images) ?? false ? .sent : .kept
         }
         view.addSubview(composer)
         heroStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24).isActive = true
@@ -218,21 +198,33 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             // No projects yet: run on the first reachable host.
             draft.hostId = app.hostOptions.first(where: \.online)?.id ?? app.hostOptions.first?.id
         }
-        if !app.offersScaffold { draft.scaffold = nil }
+        #if DEBUG
+        // `-cloud-draft`: open on Cloud for the first project Cloud can run.
+        if ProcessInfo.processInfo.arguments.contains("-cloud-draft"),
+           let p = app.projectOptions.first(where: { $0.isCloud || $0.githubRepo != nil }) {
+            draft.projectId = p.id
+            draft.hostId = nil
+            draft.cloud = true
+        }
+        #endif
+        cloudToken = app.cloud.observe { [weak self] in self?.loadModels() }
+        if app.cloud.info == nil { app.cloud.refresh() }
         loadModels()
-        if app.offersScaffold { resolveController() }
-        appToken = app.observe { [weak self] in self?.refreshLaunchState() }
-        refreshLaunchState()
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        if focusOnAppear, app.scaffoldLaunch == nil { composer.becomeFirstResponder() }
-        // A launch that failed while this page was closed.
-        if let failure = app.scaffoldFailure {
-            app.scaffoldFailure = nil
-            showLaunchFailure(failure)
-        }
+    private var cloudToken: AnyObject?
+
+    /// The session will run on its own Cloud machine: a Cloud project, or
+    /// Cloud picked for a project whose repository Cloud reaches.
+    private var runsOnCloud: Bool {
+        guard let p = project else { return false }
+        return p.isCloud || (draft.cloud == true && app.cloud.reaches(p.githubRepo))
+    }
+
+    /// Cloud can run this project's sessions.
+    private var cloudOffered: Bool {
+        guard let p = project, app.cloud.available else { return false }
+        return p.isCloud || app.cloud.reaches(p.githubRepo)
     }
 
     /// The last catalog each host reported, so the chip opens on a real model
@@ -241,18 +233,27 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     private var modelsDevice: String?
 
     /// Models for the draft's host: cached (or the built-in catalog) at once,
-    /// then the host's own list. A Scaffold destination lists the managed
-    /// models its desktop controller offers.
+    /// then the host's own list.
     private func loadModels() {
-        if scaffold != nil { return loadScaffoldModels() }
-        let device = deviceId
+        let device = runsOnCloud ? Self.cloudModelsKey : deviceId
         guard device != modelsDevice else { return refreshChips() }
         modelsDevice = device
-        models = Self.modelCache[device] ?? Self.catalogModels()
+        let cloud = device == Self.cloudModelsKey
+        if cloud {
+            // Cloud runs the agents it has accounts for: Claude Code, Codex.
+            models = Self.modelCache[device] ?? Self.catalogModels().filter { AppModel.cloudHarnesses.contains($0.harness) }
+            if !models.contains(where: { $0.harness == draft.harness }), let first = models.first {
+                draft.harness = first.harness
+                draft.model = nil
+                draft.effort = nil
+            }
+        } else {
+            models = Self.modelCache[device] ?? Self.catalogModels()
+        }
         refreshChips()
         Task { [weak self] in
             guard let self else { return }
-            let fresh = await self.app.models(for: device)
+            let fresh = cloud ? await self.app.cloudModels() : await self.app.models(for: device)
             guard !fresh.isEmpty else { return }
             Self.modelCache[device] = fresh
             guard self.modelsDevice == device else { return }
@@ -261,159 +262,17 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         }
     }
 
+    private static let cloudModelsKey = "\u{0}cloud"
+
     private static func catalogModels() -> [ModelChoice] {
         fallbackHarnesses().filter(\.offered).flatMap { h in
             fallbackModels(harness: h.id).map { ModelChoice(harness: h.id, harnessLabel: h.label, id: $0.id, label: $0.label, efforts: $0.reasoningLevels, detail: $0.description) }
         }
     }
 
-    // MARK: Scaffold destinations
-
-    /// The draft's Scaffold destination (Crew accounts only).
-    private var scaffold: CrewDatabase? {
-        app.offersScaffold ? CrewDatabase(key: draft.scaffold) : nil
-    }
-
-    private static let scaffoldModelsKey = "scaffold"
-
-    private func loadScaffoldModels() {
-        let key = Self.scaffoldModelsKey
-        guard modelsDevice != key else { return refreshChips() }
-        modelsDevice = key
-        models = Self.modelCache[key] ?? []
-        refreshChips()
-        Task { [weak self] in
-            guard let self else { return }
-            let fresh = await self.app.scaffoldModels()
-            self.noteController()
-            guard !fresh.isEmpty else {
-                // Nothing reachable yet: ask again next time.
-                if self.modelsDevice == key, self.models.isEmpty { self.modelsDevice = nil }
-                return
-            }
-            Self.modelCache[key] = fresh
-            guard self.modelsDevice == key else { return }
-            self.models = fresh
-            self.refreshChips()
-        }
-    }
-
-    /// Learn which computer would start the sandbox (the menu names it).
-    private func resolveController() {
-        Task { [weak self] in
-            _ = await self?.app.scaffoldControllerId()
-            self?.noteController()
-        }
-    }
-
-    private func noteController() {
-        let name = app.scaffoldController.map { app.deviceName($0.id) }
-        guard name != controllerName else { return }
-        controllerName = name
-        refreshChips()
-    }
-
-    /// Like the desktop: a Scaffold destination runs a managed OMP model,
-    /// the first one listed until the user picks another.
-    private func pickScaffold(_ database: CrewDatabase) {
-        if draft.scaffold == nil {
-            beforeScaffold = (draft.harness, draft.model, draft.effort)
-            draft.harness = "omp"
-            draft.model = nil
-            draft.effort = nil
-        }
-        draft.scaffold = database.key
-        loadModels()
-    }
-
-    /// A device was picked: back to what it ran before the sandbox.
-    private func leaveScaffold() {
-        guard draft.scaffold != nil else { return }
-        draft.scaffold = nil
-        if let before = beforeScaffold {
-            draft.harness = before.harness
-            draft.model = before.model
-            draft.effort = before.effort
-            beforeScaffold = nil
-        }
-    }
-
-    /// The page mirrors a launch in flight, even one started before it opened.
-    private func refreshLaunchState() {
-        // Handed off: the composer is mid-flight into the chat.
-        guard !created else { return }
-        let launch = app.scaffoldLaunch
-        composer.isUserInteractionEnabled = launch == nil
-        composer.alpha = launch == nil ? 1 : 0.55
-        hero.text = launch?.phase.progressLabel ?? "What are we building?"
-        if launch == nil { launchSpinner.stopAnimating() } else { launchSpinner.startAnimating() }
-    }
-
-    private func launchScaffold(_ database: CrewDatabase, text: String, images: [StagedImage]) -> ComposerBar.SendResult {
-        guard app.scaffoldLaunch == nil else { return .kept }
-        // A picked model the list lacks is still the one to send (the core
-        // checks it is managed); nothing picked means the list's first.
-        guard let model = draft.model ?? draftModel?.id else {
-            showNoManagedModels()
-            return .kept
-        }
-        app.lastDraft = draft
-        view.endEditing(true)
-        let config = ChatConfig(harness: draft.harness, model: model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
-        app.launchScaffoldSession(database: database, config: config, text: text, images: images)
-        // The prompt stays in the composer until the sandbox takes it.
-        return .kept
-    }
-
-    func scaffoldLaunchFinished(chatId: String?, error: String?) {
-        refreshLaunchState()
-        guard let chatId else {
-            showLaunchFailure(error ?? "The sandbox didn't start.")
-            return
-        }
-        created = true
-        app.newSessionText = ""
-        app.newSessionImages = []
-        PushNotifications.shared.askAfterFirstSession()
-        onCreated(chatId, DraftHandoff.capture(from: self, composer: composer, text: composer.text))
-    }
-
-    private func showLaunchFailure(_ message: String) {
-        let alert = UIAlertController(title: "The sandbox didn't start", message: message, preferredStyle: .alert)
-        if app.retainedScaffoldLaunch != nil {
-            // Its outcome is still owed: the next send checks the same sandbox.
-            alert.addAction(UIAlertAction(title: "Stop Waiting", style: .destructive) { [weak self] _ in
-                self?.confirmForgetLaunch()
-            })
-        }
-        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
-        present(alert, animated: true)
-    }
-
-    private func showNoManagedModels() {
-        loadModels()
-        let alert = UIAlertController(
-            title: "No models yet",
-            message: scaffold == nil
-                ? "This computer hasn't listed its models yet. Try again in a moment."
-                : "Crew couldn't list managed models from your computer. Open Crew there and sign in, then try again.",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
-        present(alert, animated: true)
-    }
-
-    private func confirmForgetLaunch() {
-        let alert = UIAlertController(
-            title: "Stop waiting for this sandbox?",
-            message: "Your next send creates a new sandbox. If this one was created, it stays in Settings → Scaffold sandboxes.",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "Stop Waiting", style: .destructive) { [weak self] _ in
-            self?.app.forgetScaffoldLaunch()
-        })
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        present(alert, animated: true)
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if focusOnAppear { composer.becomeFirstResponder() }
     }
 
     override func viewWillLayoutSubviews() {
@@ -427,6 +286,20 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         // artwork softened behind the composer.
         wallpaper.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: min(view.bounds.height * 0.72, 760))
         wallpaper.cutout = composer.convert(composer.bounds, to: wallpaper)
+        fitHero()
+    }
+
+    /// Short on room above the composer (the keyboard up on a folded iPhone
+    /// Duo, a phone in landscape), the headline gives way whole instead of
+    /// squeezing the mark into the text: the mark goes first, then the line.
+    private func fitHero() {
+        let room = composer.frame.minY - 20 - view.safeAreaInsets.top
+        let width = max(0, view.safeAreaLayoutGuide.layoutFrame.width - 48)
+        let line = hero.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let showMark = room >= line + heroStack.spacing + mark.intrinsicContentSize.height
+        if mark.isHidden == showMark { mark.isHidden = !showMark }
+        let alpha: CGFloat = room >= line ? 1 : 0
+        if heroStack.alpha != alpha { heroStack.alpha = alpha }
     }
 
     @objc private func dismissKeyboard() {
@@ -450,10 +323,11 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     private func refreshChips() {
         var chips: [ComposerChip] = []
-        if let database = scaffold {
-            // A sandbox runs its deployment's own checkout: no project or
-            // branch to pick (the desktop hides both too).
-            chips.append(ComposerChip(id: "host", title: database.label, symbol: "server.rack"))
+        if let p = project, runsOnCloud {
+            // On its own Cloud machine, from a branch of the repository.
+            chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
+            chips.append(ComposerChip(id: "host", title: "Cloud", symbol: "cloud"))
+            chips.append(ComposerChip(id: "branch", title: draft.branch.map { "From \($0)" } ?? "Default branch", symbol: nil, icon: BranchIcon.sized()))
         } else if let p = project {
             // The project, then the host it runs on.
             chips.append(ComposerChip(id: "project", title: p.groupName, symbol: nil, icon: ProjectTile.image(name: p.groupName, colorIndex: p.colorIndex)))
@@ -512,6 +386,18 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
                 self.draft.hostId = self.draft.hostId ?? self.app.hostOptions.first(where: \.online)?.id ?? self.app.hostOptions.first?.id
                 self.loadModels()
             },
+            UIAction(title: "New Cloud Project…", image: UIImage(systemName: "cloud"), attributes: app.cloud.available ? [] : .hidden) { [weak self] _ in
+                guard let self else { return }
+                let vc = CloudRepoPickerViewController(app: self.app)
+                vc.onCreated = { [weak self] id in
+                    self?.draft.projectId = id
+                    self?.draft.hostId = nil
+                    self?.draft.branch = nil
+                    self?.draft.cloud = true
+                    self?.loadModels()
+                }
+                self.present(UINavigationController(rootViewController: vc), animated: true)
+            },
             UIAction(title: "New Project…", image: UIImage(systemName: "folder.badge.plus")) { [weak self] _ in
                 guard let self else { return }
                 let vc = NewProjectViewController(app: self.app)
@@ -541,49 +427,67 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         if p.id != draft.projectId || draft.cloud == true { draft.branch = nil }
         draft.projectId = p.id
         draft.hostId = nil
-        draft.cloud = nil
+        draft.cloud = p.isCloud ? true : nil
+        loadModels()
+    }
+
+    /// Run the picked project's session on Cloud.
+    private func pickCloud() {
+        draft.cloud = true
+        draft.branch = nil
+        draft.worktree = false
         loadModels()
     }
 
     /// With a project: its checkouts, by host (the path tells apart several
     /// on one host). Without: every host — project-less sessions run in its
-    /// home. Crew accounts also get the desktop's Scaffold destinations.
+    /// home.
     private func hostMenu() -> UIMenu {
-        let checkouts = self.checkouts
-        let onDevice = scaffold == nil
-        var items: [UIMenuElement]
+        let checkouts = self.checkouts.filter { !$0.isCloud }
         if !checkouts.isEmpty || project != nil {
-            items = checkouts.map { p in
+            var items: [UIMenuElement] = checkouts.map { p in
                 let shared = checkouts.filter { $0.device == p.device }.count > 1
-                return UIAction(title: p.deviceName, subtitle: shared ? p.path : (p.online ? "Online" : "Offline"), image: UIImage(systemName: "desktopcomputer"), state: onDevice && p.id == draft.projectId ? .on : .off) { [weak self] _ in
-                    self?.leaveScaffold()
+                return UIAction(title: p.deviceName, subtitle: shared ? p.path : (p.online ? "Online" : "Offline"), image: UIImage(systemName: "desktopcomputer"), state: p.id == draft.projectId && !runsOnCloud ? .on : .off) { [weak self] _ in
                     self?.pickCheckout(p)
                 }
             }
-        } else {
-            items = app.hostOptions.map { h in
-                UIAction(title: h.name, subtitle: h.online ? "Online" : "Offline", image: UIImage(systemName: "desktopcomputer"), state: onDevice && h.id == draft.hostId ? .on : .off) { [weak self] _ in
-                    self?.leaveScaffold()
-                    self?.draft.hostId = h.id
-                    self?.loadModels()
-                }
+            if cloudOffered {
+                let credits = app.cloud.credits.map { "\(CloudUI.credits($0)) credits left" } ?? "Its own machine"
+                items.append(UIMenu(options: .displayInline, children: [
+                    UIAction(title: "Cloud", subtitle: credits, image: UIImage(systemName: "cloud"), state: runsOnCloud ? .on : .off) { [weak self] _ in
+                        self?.pickCloud()
+                    },
+                ]))
             }
+            return UIMenu(title: "Run on", children: items)
         }
-        if app.offersScaffold {
-            // The desktop's Scaffold destinations, grouped so they fit a phone
-            // menu (the chip then reads "Scaffold (Staging DB)" as there).
-            // Selecting one provisions nothing; sending creates the sandbox.
-            let via = controllerName.map { "via \($0)" } ?? "via Crew on your computer"
-            items.append(UIMenu(title: "New Scaffold sandbox", options: .displayInline, children: CrewDatabase.all.map { database in
-                UIAction(title: database.shortLabel, subtitle: via, image: UIImage(systemName: "server.rack"), state: scaffold == database ? .on : .off) { [weak self] _ in
-                    self?.pickScaffold(database)
-                }
-            }))
-        }
-        return UIMenu(title: "Run on", children: items)
+        return UIMenu(title: "Run on", children: app.hostOptions.map { h in
+            UIAction(title: h.name, subtitle: h.online ? "Online" : "Offline", image: UIImage(systemName: "desktopcomputer"), state: h.id == draft.hostId ? .on : .off) { [weak self] _ in
+                self?.draft.hostId = h.id
+                self?.loadModels()
+            }
+        })
     }
 
     private func branchMenu() -> UIMenu {
+        if runsOnCloud, let repo = project?.githubRepo {
+            // The machine clones the repository: pick the branch it starts from.
+            return UIMenu(title: "Start from", children: [UIDeferredMenuElement { [weak self] done in
+                guard let self else { return done([]) }
+                Task { @MainActor in
+                    let branches = await self.app.cloudBranches(repo: repo)
+                    done([UIAction(title: "Default branch", state: self.draft.branch == nil ? .on : .off) { [weak self] _ in
+                        self?.draft.branch = nil
+                        self?.refreshChips()
+                    }] + branches.map { b in
+                        UIAction(title: b, state: b == self.draft.branch ? .on : .off) { [weak self] _ in
+                            self?.draft.branch = b
+                            self?.refreshChips()
+                        }
+                    })
+                }
+            }])
+        }
         return UIMenu(title: "Checkout", children: [
             UIAction(title: "New worktree", state: draft.worktree ? .on : .off) { [weak self] _ in
                 self?.draft.worktree.toggle()
@@ -615,7 +519,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             let rows = choices.map { ModelPickerRow(id: $0.id, label: $0.label, detail: $0.detail) }
             return ModelPickerTab(harness: h, label: first.harnessLabel) { rows }
         }
-        let host = scaffold.map { (name: $0.label, symbol: "server.rack") } ?? (name: app.deviceName(deviceId), symbol: "desktopcomputer")
+        let host = runsOnCloud ? (name: "Cloud", symbol: "cloud") : (name: app.deviceName(deviceId), symbol: "desktopcomputer")
         return ModelPickerViewController.sheet(tabs: tabs, harness: draft.harness, model: draft.model, host: host) { [weak self] harness, model in
             guard let self else { return }
             if harness != self.draft.harness { self.draft.effort = nil }
@@ -647,6 +551,10 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     /// False when the session couldn't be created (the prompt stays put).
     private func create(text: String, images: [StagedImage]) -> Bool {
         app.lastDraft = draft
+        if runsOnCloud {
+            createOnCloud(text: text, images: images)
+            return false
+        }
         guard let chatId = app.createSession(draft: draft, text: text, images: images) else {
             let alert = UIAlertController(title: "Couldn't start the session", message: "Choose a project or a host that can run it.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
@@ -661,6 +569,80 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         // take over in one motion.
         onCreated(chatId, DraftHandoff.capture(from: self, composer: composer, text: text))
         return true
+    }
+}
+
+extension NewSessionViewController {
+    /// Cloud: the edge mints the machine first (a moment), then the chat
+    /// takes over as for any session; the text stays put until then.
+    fileprivate func createOnCloud(text: String, images: [StagedImage]) {
+        guard !cloudStarting else { return }
+        if app.cloud.outOfCredits {
+            return CloudRoutes.showOutOfCredits(app: app, from: self, above: composer)
+        }
+        cloudStarting = true
+        composer.isUserInteractionEnabled = false
+        let hud = CloudStartingHUD()
+        hud.show(over: composer)
+        Task { @MainActor in
+            defer {
+                self.cloudStarting = false
+                self.composer.isUserInteractionEnabled = true
+                hud.removeFromSuperview()
+            }
+            do {
+                let chatId = try await self.app.createCloudSession(draft: self.draft, text: text, images: images)
+                self.markCreated()
+                PushNotifications.shared.askAfterFirstSession()
+                self.app.newSessionText = ""
+                self.app.newSessionImages = []
+                let handoff = DraftHandoff.capture(from: self, composer: self.composer, text: text)
+                self.composer.text = ""
+                self.composer.images = []
+                self.onCreatedHandler(chatId, handoff)
+            } catch where CloudRoutes.isOutOfCredits(error) {
+                CloudRoutes.showOutOfCredits(app: self.app, from: self, above: self.composer)
+            } catch {
+                let alert = UIAlertController(title: "Couldn't start on Cloud", message: CloudStore.message(error), preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self.present(alert, animated: true)
+            }
+        }
+    }
+}
+
+/// "Starting on Cloud…" above the composer while the machine is minted.
+final class CloudStartingHUD: UIView {
+    func show(over anchor: UIView) {
+        guard let host = anchor.superview else { return }
+        let glass = Glass.surface()
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.startAnimating()
+        let label = UILabel()
+        label.text = "Starting on Cloud…"
+        label.font = Fonts.ui(.sansMedium, 14)
+        label.textColor = Palette.text
+        let row = UIStackView(arrangedSubviews: [spinner, label])
+        row.spacing = 8
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        glass.contentView.addSubview(row)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+        translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(self)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: glass.contentView.topAnchor, constant: 10),
+            row.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -10),
+            row.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor, constant: 16),
+            row.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor, constant: -16),
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            centerXAnchor.constraint(equalTo: anchor.centerXAnchor),
+            bottomAnchor.constraint(equalTo: anchor.topAnchor, constant: -10),
+        ])
     }
 }
 

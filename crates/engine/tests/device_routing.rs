@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Request as WsRequest, Response as WsResponse,
 };
 
-use zeron_doc::SessionCommandPayload;
+use zeron_doc::{SessionCommandEntry, SessionCommandPayload, SessionCommandStatus};
 use zeron_engine::{
     BranchHeadContext, ChangeRequestError, CheckoutChangeRequestLookup, CheckoutChangeRequests,
     CheckoutSourceContext, EngineCore, HarnessRegistry,
@@ -50,6 +50,14 @@ struct RelayState {
 }
 
 async fn fake_device_room() -> (String, tokio::task::JoinHandle<()>) {
+    fake_device_room_recording(None).await
+}
+
+/// [`fake_device_room`], keeping every frame's bytes that passes through
+/// it in `seen` (what the edge's relay would have had in memory).
+async fn fake_device_room_recording(
+    seen: Option<Arc<Mutex<Vec<u8>>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
     let url = format!(
         "http://127.0.0.1:{}",
@@ -62,6 +70,7 @@ async fn fake_device_room() -> (String, tokio::task::JoinHandle<()>) {
                 break;
             };
             let state = state.clone();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 let mut uri = String::new();
                 let Ok(ws) = tokio_tungstenite::accept_hdr_async(
@@ -103,6 +112,9 @@ async fn fake_device_room() -> (String, tokio::task::JoinHandle<()>) {
                     let WsMessage::Binary(bytes) = message else {
                         continue;
                     };
+                    if let Some(seen) = &seen {
+                        seen.lock().expect("lock").extend_from_slice(&bytes);
+                    }
                     let Ok((header, payload)) = decode_device_frame(&bytes) else {
                         break;
                     };
@@ -154,9 +166,16 @@ impl Harness for InstantHarness {
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(vec![])
     }
+    /// (Parks nothing: enough for a warm start's routing.)
+    fn prewarms(&self) -> bool {
+        true
+    }
+    async fn prewarm(&self, _key: &str, _request: RunRequest) -> Result<(), HarnessError> {
+        Ok(())
+    }
     async fn run(
         &self,
-        request: RunRequest,
+        _request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         Ok(futures::stream::iter([
@@ -164,7 +183,7 @@ impl Harness for InstantHarness {
                 harness: self.0,
                 model: "instant-1".into(),
                 tools: vec![],
-                cwd: request.cwd,
+                cwd: "/tmp".into(),
                 session_id: "hs-1".into(),
                 assistant_message_id: "a-1".into(),
             }),
@@ -195,11 +214,7 @@ fn registry_for(harness: HarnessId) -> Arc<HarnessRegistry> {
 fn assemble(dir: &std::path::Path, device_id: &str) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
     std::fs::write(dir.join("device-id"), device_id).expect("write device id");
-    let core = EngineCore::assemble(dir, registry(), HarnessId::Mock, None).expect("engine assembles");
-    let mut auth = zeron_engine::AuthConfig::new("http://localhost:27640", dir);
-    auth.allow_dev_auth = true;
-    core.set_auth(zeron_engine::Auth::new(auth));
-    core
+    EngineCore::assemble(dir, registry(), HarnessId::Mock, None).expect("engine assembles")
 }
 
 async fn git(cwd: &std::path::Path, args: &[&str]) {
@@ -240,15 +255,15 @@ struct StaticChangeRequestLookup {
 
 /// Models a host from before the checkout change-request watch existed.
 struct LegacyChangeRequestService {
-    readiness_and_catalog_calls: AtomicUsize,
+    list_harnesses_calls: AtomicUsize,
 }
 
 #[async_trait]
 impl RpcService for LegacyChangeRequestService {
     async fn handle(&self, method: &str, _params: serde_json::Value) -> Result<RpcReply, RpcError> {
         match method {
-            methods::LOCAL_DEVICE | methods::LIST_HARNESSES => {
-                self.readiness_and_catalog_calls.fetch_add(1, Ordering::AcqRel);
+            methods::LIST_HARNESSES => {
+                self.list_harnesses_calls.fetch_add(1, Ordering::AcqRel);
                 RpcReply::value(&serde_json::json!([]))
             }
             other => Err(RpcError::UnknownMethod(other.into())),
@@ -304,6 +319,7 @@ fn change_request_lookup(root: &std::path::Path) -> Arc<StaticChangeRequestLooku
             state: ChangeRequestState::Open,
             base_ref: "main".into(),
             head_ref: "feature/status".into(),
+            signals: None,
         },
         resolves: AtomicUsize::new(0),
     })
@@ -596,7 +612,7 @@ async fn unsupported_remote_change_request_watch_keeps_the_shared_device_link() 
     let (relay_url, _relay) = fake_device_room().await;
     let dirs = tempfile::tempdir().expect("tempdir");
     let legacy = Arc::new(LegacyChangeRequestService {
-        readiness_and_catalog_calls: AtomicUsize::new(0),
+        list_harnesses_calls: AtomicUsize::new(0),
     });
     let _legacy_host = HostRelay::spawn(
         HostRelayConfig::new(
@@ -658,7 +674,7 @@ async fn unsupported_remote_change_request_watch_keeps_the_shared_device_link() 
         .expect("a capability rejection must not sever the shared link");
     assert_eq!(harnesses, serde_json::json!([]));
     assert_eq!(
-        legacy.readiness_and_catalog_calls.load(Ordering::Acquire),
+        legacy.list_harnesses_calls.load(Ordering::Acquire),
         2,
         "one readiness probe and one forwarded call prove the existing link was reused"
     );
@@ -996,10 +1012,13 @@ async fn target_device_id_routes_over_the_relay() {
             auto_approve: true,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             attachments: Vec::new(),
             worktree: None,
             resume: None,
             env: Default::default(),
+            extra_mcp: Vec::new(),
         },
         message_id: "m-a-1".into(),
     })
@@ -1876,6 +1895,276 @@ async fn remote_target_without_links_fails_clearly() {
     core.shutdown().await;
 }
 
+/// A screenshot alone, sent from another device while the host's turn runs:
+/// its bytes go up to the host through the relay, then that device's own
+/// engine writes the queue row (`QueueMessage` isn't routed, the row syncs).
+/// It used to refuse there, the files already on the host, and the app said
+/// "Your message didn't send".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_with_no_words_queued_on_another_device_reach_the_host() {
+    const CHAT: &str = "chat-files-alone";
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core_b = assemble(&dirs.path().join("b"), "device-b");
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+    for core in [&core_a, &core_b] {
+        core.workspace
+            .create_chat(CHAT, None, Some("device-b"), None, None)
+            .expect("create chat");
+        core.workspace
+            .rename_chat(CHAT, "Pre-titled")
+            .expect("avoid auto-title run");
+    }
+    let _host = core_b.start_host_relay(&relay_url);
+    let mut link_config =
+        LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core_a.rpc_service());
+
+    // The bytes, up to the host through the relay, as the app's `upload`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sent = client
+            .call(
+                methods::UPLOAD_CHUNK,
+                serde_json::json!({
+                    "uploadId": "up-1",
+                    "seq": 0,
+                    "data": BASE64.encode(b"\x89PNG\r\n\x1a\n"),
+                    "targetDeviceId": "device-b",
+                }),
+            )
+            .await;
+        match sent {
+            Ok(_) => break,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "relay never came up: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let committed = client
+        .call(
+            methods::UPLOAD_COMMIT,
+            serde_json::json!({
+                "uploadId": "up-1",
+                "fileName": "shot.png",
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("the upload lands on the host");
+    let on_host = committed["path"]
+        .as_str()
+        .expect("its path there")
+        .to_owned();
+
+    // Then the row, on this device's engine: the call that said no.
+    client
+        .call(
+            methods::QUEUE_MESSAGE,
+            serde_json::json!({
+                "chatId": CHAT,
+                "text": "",
+                "attachments": [on_host.clone()],
+                "holdForTurnEnd": true,
+            }),
+        )
+        .await
+        .expect("files with no words are queued");
+
+    // The row as it syncs to the host (no edge here: put there by hand).
+    let rows = core_a
+        .doc_host
+        .open(CHAT)
+        .expect("A chat")
+        .doc()
+        .read_queue()
+        .expect("A queue");
+    assert_eq!(rows.len(), 1, "the row survives being read back");
+    let on_b = core_b.doc_host.open(CHAT).expect("B chat");
+    on_b.doc().push_queued(&rows[0]).expect("row reaches B");
+
+    // Sent from here, or by the host's own drain, which may have it first:
+    // what counts is what the host then runs.
+    client
+        .call(
+            methods::SEND_QUEUED_MESSAGE_NOW,
+            serde_json::json!({
+                "chatId": CHAT,
+                "id": rows[0].id,
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("send-now reaches B");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let prompt = on_b
+            .doc()
+            .read_entries()
+            .expect("B transcript")
+            .into_iter()
+            .find(|e| e.role == zeron_doc::MessageRole::User)
+            .map(|e| format!("{:?}", e.parts));
+        if let Some(prompt) = prompt {
+            assert!(
+                prompt.contains("See the attached image(s)."),
+                "got: {prompt}"
+            );
+            assert!(prompt.contains(&on_host), "got: {prompt}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "B never sent it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    core_a.shutdown().await;
+    core_b.shutdown().await;
+}
+
+/// A run sent from another device (or another Windows user's engine on the
+/// same PC) names its picture by the sender's own uploads path. Its bytes
+/// went to the host too, under the same upload id: the host's agent must get
+/// the host's copy, never `C:\Users\ADMIN\…` from a chat running as another
+/// user (2026-11-07, "the AI can't read the attached images").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_from_another_device_names_the_hosts_copy_of_its_upload() {
+    const CHAT: &str = "chat-foreign-path";
+    const THEIRS: &str = r"C:\Users\ADMIN\AppData\Local\Zeron\uploads\2fbd2b3b-image.png";
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core_b = assemble(&dirs.path().join("b"), "device-b");
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+    for core in [&core_a, &core_b] {
+        core.workspace
+            .create_chat(CHAT, None, Some("device-b"), None, None)
+            .expect("create chat");
+        core.workspace
+            .rename_chat(CHAT, "Pre-titled")
+            .expect("avoid auto-title run");
+    }
+    let _host = core_b.start_host_relay(&relay_url);
+    let mut link_config =
+        LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core_a.rpc_service());
+
+    // The bytes reach the host through the relay.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sent = client
+            .call(
+                methods::UPLOAD_CHUNK,
+                serde_json::json!({
+                    "uploadId": "2fbd2b3b-9c1e",
+                    "seq": 0,
+                    "data": BASE64.encode(b"\x89PNG\r\n\x1a\n"),
+                    "targetDeviceId": "device-b",
+                }),
+            )
+            .await;
+        match sent {
+            Ok(_) => break,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "relay never came up: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    let committed = client
+        .call(
+            methods::UPLOAD_COMMIT,
+            serde_json::json!({
+                "uploadId": "2fbd2b3b-9c1e",
+                "fileName": "image.png",
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("the upload lands on the host");
+    let on_host = committed["path"]
+        .as_str()
+        .expect("its path there")
+        .to_owned();
+
+    // The run, as the sender wrote it, arrives over the relay.
+    let prompt = format!(
+        "Can u double check this?\n\nAttached images (local files — open them to view):\n- {THEIRS}"
+    );
+    let entry = SessionCommandEntry {
+        id: "cmd-foreign-1".into(),
+        payload: SessionCommandPayload::Run {
+            request: RunRequest {
+                mcp: None,
+                prompt,
+                harness: None,
+                model: None,
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                cwd: "~".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: true,
+                access: Default::default(),
+                plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
+                attachments: vec![THEIRS.into()],
+                worktree: None,
+                resume: None,
+                env: Default::default(),
+                extra_mcp: Vec::new(),
+            },
+            message_id: "m-foreign-1".into(),
+        },
+        issued_by: "device-a".into(),
+        issued_at: chrono::Utc::now().timestamp_millis(),
+        based_on: None,
+        expires_at: None,
+        status: SessionCommandStatus::Pending,
+        resolution: None,
+    };
+    core_b
+        .doc_host
+        .ingest_relayed_command(CHAT, entry)
+        .await
+        .expect("B takes the relayed run");
+
+    let on_b = core_b.doc_host.open(CHAT).expect("B chat");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let said = loop {
+        let user = on_b
+            .doc()
+            .read_entries()
+            .expect("B transcript")
+            .into_iter()
+            .find(|e| e.id == "m-foreign-1")
+            .map(|e| format!("{:?}", e.parts));
+        if let Some(said) = user {
+            break said;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "B never ran it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        said.contains(&on_host.replace('\\', "\\\\")) || said.contains(&on_host),
+        "got: {said}"
+    );
+    assert!(
+        !said.contains("ADMIN"),
+        "the sender's path reached the agent: {said}"
+    );
+    core_a.shutdown().await;
+    core_b.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_watch_and_single_consumption_route_to_the_remote_chat_host() {
     let (relay_url, _relay) = fake_device_room().await;
@@ -2088,33 +2377,64 @@ async fn workspace_entry_mutations_are_forwarded_to_the_owning_plain_folder() {
     })).await.unwrap();
     assert_eq!(deleted["status"], "applied");
     assert!(!folder.join("renamed.txt").exists());
+    // Made on the host, from the viewer.
+    let created=client.call(methods::CREATE_WORKSPACE_ENTRY,serde_json::json!({
+        "spaceId":"mutation-space","targetDeviceId":"mutation-host","operationId":"remote-create",
+        "expectedCheckoutId":page["checkoutId"],"path":"made.txt","kind":"file"
+    })).await.unwrap();
+    assert_eq!(created["status"], "applied");
+    assert_eq!(std::fs::read(folder.join("made.txt")).unwrap(), b"");
+    viewer.shutdown().await;
+    host.shutdown().await;
+}
+
+/// A new chat that will run on another device starts nothing early, there or
+/// here: a warm start on that device would outlive this app's quit (only its
+/// own engine hears that).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warm_start_for_another_device_starts_nothing() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let host = assemble(&dirs.path().join("host"), "warm-host");
+    let _host_relay = host.start_host_relay(&relay_url);
+    let viewer = assemble(&dirs.path().join("viewer"), "warm-viewer");
+    let mut config = LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    config.probe_timeout = Duration::from_secs(5);
+    viewer.set_links(LinkCache::new(config));
+    let folder = dirs.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let client = zeron_rpc::memory_client(viewer.rpc_service());
+    let chat = "3f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
+    let request = serde_json::json!({ "prompt": "", "harness": "mock", "model": "instant-1", "reasoning": null,
+        "cwd": folder.to_string_lossy(), "sandbox": "workspace-write", "resume": null });
+    let answer = client
+        .call(
+            methods::WARM_START,
+            serde_json::json!({ "chatId": chat, "targetDeviceId": "warm-host", "typed": false, "request": request }),
+        )
+        .await
+        .expect("warm start answered");
+    assert_eq!(answer["outcome"], "unsupported");
+    assert!(host.sessions.warm_chats().is_empty(), "never on the chat's device");
+    assert!(viewer.sessions.warm_chats().is_empty(), "nor on the composer's");
+    // (The same ask for this device's own chat does start.)
+    let answer = client
+        .call(
+            methods::WARM_START,
+            serde_json::json!({ "chatId": chat, "targetDeviceId": "warm-viewer", "typed": false, "request": request }),
+        )
+        .await
+        .expect("warm start answered");
+    assert_eq!(answer["outcome"], "started");
+    assert_eq!(viewer.sessions.warm_chats(), vec![chat.to_string()]);
     viewer.shutdown().await;
     host.shutdown().await;
 }
 
 /// Full MCP discovery/create/converse flow over two real engines, a shared
 /// registry and the same device relay used by the routing tests above.
-#[test]
-fn mcp_standalone_session_executes_on_the_selected_device() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .expect("MCP routing runtime");
-    // Poll the phases in separate block_on calls. A Tokio test body stack-pins
-    // the retained-history future while also polling online MCP discovery;
-    // their aggregate debug frames overflowed in Zeron::subscribe, not recursion.
-    let (dirs, b, chat, retained) = runtime.block_on(Box::pin(mcp_selected_device_online()));
-    runtime.block_on(Box::pin(assert_mcp_retained_history(&dirs, &b, &chat, &retained)));
-    runtime.block_on(b.shutdown());
-}
-
-async fn mcp_selected_device_online() -> (
-    tempfile::TempDir,
-    EngineCore,
-    zeron_proto::Chat,
-    serde_json::Value,
-) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_standalone_session_executes_on_the_selected_device() {
     use serde_json::json;
     use zeron_mcp::{Origin, Tools, Zeron};
 
@@ -2135,9 +2455,6 @@ async fn mcp_selected_device_online() -> (
         None,
     )
     .unwrap();
-    let mut auth = zeron_engine::AuthConfig::new("http://localhost:27640", &remote_dir);
-    auth.allow_dev_auth = true;
-    b.set_auth(zeron_engine::Auth::new(auth));
     let registry = zeron_sync::registry::mock_server::MockRegistryServer::start().await;
     a.workspace.connect_registry_url(&registry.url());
     b.workspace.connect_registry_url(&registry.url());
@@ -2183,7 +2500,6 @@ async fn mcp_selected_device_online() -> (
                 .call("list_harnesses", json!({"device":"device-b"}))
                 .await
                 .is_ok()
-            && a.workspace.peer_liveness("device-b") == zeron_rpc::PeerLiveness::Live
         {
             break;
         }
@@ -2237,12 +2553,6 @@ async fn mcp_selected_device_online() -> (
         b.sessions.session_status(chat_id).is_some(),
         "B actually ran the harness"
     );
-    {
-        let request = b.sessions.last_request(chat_id).expect("B dispatched the request");
-        assert_eq!(request.prompt, "execute on B");
-        assert_eq!(std::path::Path::new(&request.cwd), folder);
-    }
-    assert!(a.sessions.last_request(chat_id).is_none());
     let read = tools
         .call("read_chat", json!({"chat":chat_id}))
         .await
@@ -2256,12 +2566,6 @@ async fn mcp_selected_device_online() -> (
                 && m["text"] == "remote reply"
                 && m["deviceId"] == "device-b")
     );
-    let summary = tools
-        .call("get_chat", json!({"chat":chat_id}))
-        .await
-        .unwrap();
-    assert_eq!(summary["messageCount"], read["total"]);
-    assert_eq!(summary["lastMessage"]["deviceId"], "device-b");
     let sent = tools
         .call(
             "send_message",
@@ -2278,11 +2582,6 @@ async fn mcp_selected_device_online() -> (
         "only the new turn"
     );
     assert_eq!(sent["turn"]["replies"][0]["deviceId"], "device-b");
-    {
-        let request = b.sessions.last_request(chat_id).expect("B dispatched the second turn");
-        assert_eq!(std::path::Path::new(&request.cwd), folder);
-    }
-    assert!(a.sessions.last_request(chat_id).is_none());
     let waited = tools
         .call("wait_for_turn", json!({"chat":chat_id,"timeout_secs":2}))
         .await
@@ -2306,271 +2605,457 @@ async fn mcp_selected_device_online() -> (
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // Retain the real host's completed transcript, as session-doc sync does.
-    let retained = tools.call("read_chat", json!({"chat":chat_id})).await.unwrap();
-    a.shutdown().await;
-    drop(host);
-    relay.abort();
-    (dirs, b, chat, retained)
-}
-
-async fn assert_mcp_retained_history(
-    dirs: &tempfile::TempDir,
-    b: &EngineCore,
-    chat: &zeron_proto::Chat,
-    retained: &serde_json::Value,
-) {
-    use serde_json::json;
-    use zeron_mcp::{Origin, Tools, Zeron};
-
-    let chat_id = chat.id.as_str();
-    let snapshot = b.doc_host.open(chat_id).unwrap().doc().export_snapshot().unwrap();
-    let offline = assemble(&dirs.path().join("offline"), "device-offline");
-    offline.workspace.import_chat_row(chat).unwrap();
-    offline.doc_host.open(chat_id).unwrap().doc().doc().import(&snapshot).unwrap();
-    let mut offline_links = LinkCacheConfig::new(
-        "http://127.0.0.1:1",
-        Arc::new(StaticToken("test-user".into())),
-    );
-    offline_links.liveness = Some(Arc::new(|_| zeron_rpc::PeerLiveness::Dark));
-    offline.set_links(LinkCache::new(offline_links));
-    let offline_client = zeron_rpc::memory_client(offline.rpc_service());
-    let offline_zeron = Arc::new(Zeron::with_client(offline_client, Origin::default()));
-    let offline_tools = Tools::new(offline_zeron.clone());
-    assert_eq!(offline.workspace.peer_liveness("device-b"), zeron_rpc::PeerLiveness::Unknown);
-    let unknown = offline_tools.call("read_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(unknown["messages"], retained["messages"]);
-    let summary = offline_tools.call("get_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(summary["messageCount"], retained["total"]);
-    assert_eq!(summary["lastMessage"], retained["messages"].as_array().unwrap().last().unwrap().clone());
-
-    // A stale heartbeat is positive Dark evidence, not a read failure to hide.
-    let dark_registry = zeron_sync::registry::mock_server::MockRegistryServer::start().await;
-    let (mut presence, _) = tokio_tungstenite::connect_async(dark_registry.url()).await.unwrap();
-    presence.send(WsMessage::Text(json!({"t":"hello","device":"device-b"}).to_string())).await.unwrap();
-    presence.next().await.unwrap().unwrap();
-    presence.send(WsMessage::Text(json!({
-        "t":"presence", "at":chrono::Utc::now().timestamp_millis() - 10 * 60_000,
-    }).to_string())).await.unwrap();
-    presence.next().await.unwrap().unwrap();
-    let mut remote_device = b.workspace.watch_devices().borrow().iter()
-        .find(|device| device.id == "device-b").unwrap().clone();
-    remote_device.last_seen_at = None;
-    offline.workspace.upsert_device_row(&remote_device);
-    let mut devices = offline.workspace.watch_devices();
-    offline.workspace.connect_registry_url(&dark_registry.url());
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while offline.workspace.peer_liveness("device-b") != zeron_rpc::PeerLiveness::Dark {
-            devices.changed().await.unwrap();
-        }
-    }).await.expect("stale host presence converges");
-    let dark = offline_tools.call("read_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(dark["messages"], retained["messages"]);
-    let summary = offline_tools.call("get_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(summary["messageCount"], retained["total"]);
-    assert_eq!(summary["lastMessage"], retained["messages"].as_array().unwrap().last().unwrap().clone());
-    assert!(offline_zeron.transcript_on(chat_id, Some("device-b")).await.is_err(),
-        "an explicit offline host must not fall back to retained history");
-    offline.workspace.disconnect_edge();
-    assert_eq!(offline.workspace.peer_liveness("device-b"), zeron_rpc::PeerLiveness::Unknown);
-    let disconnected = offline_tools.call("read_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(disconnected["messages"], retained["messages"]);
-    let summary = offline_tools.call("get_chat", json!({"chat":chat_id})).await.unwrap();
-    assert_eq!(summary["messageCount"], retained["total"]);
-    assert_eq!(summary["lastMessage"], retained["messages"].as_array().unwrap().last().unwrap().clone());
-    offline.shutdown().await;
-}
-
-/// First turn completes; the second reports itself live and then holds until the
-/// host interrupts it, recording that the stop actually reached the harness.
-struct InterruptibleSecondTurn {
-    runs: Arc<AtomicUsize>,
-    blocking: Arc<AtomicUsize>,
-    interrupted: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Harness for InterruptibleSecondTurn {
-    fn id(&self) -> HarnessId {
-        HarnessId::Codex
-    }
-    fn display_name(&self) -> &str {
-        "Interruptible"
-    }
-    fn supports_steering(&self) -> bool {
-        false
-    }
-    fn steering_mode(&self) -> SteeringMode {
-        SteeringMode::TurnBoundary
-    }
-    fn reasoning_levels(&self) -> &[ReasoningLevel] {
-        &[]
-    }
-    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
-        Ok(vec![])
-    }
-    async fn run(
-        &self,
-        request: RunRequest,
-        controls: RunControls,
-    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let turn = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
-        let started = AgentEvent::SessionStarted {
-            harness: HarnessId::Codex,
-            model: "interruptible-1".into(),
-            tools: vec![],
-            cwd: request.cwd,
-            session_id: "hs-interruptible".into(),
-            assistant_message_id: format!("a-{turn}"),
-        };
-        let done = |status| AgentEvent::Done {
-            status,
-            result: None,
-            error: None,
-            session_id: Some("hs-interruptible".into()),
-        };
-        if turn == 1 {
-            return Ok(futures::stream::iter([
-                Ok(started),
-                Ok(AgentEvent::TextDelta { text: "first reply".into() }),
-                Ok(done(DoneStatus::Completed)),
-            ])
-            .boxed());
-        }
-        let (blocking, interrupted) = (self.blocking.clone(), self.interrupted.clone());
-        let held = futures::stream::once(async move {
-            blocking.fetch_add(1, Ordering::SeqCst);
-            tokio::select! {
-                _ = controls.interrupt.cancelled() => {}
-                _ = controls.turn.stop_requested() => {}
-            }
-            interrupted.fetch_add(1, Ordering::SeqCst);
-            Ok(done(DoneStatus::Interrupted))
-        });
-        Ok(futures::stream::iter([
-            Ok(started),
-            Ok(AgentEvent::TextDelta { text: "still working".into() }),
-        ])
-        .chain(held)
-        .boxed())
-    }
-}
-
-/// A controller's mirror can hold only earlier turns of a chat hosted elsewhere
-/// (session-doc sync is asynchronous). Its stop must still interrupt the host's
-/// live turn instead of being stamped against a past turn and superseded.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mcp_interrupt_stops_a_live_remote_turn_despite_a_stale_mirror() {
-    use serde_json::json;
-    use zeron_mcp::{Origin, Tools, Zeron};
-
-    let (relay_url, relay) = fake_device_room().await;
-    let dirs = tempfile::tempdir().unwrap();
-    let a = assemble(&dirs.path().join("a"), "device-a");
-    let remote_dir = dirs.path().join("b");
-    std::fs::create_dir_all(&remote_dir).unwrap();
-    std::fs::write(remote_dir.join("device-id"), "device-b").unwrap();
-    let profile = zeron_engine::EngineProfile::development(&remote_dir, "dev-org", "dev-user");
-    let (runs, blocking, interrupted) = (
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let harnesses = HarnessRegistry::new();
-    harnesses.register(Arc::new(InterruptibleSecondTurn {
-        runs: runs.clone(),
-        blocking: blocking.clone(),
-        interrupted: interrupted.clone(),
-    }));
-    let b = EngineCore::assemble_with_profile(profile, Arc::new(harnesses), HarnessId::Codex, None)
-        .unwrap();
-    let mut auth = zeron_engine::AuthConfig::new("http://localhost:27640", &remote_dir);
-    auth.allow_dev_auth = true;
-    b.set_auth(zeron_engine::Auth::new(auth));
-    let registry = zeron_sync::registry::mock_server::MockRegistryServer::start().await;
-    a.workspace.connect_registry_url(&registry.url());
-    b.workspace.connect_registry_url(&registry.url());
-    let host = b.start_host_relay(&relay_url);
-    let mut config = LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
-    config.probe_timeout = Duration::from_secs(5);
-    a.set_links(LinkCache::new(config));
-    let tools = Tools::new(Arc::new(Zeron::with_client(
-        zeron_rpc::memory_client(a.rpc_service()),
-        Origin {
-            chat_id: Some("coordinator".into()),
-            device_id: Some("device-a".into()),
-            ..Default::default()
-        },
-    )));
-    a.workspace
-        .create_chat("coordinator", None, Some("device-a"), None, None)
-        .unwrap();
-    let folder = dirs.path().join("remote-project");
-    std::fs::create_dir_all(&folder).unwrap();
-    b.workspace
-        .create_space("remote-project", "device-b", folder.to_str().unwrap(), None, false)
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let project = loop {
-        let projects = tools.call("list_projects", json!({"device":"device-b"})).await;
-        if let Ok(projects) = projects
-            && projects["projects"].as_array().unwrap().len() == 1
-            && tools.call("list_harnesses", json!({"device":"device-b"})).await.is_ok()
-            && a.workspace.peer_liveness("device-b") == zeron_rpc::PeerLiveness::Live
-        {
-            break projects["projects"][0]["id"].as_str().unwrap().to_owned();
-        }
-        assert!(tokio::time::Instant::now() < deadline, "discovery did not converge");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-
-    let created = tools
-        .call(
-            "create_chat",
-            json!({
-                "kind":"chat", "device":"device-b", "project":project, "harness":"codex",
-                "title":"Remote stop", "prompt":"first turn", "wait":true, "timeout_secs":30
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(created["turn"]["outcome"], "completed", "{created}");
-    let chat_id = created["chatId"].as_str().unwrap().to_owned();
-    // The controller's mirror has synced the first turn, as session-doc sync does.
-    let synced = b.doc_host.open(&chat_id).unwrap().doc().export_snapshot().unwrap();
-    a.doc_host.open(&chat_id).unwrap().doc().doc().import(&synced).unwrap();
-    let mirrored = a.doc_host.open(&chat_id).unwrap().doc().read_entries().unwrap().len();
-
-    tools
-        .call("send_message", json!({"chat":chat_id, "text":"second turn", "wait":false}))
-        .await
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while blocking.load(Ordering::SeqCst) == 0
-        || b.doc_host.open(&chat_id).unwrap().doc().read_entries().unwrap().len() <= mirrored + 1
-    {
-        assert!(tokio::time::Instant::now() < deadline, "second turn never went live on B");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        a.doc_host.open(&chat_id).unwrap().doc().read_entries().unwrap().len(),
-        mirrored,
-        "the controller's mirror must still lag the live turn"
-    );
-
-    tools.call("interrupt_chat", json!({"chat":chat_id})).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while interrupted.load(Ordering::SeqCst) == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the controller's stop never interrupted the host's live turn"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(runs.load(Ordering::SeqCst), 2, "only the two requested turns ran");
-
     a.shutdown().await;
     b.shutdown().await;
     drop(host);
     relay.abort();
+}
+
+/// A device answering `UpdateStatus` with one report and then staying quiet, as an
+/// engine does between checks.
+struct OneStatus(&'static str);
+
+#[async_trait]
+impl RpcService for OneStatus {
+    async fn handle(
+        &self,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> Result<zeron_rpc::RpcReply, RpcError> {
+        if method == methods::UPDATE_STATUS {
+            let item = serde_json::json!({ "currentVersion": self.0 });
+            return Ok(zeron_rpc::RpcReply::Stream(
+                futures::stream::once(async move { item })
+                    .chain(futures::stream::pending())
+                    .boxed(),
+            ));
+        }
+        zeron_rpc::RpcReply::value(&serde_json::json!({}))
+    }
+}
+
+/// Updating a device takes it away for a moment. Whoever asked for its status, on
+/// another device, goes on hearing about it on the same subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_status_follows_another_device_through_its_restart() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let host = |version: &'static str| {
+        HostRelay::spawn(
+            HostRelayConfig::new(
+                &relay_url,
+                "other-device",
+                Arc::new(StaticToken("test-user".into())),
+            ),
+            Arc::new(OneStatus(version)),
+            Arc::new(|_| true),
+        )
+    };
+    let before = host("1.0.0");
+
+    let core = assemble(&dirs.path().join("asker"), "asking-device");
+    let mut link_config =
+        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core.rpc_service());
+
+    let params = serde_json::json!({ "targetDeviceId": "other-device" });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut updates = loop {
+        match client
+            .subscribe_checked(methods::UPDATE_STATUS, params.clone())
+            .await
+        {
+            Ok(updates) => break updates,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "never reached it: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    let item = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await
+        .expect("the first report")
+        .expect("the subscription");
+    assert_eq!(item["currentVersion"], "1.0.0");
+
+    drop(before);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _after = host("2.0.0");
+
+    // The test room doesn't say a host went, as a device dying without a word
+    // doesn't: this is the follow asking again.
+    let item = tokio::time::timeout(Duration::from_secs(90), updates.recv())
+        .await
+        .expect("a report after the restart")
+        .expect("the same subscription must still be open");
+    assert_eq!(item["currentVersion"], "2.0.0");
+}
+
+/// Asking a device that isn't there says so plainly, and nothing has started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updating_a_device_that_cannot_be_reached_says_so_plainly() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core = assemble(&dirs.path().join("asker"), "asking-device");
+    let mut link_config =
+        LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(2);
+    core.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let error = client
+        .call(
+            methods::APPLY_UPDATE,
+            serde_json::json!({ "targetDeviceId": "not-here" }),
+        )
+        .await
+        .expect_err("nothing can answer");
+    assert!(error.to_string().contains("can't be reached"), "{error}");
+    assert!(error.to_string().contains("didn't start"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// DeviceStats: another device's machine stats, through its relay
+// ---------------------------------------------------------------------------
+
+/// A device on the account, as the workspace doc lists it.
+fn device_row(id: &str, version: &str, seen_hours_ago: i64) -> zeron_proto::Device {
+    zeron_proto::Device {
+        id: id.into(),
+        name: format!("{id}-name"),
+        platform: "linux".into(),
+        last_seen_at: Some(chrono::Utc::now() - chrono::Duration::hours(seen_hours_ago)),
+        created_at: None,
+        version: Some(version.into()),
+        cursor_sdk_version: None,
+        capabilities: Vec::new(),
+    }
+}
+
+/// A peer that answers the link's readiness probe, then either knows
+/// nothing of `DeviceStats` (an older Zeron) or never answers it.
+struct StatsPeer {
+    silent: bool,
+}
+
+#[async_trait]
+impl RpcService for StatsPeer {
+    async fn handle(&self, method: &str, _params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        match method {
+            methods::LIST_HARNESSES => RpcReply::value(&serde_json::json!([])),
+            methods::DEVICE_STATS if self.silent => futures::future::pending().await,
+            other => Err(RpcError::UnknownMethod(other.into())),
+        }
+    }
+}
+
+fn spawn_stats_peer(relay_url: &str, device: &str, silent: bool) -> HostRelay {
+    HostRelay::spawn(
+        HostRelayConfig::new(relay_url, device, Arc::new(StaticToken("test-user".into()))),
+        Arc::new(StatsPeer { silent }),
+        Arc::new(|_| true),
+    )
+}
+
+/// Until the peer's host has joined its room: a forwarded call that it
+/// answers (an empty harness catalog).
+async fn wait_for_link(client: &zeron_rpc::RpcClient, device: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let asked = client
+            .call(methods::LIST_HARNESSES, serde_json::json!({ "targetDeviceId": device }))
+            .await;
+        if asked.is_ok() {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{device} never joined: {asked:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn asker(dir: &std::path::Path, relay_url: &str) -> EngineCore {
+    let core = assemble(dir, "asking-device");
+    let mut link_config =
+        LinkCacheConfig::new(relay_url.to_string(), Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(2);
+    core.set_links(LinkCache::new(link_config));
+    core
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_stats_come_from_the_named_device_through_its_relay() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    let b = assemble(&dirs.path().join("b"), "device-b");
+    let _host = b.start_host_relay(&relay_url);
+    a.workspace.upsert_device_row(&device_row("device-b", env!("CARGO_PKG_VERSION"), 0));
+    let client = zeron_rpc::memory_client(a.rpc_service());
+
+    // This device's own report, without a target or with its own id.
+    let local = client.call(methods::DEVICE_STATS, serde_json::json!({})).await.unwrap();
+    assert_eq!(local["zeron"]["engineVersion"], env!("CARGO_PKG_VERSION"));
+    let own = client
+        .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "asking-device" }))
+        .await
+        .unwrap();
+    assert_eq!(own["zeron"], local["zeron"]);
+
+    // Device B's, once its host is in the room.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let remote = loop {
+        match client
+            .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "device-b" }))
+            .await
+        {
+            Ok(remote) => break remote,
+            Err(error) => {
+                assert!(tokio::time::Instant::now() < deadline, "device-b never answered: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    assert_eq!(remote["zeron"]["engineVersion"], env!("CARGO_PKG_VERSION"));
+    assert!(remote["storage"]["volumes"].is_array(), "{remote}");
+    assert!(remote["storage"]["zeronData"]["totalBytes"].as_u64().is_some_and(|t| t > 0), "{remote}");
+    // No folder of B's own makes it out, only mount points.
+    assert!(!remote.to_string().contains(&*dirs.path().to_string_lossy()), "{remote}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_stats_refuse_a_device_that_isnt_the_accounts() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    // Someone else's device may well be in a room; this account doesn't list it.
+    let _stranger = spawn_stats_peer(&relay_url, "stranger", false);
+    let client = zeron_rpc::memory_client(a.rpc_service());
+    let started = std::time::Instant::now();
+    let error = client
+        .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "stranger" }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("isn't one of this account's devices"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(1), "refused without asking");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_stats_of_an_offline_device_say_so_within_the_deadline() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    // Listed on the account, nothing in its room.
+    a.workspace.upsert_device_row(&device_row("sleeper", "0.2.139", 30));
+    let client = zeron_rpc::memory_client(a.rpc_service());
+    let started = std::time::Instant::now();
+    let error = client
+        .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "sleeper" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(started.elapsed() < Duration::from_secs(7), "took {:?}", started.elapsed());
+    assert!(error.starts_with("sleeper-name"), "{error}");
+    assert!(error.contains("offline") && error.contains("last seen") && error.contains("1 day ago"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_stats_of_an_older_zeron_say_it_is_too_old() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    a.workspace.upsert_device_row(&device_row("old-device", "0.2.100", 0));
+    let _peer = spawn_stats_peer(&relay_url, "old-device", false);
+    let client = zeron_rpc::memory_client(a.rpc_service());
+    wait_for_link(&client, "old-device").await;
+    let error = client
+        .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "old-device" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "old-device-name's Zeron (0.2.100) is too old to report stats. Update Zeron there.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_stats_of_a_device_that_never_answers_stop_at_the_deadline() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    a.workspace.upsert_device_row(&device_row("stuck", "0.2.139", 0));
+    let _peer = spawn_stats_peer(&relay_url, "stuck", true);
+    let client = zeron_rpc::memory_client(a.rpc_service());
+    wait_for_link(&client, "stuck").await;
+    let started = std::time::Instant::now();
+    let error = client
+        .call(methods::DEVICE_STATS, serde_json::json!({ "targetDeviceId": "stuck" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(4900) && took < Duration::from_secs(7), "took {took:?}");
+    assert!(error.contains("stuck-name didn't answer within 5 s") && error.contains("last seen"), "{error}");
+}
+
+
+/// An agent with a login per model provider, on another device: its
+/// accounts listed and switched there per provider, and a sign-in to one
+/// provider started there with the provider riding along. An API key is
+/// never carried there: refused here before anything is sent, refused there
+/// if a peer sends one anyway, and in no file, frame or log on either side.
+#[tokio::test]
+async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
+    use zeron_engine::{AgentAccounts, AgentAccountsConfig};
+    const KEY: &str = "sk-or-v1-REMOTEZEROTESTkey0123456789abcd";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (relay_url, _relay) = fake_device_room_recording(Some(seen.clone())).await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let jwt = |email: &str, account: &str| {
+        let claims = serde_json::json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": account, "chatgpt_plan_type": "plus" },
+            "https://api.openai.com/profile": { "email": email },
+        });
+        format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+    };
+    let chatgpt = |email: &str, account: &str| {
+        serde_json::json!({ "type": "oauth", "access": jwt(email, account),
+            "refresh": format!("refresh-{account}"), "expires": 1, "accountId": account })
+    };
+    // B: Pi with two ChatGPT logins seen (b in use) and an Anthropic key.
+    // Every agent store in a temp dir — never this machine's.
+    let accounts_b = AgentAccountsConfig::isolated(&dirs.path().join("b-agents"));
+    let pi_b = accounts_b.pi_agent_dir.join("auth.json");
+    let mut core_b = assemble(&dirs.path().join("b"), "device-b");
+    core_b.agent_accounts = AgentAccounts::new(accounts_b.clone());
+    let anthropic_key = serde_json::json!({ "type": "api_key", "key": "sk-ant-api03-keepKEEPkeep" });
+    let write_pi = |entry: serde_json::Value| {
+        std::fs::create_dir_all(pi_b.parent().unwrap()).unwrap();
+        std::fs::write(
+            &pi_b,
+            serde_json::json!({ "openai-codex": entry, "anthropic": anthropic_key }).to_string(),
+        )
+        .unwrap();
+    };
+    write_pi(chatgpt("a@example.com", "acct-a"));
+    core_b.agent_accounts.list(false).await.expect("seed a");
+    write_pi(chatgpt("b@example.com", "acct-b"));
+    let _host = core_b.start_host_relay(&relay_url);
+
+    let mut core_a = assemble(&dirs.path().join("a"), "device-a");
+    core_a.agent_accounts = AgentAccounts::new(AgentAccountsConfig::isolated(&dirs.path().join("a-agents")));
+    let mut link_config =
+        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core_a.rpc_service());
+    let remote = |extra: serde_json::Value| {
+        let mut params = serde_json::json!({ "targetDeviceId": "device-b" });
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+
+    // B's accounts, through the relay: grouped by provider, one in use each.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let listed = loop {
+        match client.call(methods::LIST_AGENT_ACCOUNTS, remote(serde_json::json!({}))).await {
+            Ok(value) => break value,
+            Err(error) => {
+                assert!(tokio::time::Instant::now() < deadline, "relay never came up: {error}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    let pi: Vec<serde_json::Value> = listed["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["harness"] == "pi")
+        .cloned()
+        .collect();
+    let in_use = |rows: &[serde_json::Value], provider: &str| -> Vec<String> {
+        rows.iter()
+            .filter(|a| a["provider"] == provider && a["active"] == true)
+            .map(|a| a["email"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(in_use(&pi, "openai-codex"), ["b@example.com"]);
+    assert_eq!(in_use(&pi, "anthropic"), ["API key ···keep"]);
+    assert!(!listed.to_string().contains("keepKEEPkeep"), "a key's secret never leaves B");
+
+    // Switch B's ChatGPT account from A: B's ChatGPT entry alone changes.
+    let a_id = pi.iter().find(|a| a["email"] == "a@example.com").unwrap()["id"].clone();
+    let switched = client
+        .call(
+            methods::ACTIVATE_AGENT_ACCOUNT,
+            remote(serde_json::json!({ "harness": "pi", "accountId": a_id })),
+        )
+        .await
+        .expect("remote switch");
+    let live: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pi_b).unwrap()).unwrap();
+    assert_eq!(live["openai-codex"]["accountId"], "acct-a");
+    assert_eq!(live["anthropic"], anthropic_key);
+    let pi: Vec<serde_json::Value> = switched["accounts"].as_array().unwrap().iter().filter(|a| a["harness"] == "pi").cloned().collect();
+    assert_eq!(in_use(&pi, "openai-codex"), ["a@example.com"]);
+    assert_eq!(in_use(&pi, "anthropic"), ["API key ···keep"]);
+
+    // A sign-in for one provider of B's agent, from A: the provider rides
+    // along to B's own handler (B answers for that provider: OpenCode has
+    // no Claude sign-in, and B says what works instead). The loopback
+    // sign-ins themselves then finish through the P2P callback tunnel, and
+    // the browser callback B replays (`relay_callback`) — covered for Pi's
+    // Claude in agent_accounts' `claude_for_pi_signs_in_…_for_another`.
+    let refused = client
+        .call(
+            methods::START_AGENT_LOGIN,
+            remote(serde_json::json!({ "harness": "opencode", "provider": "anthropic" })),
+        )
+        .await
+        .expect_err("B refuses a provider its OpenCode can't sign in to");
+    assert!(refused.to_string().contains("Anthropic API key"), "{refused}");
+
+    // An API key for B's Pi, asked of A: refused here, nothing sent.
+    let before = seen.lock().unwrap().len();
+    let refused = client
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            remote(serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY })),
+        )
+        .await
+        .expect_err("a key is never carried to another device");
+    assert!(refused.to_string().contains("device that runs the agent"), "{refused}");
+    assert!(!refused.to_string().contains(KEY));
+    assert_eq!(seen.lock().unwrap().len(), before, "nothing went to the relay");
+    // A peer that sends one through the relay anyway is refused by B.
+    let mut peer_config =
+        LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
+    peer_config.probe_timeout = Duration::from_secs(5);
+    let peer_links = LinkCache::new(peer_config);
+    let peer = peer_links.client("device-b").await.expect("peer link");
+    let refused = peer
+        .call(
+            methods::ADD_AGENT_API_KEY,
+            serde_json::json!({ "harness": "pi", "provider": "openrouter", "key": KEY }),
+        )
+        .await
+        .expect_err("B answers keys over its own IPC only");
+    assert!(refused.to_string().contains("local IPC"), "{refused}");
+    let live: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pi_b).unwrap()).unwrap();
+    assert!(live.get("openrouter").is_none());
+    // In no file on either device (their data, docs, journals, slots and
+    // the agents' stores).
+    fn holds(dir: &std::path::Path, needle: &str) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                holds(&path, needle)
+            } else {
+                std::fs::read(&path).is_ok_and(|bytes| {
+                    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+                })
+            }
+        })
+    }
+    assert!(!holds(dirs.path(), KEY), "the key is in a file");
 }

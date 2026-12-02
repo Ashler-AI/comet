@@ -7,9 +7,9 @@ use std::{
 };
 use zeron_preview::{PreviewService, Scope};
 use zeron_proto::{ORIGIN_ENV, chat_origin, terminal_origin};
-/// Every service binds the fixed proxy port, so tests in this binary must
-/// not run concurrently: one test freeing 7331 for its own proxy to reclaim
-/// would otherwise race another test's service for it.
+/// Every service binds the proxy port (7331, else one the system picks), so
+/// tests in this binary must not run concurrently: one test holding 7331 to
+/// see its proxy move elsewhere would otherwise race another test's service.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Child(std::process::Child);
 impl Drop for Child {
@@ -62,8 +62,13 @@ fn launch_from(cwd: &Path, http: bool, origin: Option<String>) -> Child {
             .unwrap(),
     )
 }
+/// How long discovery may take to list a server: a listener is probed only
+/// once it has stayed up 3 s, the scan may have slowed to every 16 s while
+/// nothing changed (a scope change doesn't wake it), and a busy machine
+/// slows every scan.
+const CONVERGE: Duration = Duration::from_secs(30);
 async fn wait(service: &PreviewService, expected_pid: Option<u32>) {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(CONVERGE, async {
         loop {
             let services = service.catalog().snapshot().services;
             if match expected_pid {
@@ -110,16 +115,22 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
         .start(Arc::new(move || projects.lock().unwrap().clone()), None)
         .await;
     wait(&service, Some(local.0.id())).await;
-    if let Some(listener) = occupied {
-        assert!(service.catalog().snapshot().error.is_some());
-        drop(listener);
+    // (7331 is taken either way: held here, or by another engine already.)
+    {
+        // Its usual port taken (another engine on this computer has it): the
+        // proxy listens on another, with nothing wrong to say, and every
+        // preview's address is built on that one.
         tokio::time::timeout(Duration::from_secs(6), async {
-            while service.catalog().snapshot().error.is_some() {
+            while service.catalog().snapshot().proxy_port == 7331 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("proxy did not retry the freed port");
+        .expect("the proxy never moved off its taken port");
+        let snapshot = service.catalog().snapshot();
+        assert_eq!(snapshot.error, None);
+        assert_ne!(snapshot.proxy_port, 7331);
+        assert!(snapshot.services[0].url(snapshot.proxy_port).ends_with(&format!(":{}", snapshot.proxy_port)));
     }
     // Several cycles pass and the user's server never joins it.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -133,11 +144,14 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
     wait(&service, Some(other.0.id())).await;
     drop(other);
     wait(&service, None).await;
+    drop(occupied);
+    // Shutdown fully releases the proxy's port (whichever it got) before a
+    // profile boots.
+    let held = service.catalog().snapshot().proxy_port;
     service.shutdown().await;
-    // Shutdown fully releases the fixed proxy port before a profile boots.
     if service.catalog().snapshot().error.is_none() {
         assert!(
-            tokio::net::TcpListener::bind("127.0.0.1:7331")
+            tokio::net::TcpListener::bind(("127.0.0.1", held))
                 .await
                 .is_ok()
         );
@@ -398,7 +412,7 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
     roots.terminals.insert(terminal.clone(), chat.clone());
     service.start(Arc::new(move || roots.clone()), None).await;
     let app = app.canonicalize().unwrap();
-    let services = tokio::time::timeout(Duration::from_secs(12), async {
+    let services = tokio::time::timeout(CONVERGE, async {
         loop {
             let services = service.catalog().snapshot().services;
             if services.len() == 4 {
@@ -408,86 +422,22 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
         }
     })
     .await
-    .expect("discovery did not find every agent server");
+    .unwrap_or_else(|_| {
+        let found: Vec<_> = service
+            .catalog()
+            .snapshot()
+            .services
+            .iter()
+            .map(|s| (s.pid, s.port, s.name.clone(), s.chat_id.clone()))
+            .collect();
+        panic!("discovery did not find every agent server: found {found:?}")
+    });
     assert!(services.iter().any(|s| s.pid == daemon));
     assert!(services.iter().any(|s| s.pid == outside.0.id()));
     assert!(services.iter().any(|s| s.pid == from_terminal.0.id()));
     for service in &services {
         assert_eq!(service.chat_id.as_deref(), Some(chat.as_str()));
         assert_eq!(PathBuf::from(&service.project_cwd), app);
-    }
-    service.shutdown().await;
-}
-
-/// Another Crew profile can share a project cwd without becoming a dev server.
-/// Run this test executable under both native binary names to exercise real OS
-/// process metadata, including an installation path containing spaces.
-#[tokio::test]
-async fn crew_control_plane_listeners_receive_no_discovery_connections() {
-    const FIXTURE: &str = "CREW_PREVIEW_CONTROL_PLANE_FIXTURE";
-    if let Some(path) = std::env::var_os(FIXTURE) {
-        let path = std::path::PathBuf::from(path);
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        std::fs::write(path.join("ready"), "ready").unwrap();
-        let _connection = socket.accept().unwrap();
-        std::fs::write(path.join("connections"), "connected").unwrap();
-        return;
-    }
-
-    let _serial = SERIAL.lock().await;
-    let chat = unique("chat");
-    let executable = std::env::current_exe().unwrap();
-    // Keep hard links on the executable's filesystem without copying the binary.
-    let temp = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
-    let app = temp.path().join("shared project");
-    std::fs::create_dir(&app).unwrap();
-    let mut controllers = Vec::new();
-    for name in ["comet", "zeron"] {
-        let fixture = app.join(name);
-        std::fs::create_dir(&fixture).unwrap();
-        let binary = fixture.join(name);
-        std::fs::hard_link(&executable, &binary).unwrap();
-        controllers.push(Child(
-            std::process::Command::new(binary)
-                .args([
-                    "--exact",
-                    "crew_control_plane_listeners_receive_no_discovery_connections",
-                ])
-                .env(FIXTURE, &fixture)
-                .env_remove(ORIGIN_ENV)
-                .current_dir(&app)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()
-                .unwrap(),
-        ));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !fixture.join("ready").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("control-plane fixture did not start");
-    }
-    let server = launch(&app, true, Some(chat.as_str()));
-    let service = PreviewService::new(
-        temp.path().join("names.json"),
-        "local".into(),
-        "Laptop".into(),
-    )
-    .unwrap();
-    let roots = scope(&[(chat.as_str(), &app)]);
-    service.start(Arc::new(move || roots.clone()), None).await;
-    wait(&service, Some(server.0.id())).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    for name in ["comet", "zeron"] {
-        assert!(
-            !app.join(name).join("connections").exists(),
-            "preview discovery connected to {name}'s control-plane listener"
-        );
-    }
-    for controller in &mut controllers {
-        assert!(controller.0.try_wait().unwrap().is_none());
     }
     service.shutdown().await;
 }

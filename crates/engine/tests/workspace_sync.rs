@@ -156,10 +156,13 @@ fn run_request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
+        extra_mcp: Vec::new(),
     }
 }
 
@@ -196,7 +199,6 @@ fn queue_run_with(
             based_on: None::<CommandBasedOn>,
             expires_at: None,
             status: SessionCommandStatus::Pending,
-            accepted_at: None,
             resolution: None,
         })
         .expect("queue command");
@@ -324,6 +326,39 @@ async fn two_engines_share_a_workspace() {
         "rename + archive on A",
     )
     .await;
+
+    // A project's picture from B (whole, LWW) shows on A; a bad one is
+    // refused and changes nothing.
+    client_b
+        .call(
+            methods::MUTATE,
+            serde_json::json!({ "op": "setSpaceIcon", "spaceId": "space-1",
+                "icon": { "emoji": "🚀", "hue": "amber" } }),
+        )
+        .await
+        .expect("set space icon");
+    wait_for(
+        || {
+            a.workspace.read_spaces().unwrap_or_default().iter().any(|s| {
+                s.id == "space-1"
+                    && s.icon.as_ref().is_some_and(|i| i.emoji.as_deref() == Some("🚀") && i.hue.as_deref() == Some("amber"))
+            })
+        },
+        "space icon on A",
+    )
+    .await;
+    assert!(
+        client_b
+            .call(
+                methods::MUTATE,
+                serde_json::json!({ "op": "setSpaceIcon", "spaceId": "space-1",
+                    "icon": { "image": "file:///etc/passwd" } }),
+            )
+            .await
+            .is_err()
+    );
+    let kept = b.workspace.read_spaces().unwrap().into_iter().find(|s| s.id == "space-1").unwrap();
+    assert_eq!(kept.icon.and_then(|i| i.emoji).as_deref(), Some("🚀"));
 
     // Device rename from B visible on A.
     client_b
@@ -686,8 +721,6 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 id: "dev-a".into(),
                 name: "old laptop".into(),
                 platform: "linux".into(),
-                devbox_provider: None,
-                devbox_id: None,
                 last_seen_at: Some(now),
                 created_at: Some(now),
                 version: Some("0.1.17".into()),
@@ -706,40 +739,48 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 checkout_id: Some("co-1".into()),
                 repository_id: None,
                 github_repo: None,
+                icon: None,
                 created_at: now,
             })
             .unwrap();
         legacy
-            .upsert_chat(&Chat { id: "chat-legacy".into(), crew: None, device_id: "dev-a".into(),
-            title: Some("Migrated chat".into()),
-            archived: false,
-            cwd: Some("/tmp/legacy".into()),
-            branch: Some("main".into()),
-            checkout_id: None,
-            source_context: None,
-            config: None,
-            last_message_preview: Some("old preview".into()),
-            last_message_at: Some(now),
-            created_at: now,
-            harness_session_id: Some("hs-9".into()),
-            harness_session_harness: None,
-            room_gen: None,
-            parent_chat_id: None,
-            harness_session_cwd: Some("/tmp/legacy".into()),
-            space_id: Some("space-legacy".into()),
-            last_seen_at: Some(now), })
+            .upsert_chat(&Chat {
+                id: "chat-legacy".into(),
+                device_id: "dev-a".into(),
+                title: Some("Migrated chat".into()),
+                archived: false,
+                cwd: Some("/tmp/legacy".into()),
+                branch: Some("main".into()),
+                checkout_id: None,
+                source_context: None,
+                config: None,
+                last_message_preview: Some("old preview".into()),
+                last_message_at: Some(now),
+                created_at: now,
+                harness_session_id: Some("hs-9".into()),
+                room_gen: None,
+                parent_chat_id: None,
+                child_kind: None,
+                harness_session_cwd: Some("/tmp/legacy".into()),
+                harness_session_harness: None,
+                space_id: Some("space-legacy".into()),
+                last_seen_at: Some(now),
+                sleep: None,
+            })
             .unwrap();
         legacy
             .upsert_session(&Session {
+                last_completed_turn: None,
                 last_turn_outcome: None,
                 terminal_activity: None,
-                last_completed_turn: None,
                 running_subagents: 0,
+                background_tasks: Vec::new(),
                 chat_id: "chat-legacy".into(),
                 device_id: "dev-a".into(),
                 status: SessionStatus::Idle,
                 started_at: Some(now),
                 updated_at: now,
+                waiting: None,
             })
             .unwrap();
         store
@@ -816,4 +857,308 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
             .is_some(),
         "legacy snapshot retained for rollback"
     );
+}
+
+#[tokio::test]
+async fn a_cloud_project_names_its_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = assemble(dir.path(), "dev-a");
+
+    // Only the logical Cloud device takes a repository at create.
+    assert!(
+        a.workspace
+            .create_cloud_space("space-x", "dev-a", "/home/user/app", None, "acme/app")
+            .is_err()
+    );
+    a.workspace
+        .create_cloud_space("space-c", "cloud-acct", "/home/user/app", None, "acme/app")
+        .expect("create Cloud project");
+    // The same repository on Cloud again is the same project.
+    a.workspace
+        .create_cloud_space(
+            "space-d",
+            "cloud-acct",
+            "/home/user/app-2",
+            None,
+            "Acme/App",
+        )
+        .expect("idempotent");
+    let spaces = a.workspace.read_spaces().expect("spaces");
+    let cloud: Vec<_> = spaces
+        .iter()
+        .filter(|s| s.device_id == "cloud-acct")
+        .collect();
+    assert_eq!(cloud.len(), 1);
+    assert_eq!(cloud[0].id, "space-c");
+    assert_eq!(cloud[0].github_repo.as_deref(), Some("acme/app"));
+    assert!(cloud[0].git_detected);
+    assert_eq!(
+        cloud[0].repository_id.as_deref(),
+        Some("github.com/acme/app")
+    );
+
+    a.shutdown().await;
+}
+
+/// A Cloud project and a full clone of the same repository are one project:
+/// the Cloud row takes the clone's commit identity, whether it was created
+/// before the clone was known (healed) or after (stamped).
+#[tokio::test]
+async fn cloud_projects_group_with_a_full_clone_of_their_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = assemble(dir.path(), "dev-a");
+    a.workspace
+        .create_cloud_space(
+            "cloud-early",
+            "cloud-acct",
+            "/home/user/app",
+            None,
+            "acme/app",
+        )
+        .expect("create Cloud project");
+    a.workspace
+        .create_space("local", "dev-a", "/src/app", None, true)
+        .expect("create local project");
+    a.workspace
+        .set_space_git("local", true, None, Some("commit:root1"), Some("Acme/App"))
+        .expect("stamp the clone");
+    let repo_of = |id: &str| {
+        a.workspace
+            .read_spaces()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.repository_id)
+    };
+
+    // Healed: the clone's identity, never the other way round.
+    assert_eq!(
+        a.workspace
+            .align_cloud_spaces("acme/app", "commit:root1")
+            .unwrap(),
+        1
+    );
+    assert_eq!(repo_of("cloud-early").as_deref(), Some("commit:root1"));
+    assert_eq!(
+        a.workspace
+            .align_cloud_spaces("acme/app", "github.com/acme/app")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        a.workspace
+            .align_cloud_spaces("acme/app", "commit:other")
+            .unwrap(),
+        0
+    );
+    assert_eq!(repo_of("cloud-early").as_deref(), Some("commit:root1"));
+
+    // Stamped: a Cloud project created once the clone is known.
+    a.workspace
+        .create_cloud_space(
+            "cloud-late",
+            "cloud-two",
+            "/home/user/app",
+            None,
+            "acme/app",
+        )
+        .expect("create on another Cloud device");
+    assert_eq!(repo_of("cloud-late").as_deref(), Some("commit:root1"));
+
+    a.shutdown().await;
+}
+
+fn git(cwd: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@test")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@test")
+        .output()
+        .expect("git spawns");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// What a project shows on `core`: its name, and its icon's emoji.
+fn project_look(core: &EngineCore, id: &str) -> Option<(String, Option<String>)> {
+    let space = core.workspace.read_spaces().ok()?.into_iter().find(|s| s.id == id)?;
+    Some((space.display_name().to_owned(), space.icon.and_then(|icon| icon.emoji)))
+}
+
+#[tokio::test]
+async fn a_repositorys_name_and_icon_are_the_same_on_every_device() {
+    let (dir_a, dir_b, dir_c) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let a = assemble(dir_a.path(), "dev-a");
+    let b = assemble(dir_b.path(), "dev-b");
+    let link = bridge(&a, &b).await;
+
+    // Real clones, stamped by each engine itself; and beside them, histories
+    // with nothing safe to match (`local:`), which stay their own.
+    let folders = tempfile::tempdir().unwrap();
+    let folder = |name: &str| folders.path().join(name);
+    std::fs::create_dir_all(folder("flint")).unwrap();
+    git(&folder("flint"), &["init", "-q", "-b", "main"]);
+    git(&folder("flint"), &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(folders.path(), &["clone", "-q", "flint", "flint-work"]);
+    git(folders.path(), &["clone", "-q", "flint", "flint-three"]);
+    for name in ["scratch", "scratch-b/scratch"] {
+        std::fs::create_dir_all(folder(name)).unwrap();
+        git(&folder(name), &["init", "-q", "-b", "main"]);
+    }
+
+    let path = |name: &str| folder(name).to_str().unwrap().to_owned();
+    a.workspace.create_space("copy-a", "dev-a", &path("flint"), None, true).unwrap();
+    b.workspace.create_space("copy-b", "dev-b", &path("flint-work"), None, true).unwrap();
+    a.workspace.create_space("scratch-a", "dev-a", &path("scratch"), None, true).unwrap();
+    b.workspace.create_space("scratch-b", "dev-b", &path("scratch-b/scratch"), None, true).unwrap();
+    let identity = |core: &EngineCore, id: &str| {
+        let spaces = core.workspace.read_spaces().unwrap_or_default();
+        spaces.into_iter().find(|s| s.id == id).and_then(|s| s.repository_id)
+    };
+    wait_for(
+        || {
+            identity(&a, "copy-a").is_some_and(|i| i.starts_with("commit:"))
+                && identity(&a, "copy-b") == identity(&a, "copy-a")
+                && identity(&b, "copy-a") == identity(&a, "copy-a")
+                && identity(&a, "scratch-a").is_some_and(|i| i.starts_with("local:"))
+                && identity(&a, "scratch-b").is_some_and(|i| i.starts_with("local:"))
+        },
+        "the engines to stamp their copies",
+    )
+    .await;
+
+    // Renamed on A, over the RPC surface every app uses; icon set on B.
+    let client_a = zeron_rpc::memory_client(a.rpc_service());
+    let client_b = zeron_rpc::memory_client(b.rpc_service());
+    client_a
+        .call(methods::MUTATE, serde_json::json!({ "op": "renameSpace", "spaceId": "copy-a", "name": "Flint" }))
+        .await
+        .expect("rename");
+    client_b
+        .call(
+            methods::MUTATE,
+            serde_json::json!({ "op": "setSpaceIcon", "spaceId": "copy-b", "icon": { "emoji": "🚀" } }),
+        )
+        .await
+        .expect("set icon");
+    client_a
+        .call(methods::MUTATE, serde_json::json!({ "op": "renameSpace", "spaceId": "scratch-a", "name": "Mine" }))
+        .await
+        .expect("rename local");
+
+    let shared = Some(("Flint".to_owned(), Some("🚀".to_owned())));
+    for core in [&a, &b] {
+        wait_for(
+            || project_look(core, "copy-a") == shared && project_look(core, "copy-b") == shared,
+            "the same look on both copies",
+        )
+        .await;
+    }
+    wait_for(|| project_look(&b, "scratch-a").is_some_and(|l| l.0 == "Mine"), "the local rename").await;
+    assert_eq!(project_look(&a, "scratch-b"), Some(("scratch".to_owned(), None)));
+
+    // A third device, added later, inherits both once it knows what it holds.
+    let c = assemble(dir_c.path(), "dev-c");
+    c.workspace.connect_registry_url(&link.url());
+    c.workspace.create_space("copy-c", "dev-c", &path("flint-three"), None, true).unwrap();
+    wait_for(|| project_look(&c, "copy-c") == shared, "the look on the newcomer").await;
+    wait_for(|| project_look(&a, "copy-c") == shared, "the newcomer on A").await;
+    assert_eq!(project_look(&a, "copy-a"), shared, "its arrival changes nobody");
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+/// Settings → Devices' Remove: another device, gone from the account on
+/// every device, its chats kept. Never this device (its engine writes the row
+/// back at boot), never one of Cloud's, never one online now (its engine is
+/// running, maybe with live chats, which would drop out from under it).
+#[tokio::test]
+async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = assemble(dir_a.path(), "dev-a");
+    let b = assemble(dir_b.path(), "dev-b");
+    let device = |id: &str, platform: &str, capabilities: Vec<String>| zeron_proto::Device {
+        id: id.into(),
+        name: format!("{id} name"),
+        platform: platform.into(),
+        last_seen_at: None,
+        created_at: None,
+        version: None,
+        cursor_sdk_version: None,
+        capabilities,
+    };
+    // An old computer that hasn't opened Zeron in a long while, with a chat
+    // of its own; and a Cloud session's machine.
+    b.workspace.upsert_device_row(&device("dev-old", "linux", Vec::new()));
+    b.workspace.upsert_device_row(&device(
+        "sess-machine",
+        "linux",
+        vec![zeron_proto::CLOUD_SESSION_CAPABILITY.into()],
+    ));
+    let link = bridge(&a, &b).await;
+    let client_b = zeron_rpc::memory_client(b.rpc_service());
+    client_b
+        .call(
+            methods::MUTATE,
+            serde_json::json!({ "op": "createChat", "chatId": "old-chat", "deviceId": "dev-old" }),
+        )
+        .await
+        .expect("a chat hosted on the old computer");
+    wait_for(
+        || {
+            let devices = a.workspace.read_devices().unwrap_or_default();
+            devices.iter().any(|d| d.id == "dev-old") && a.workspace.chat("old-chat").ok().flatten().is_some()
+        },
+        "the old computer and its chat on A",
+    )
+    .await;
+
+    let remove = |id: &str| {
+        let client = &client_b;
+        let params = serde_json::json!({ "op": "removeDevice", "deviceId": id });
+        async move { client.call(methods::MUTATE, params).await.map_err(|e| e.to_string()) }
+    };
+    // This device, and Cloud's: refused, nothing written.
+    assert!(remove("dev-b").await.unwrap_err().contains("this_device"));
+    assert!(remove("sess-machine").await.unwrap_err().contains("cloud_device"));
+    assert!(remove("cloud-acct").await.unwrap_err().contains("cloud_device"));
+    // A, beating in the room now: online, refused.
+    wait_for(
+        || b.workspace.peer_liveness("dev-a") == zeron_rpc::PeerLiveness::Live,
+        "A's presence on B",
+    )
+    .await;
+    assert!(remove("dev-a").await.unwrap_err().contains("device_online"));
+    let ids = |core: &EngineCore| -> Vec<String> {
+        let mut ids: Vec<String> = core.workspace.read_devices().unwrap_or_default().into_iter().map(|d| d.id).collect();
+        ids.sort();
+        ids
+    };
+    assert!(ids(&b).contains(&"dev-a".to_string()));
+    assert!(ids(&b).contains(&"dev-b".to_string()));
+    assert!(ids(&b).contains(&"sess-machine".to_string()));
+
+    // The old computer: gone on both, never dialed again, its chat kept.
+    remove("dev-old").await.expect("remove the old computer");
+    wait_for(|| !ids(&a).contains(&"dev-old".to_string()), "the old computer gone on A").await;
+    assert!(!ids(&b).contains(&"dev-old".to_string()));
+    for core in [&a, &b] {
+        assert_eq!(core.workspace.peer_liveness("dev-old"), zeron_rpc::PeerLiveness::Dark);
+        assert!(core.workspace.chat("old-chat").ok().flatten().is_some());
+    }
+    // Again: already gone, nothing to do.
+    remove("dev-old").await.expect("removing it again is a no-op");
+
+    drop(link);
+    a.shutdown().await;
+    b.shutdown().await;
 }

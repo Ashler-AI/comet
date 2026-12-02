@@ -11,13 +11,20 @@
 //! |----------|--------|--------|--------------------------------|-------|
 //! | Grok     | yes    | yes    | `grok login --device-auth`     | yes   |
 //! | Devin    | yes    | yes    | ACP `authenticate` (loopback)  | yes   |
-//! | OpenCode | yes    | yes    | ChatGPT loopback, Copilot code | yes   |
-//! | Pi       | yes    | yes    | ChatGPT loopback               | yes   |
+//! | OpenCode | yes    | yes²   | ChatGPT loopback, Copilot code | yes   |
+//! | Pi       | yes    | yes²   | ChatGPT loopback, Copilot code | yes   |
 //! | Hermes   | yes    | no¹    | `hermes auth add` (device code) | yes  |
 //!
 //! ¹ Hermes keeps every account in its own credential pool and rotates
 //! through it itself; zeron lists the pool and adds to it through Hermes'
 //! own CLI, but never rewrites it.
+//!
+//! ² Per model provider: these agents keep one login per provider in one
+//! store, and a run reads the entry of its model's provider. Each row
+//! carries its provider (`AgentAccount::provider`); rows sharing one form a
+//! group with at most one in use, and switching (or a new sign-in) rewrites
+//! that provider's entry alone — a ChatGPT switch never touches the Claude
+//! or Copilot login beside it.
 //!
 //! The original four providers each store exactly one live login:
 //!
@@ -88,14 +95,16 @@ use sha2::{Digest, Sha256};
 
 use zeron_proto::{
     AgentAccount, AgentAccountWarning, AgentAccountsSnapshot, AgentAuthKind, AgentLoginMode,
-    AgentLoginPoll, AgentLoginStart, AgentLoginStatus, AgentUsageWindow, HarnessId,
+    AgentLoginPoll, AgentLoginStart, AgentLoginStatus, AgentUsageWindow, CodexResetCredit,
+    CodexResetCredits, CodexResetOutcome, HarnessId,
 };
 
 use crate::repos::home_dir;
+use crate::sign_in_catalog::CatalogPublisher;
 use crate::{EngineError, new_id, now_ms};
 
-/// What a relayed sign-in callback answered: the device that caught the
-/// browser redirect returns the same status and redirect target to its browser.
+/// What a relayed sign-in callback answered ([`AgentAccounts::relay_callback`]):
+/// the device that caught the browser redirect answers the browser alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayedCallback {
@@ -104,15 +113,20 @@ pub struct RelayedCallback {
     pub location: Option<String>,
 }
 
-mod oauth;
+mod api_keys;
 mod muse;
-mod antigravity;
+mod pins;
+mod oauth;
+mod registry_login;
 #[cfg(test)]
 mod provider_tests;
+pub use muse::MuseRunEnvironment;
+pub use pins::{ChatPin, PinHook, PinRunEnvironment};
 mod stores;
 mod usage;
-
-pub use muse::MuseRunEnvironment;
+// Crew: a managed engine's sign-ins add to Crew's shared accounts, by capture.
+#[path = "crew_shared_login.rs"]
+pub(crate) mod crew;
 
 // Claude Code's public OAuth client (the one the CLI itself uses for the manual
 // "paste the code" flow — no secret involved, PKCE carries the proof).
@@ -132,8 +146,15 @@ const CLAUDE_LOOPBACK_SUCCESS_URL: &str =
 const CLAUDE_LOOPBACK_SCOPES: &str = "org:create_api_key user:profile user:inference \
      user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_RESET_CREDITS_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const CODEX_CONSUME_RESET_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 /// The Cursor dashboard's current-period usage RPC (Connect-style POST).
 const CURSOR_CURRENT_PERIOD_USAGE: &str = "aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+/// The Grok Bot ("sand") quota: its own weekly window, separate from the plan's
+/// monthly buckets.
+const CURSOR_SAND_USAGE: &str = "aiserver.v1.DashboardService/GetSandUsageStatus";
 const CURSOR_DEFAULT_BACKEND: &str = "https://api2.cursor.sh";
 
 /// Claude Code stores these next to `claudeAiOauth` in the same credential
@@ -151,6 +172,9 @@ const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
 /// than this — the page's paint-then-refresh pair and Refresh mashing must
 /// not multiply provider calls (Anthropic's usage endpoint 429s eagerly).
 const FORCED_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a Claude login swap waits for Claude Code to finish saving a
+/// refresh it has in flight (its token POST alone may take 30s).
+const CLAUDE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
 /// How long a live Claude credential read is reused (see
 /// [`AgentAccounts::read_claude_credentials_cached`]).
 const CLAUDE_CREDENTIALS_TTL: Duration = Duration::from_secs(10);
@@ -207,7 +231,8 @@ pub struct AgentAccountsConfig {
     pub pi_agent_dir: PathBuf,
     /// Hermes' `HERMES_HOME` (default `~/.hermes`) — holds `auth.json`.
     pub hermes_home: PathBuf,
-    /// XDG config root used by Muse for its account metadata.
+    /// The user's real config root (`$XDG_CONFIG_HOME` or `~/.config`): what
+    /// each zeron-kept Muse account's root mirrors (see [`muse`]).
     pub muse_config_root: PathBuf,
 }
 
@@ -225,16 +250,19 @@ impl AgentAccountsConfig {
             Some(dir) => dir.join(".claude.json"),
             None => home_dir().join(".claude.json"),
         };
+        // A Cloud device's logins are files the credential broker writes;
+        // it never has (or prompts for) a keychain.
+        let keychain = cfg!(target_os = "macos") && !crate::runner::is_cloud_platform();
         Self {
             data_dir: data_dir.to_path_buf(),
-            claude_keychain_service: cfg!(target_os = "macos")
+            claude_keychain_service: keychain
                 .then(|| claude_keychain_service(claude_dir.as_deref())),
             claude_config_dir: claude_dir.unwrap_or_else(|| home_dir().join(".claude")),
             claude_config_file,
             codex_home: env_dir("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex")),
             cursor_sdk_auth_file: home_dir().join(".cursor").join("sdk").join("auth.json"),
             antigravity_home: zeron_harness::acp::antigravity_home().ok(),
-            antigravity_keychain: cfg!(target_os = "macos")
+            antigravity_keychain: keychain
                 && std::env::var_os("AGY_ACP_FORCE_FILE_STORAGE")
                     .is_none_or(|v| !matches!(v.to_str(), Some("1" | "true"))),
             grok_home: stores::default_grok_home(),
@@ -243,7 +271,7 @@ impl AgentAccountsConfig {
             pi_agent_dir: stores::default_pi_agent_dir(),
             hermes_home: stores::default_hermes_home(),
             muse_config_root: std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|value| !value.is_empty())
+                .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".config")),
         }
@@ -414,6 +442,17 @@ impl Detected {
 
 // ── login flows ─────────────────────────────────────────────────────────────
 
+/// Where a CAPTURED sign-in goes instead of this device: the Cloud credential
+/// vault's upload ([`AgentAccounts::start_capture_login`]). Called with the
+/// provider's credential blob — Codex's `auth.json`, Claude's `claudeAiOauth`
+/// — and answers the user-facing reason on failure. `Fn`, not `FnOnce`: a
+/// mistyped paste-code may retry the same flow.
+pub type CaptureSink = Arc<
+    dyn Fn(serde_json::Value) -> futures::future::BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
 enum LoginFlow {
     Claude {
         verifier: String,
@@ -421,6 +460,9 @@ enum LoginFlow {
         /// verifier in the authorize url would defeat PKCE).
         state: String,
         started_at: Instant,
+        /// Capture-only: the redeemed tokens go here, never into a slot or
+        /// this device's live Claude store.
+        capture: Option<CaptureSink>,
     },
     /// A spawned login child polled to completion: `codex login` against a
     /// throwaway `CODEX_HOME`, the cursor shim's login mode minting into a
@@ -459,6 +501,30 @@ enum LoginFlow {
         /// sign-in needing the same port supersedes this one.
         port: Option<u16>,
     },
+    /// Unified Antigravity CLI paste-code login (`antigravity acp --login`),
+    /// waiting for the pasted OAuth code or callback URL via `complete_login`.
+    AntigravityPaste {
+        login: Arc<tokio::sync::Mutex<Option<zeron_harness::acp::AntigravityPasteLogin>>>,
+        home: PathBuf,
+        started_at: Instant,
+        capture: Option<CaptureSink>,
+        catalog: Option<CatalogPublisher>,
+    },
+    /// A sign-in whose agent isn't installed on this device yet: installed
+    /// first, then its own sign-in started (`inner`, once it has) and
+    /// followed under this login id (see
+    /// [`AgentAccounts::start_installing_login`]).
+    Installing {
+        harness: HarnessId,
+        started_at: Instant,
+        state: Arc<Mutex<TaskLoginState>>,
+        /// aborting drops the install (its process group goes with it) or
+        /// the follow-up loop.
+        handle: tokio::task::JoinHandle<()>,
+        /// The sign-in started once the agent was installed; cancelled with
+        /// this one.
+        inner: Arc<Mutex<Option<String>>>,
+    },
 }
 
 /// How a [`LoginFlow::Spawned`] child signals success.
@@ -475,9 +541,43 @@ enum SpawnedCompletion {
 struct TaskLoginState {
     url: Option<String>,
     message: Option<String>,
+    /// A device code it showed, said apart for the app to show plainly.
+    code: Option<String>,
     outcome: Option<Result<(), String>>,
     /// The device a remote login's callback is forwarded for.
     requester: Option<String>,
+}
+
+/// What a sign-in's install step asks and runs instead of the harness
+/// installer ([`AgentAccounts::override_installer`]; tests).
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SignInInstaller {
+    pub installed: Arc<dyn Fn(HarnessId) -> bool + Send + Sync>,
+    pub install: Arc<
+        dyn Fn(HarnessId) -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync,
+    >,
+}
+
+/// How often an installed agent's sign-in is followed for the login that
+/// installed it.
+const INSTALLED_SIGN_IN_POLL: Duration = Duration::from_millis(500);
+
+/// Whether `harness`'s sign-in on this device runs its own CLI, and so needs
+/// it installed first. Claude's, and the ChatGPT, Copilot and Claude
+/// sign-ins of OpenCode and Pi, are the engine's own OAuth; an agent from the
+/// ACP registry installs through its record.
+fn sign_in_runs_cli(harness: HarnessId) -> bool {
+    matches!(
+        harness,
+        HarnessId::Codex
+            | HarnessId::Cursor
+            | HarnessId::Grok
+            | HarnessId::Devin
+            | HarnessId::Hermes
+            | HarnessId::Muse
+            | HarnessId::Antigravity
+    )
 }
 
 impl LoginFlow {
@@ -485,7 +585,9 @@ impl LoginFlow {
         match self {
             LoginFlow::Claude { started_at, .. }
             | LoginFlow::Spawned { started_at, .. }
-            | LoginFlow::Task { started_at, .. } => *started_at,
+            | LoginFlow::Task { started_at, .. }
+            | LoginFlow::AntigravityPaste { started_at, .. }
+            | LoginFlow::Installing { started_at, .. } => *started_at,
         }
     }
 }
@@ -502,6 +604,8 @@ struct UsageSnapshot {
     windows: Vec<AgentUsageWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_reset_credits: Option<CodexResetCredits>,
 }
 
 /// Why a usage probe produced no windows. Drives the backoff and the reason
@@ -599,6 +703,18 @@ impl ProbeError {
     }
 }
 
+/// The kept usage, its probes that failed on a reply this build couldn't read
+/// due again at once: a start is often a new build, which may read it (a
+/// format error otherwise waits out its backoff through the update).
+fn retry_format_errors(mut entries: HashMap<String, UsageEntry>) -> HashMap<String, UsageEntry> {
+    for entry in entries.values_mut() {
+        if matches!(entry.error, Some(ProbeError::Schema)) {
+            entry.retry_at = None;
+        }
+    }
+    entries
+}
+
 /// Per-account usage state, persisted to `agent-accounts/usage-cache.json`
 /// so the first list after launch paints the last known windows instantly.
 /// All times are epoch millis (they must survive a restart).
@@ -683,12 +799,20 @@ struct ProbeEndpoints {
     claude_loopback_token: String,
     claude_profile: String,
     codex_usage: String,
+    codex_reset_credits: String,
+    codex_consume_reset: String,
     /// Grok's billing view (`/v1/billing?format=credits`).
     grok_usage: String,
     /// GitHub's REST root (`/user`, `/copilot_internal/user`).
     github_api: String,
     /// GitHub's OAuth root (`/login/device/code`, `/login/oauth/access_token`).
     github_login: String,
+    /// A Copilot session's API root (`/models`): `None` in production, where
+    /// it's read from the session token itself.
+    copilot_api: Option<String>,
+    /// Where API keys are checked: `None` in production (each provider's
+    /// own host, `api_keys::key_check`), a mock in tests.
+    api_key_check: Option<String>,
     /// OpenAI's OAuth root (`/oauth/authorize`, `/oauth/token`).
     openai_auth: String,
     /// The ChatGPT sign-in's loopback port — FIXED at 1455 by the client
@@ -696,6 +820,13 @@ struct ProbeEndpoints {
     openai_port: u16,
     /// The Nous portal (`/api/oauth/account`).
     nous_portal: String,
+    /// Google's token endpoint and `userinfo`: an Antigravity capture names
+    /// its account with them.
+    google_token: String,
+    google_userinfo: String,
+    /// Google's Code Assist API, where Antigravity's plan and limits are
+    /// read (`loadCodeAssist`, `retrieveUserQuotaSummary`).
+    antigravity_api: String,
     allow_slot_refresh: bool,
     /// Test seam: admit `http://127.0.0.1` for credential-DEFINED endpoints
     /// (Grok issuer, Devin server, …) so mock servers can stand in. Always
@@ -711,12 +842,19 @@ impl Default for ProbeEndpoints {
             claude_loopback_token: CLAUDE_LOOPBACK_TOKEN_URL.into(),
             claude_profile: CLAUDE_PROFILE_URL.into(),
             codex_usage: CODEX_USAGE_URL.into(),
+            codex_reset_credits: CODEX_RESET_CREDITS_URL.into(),
+            codex_consume_reset: CODEX_CONSUME_RESET_URL.into(),
             grok_usage: usage::GROK_USAGE_URL.into(),
             github_api: "https://api.github.com".into(),
             github_login: "https://github.com".into(),
+            copilot_api: None,
+            api_key_check: None,
             openai_auth: oauth::OPENAI_AUTH.into(),
             openai_port: oauth::OPENAI_LOOPBACK_PORT,
             nous_portal: usage::NOUS_PORTAL.into(),
+            google_token: "https://oauth2.googleapis.com/token".into(),
+            google_userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
+            antigravity_api: usage::ANTIGRAVITY_API.into(),
             allow_slot_refresh: true,
             allow_loopback_http: false,
         }
@@ -741,8 +879,6 @@ struct Inner {
     /// removal and cause the wrong live account to be signed out.
     ops: tokio::sync::Mutex<()>,
     flows: Mutex<HashMap<String, LoginFlow>>,
-    /// Managed logins retain exchanged tokens only until Agent Auth acknowledges them.
-    shared_logins: Mutex<HashMap<String, Option<Arc<Slot>>>>,
     /// `"{harness}:{accountKey}"` → usage state; mirrored to disk.
     usage: Mutex<HashMap<String, UsageEntry>>,
     /// Accounts with a usage probe in flight — overlapping forced lists (the
@@ -761,6 +897,22 @@ struct Inner {
     identities: Mutex<HashMap<String, IdentityLookup>>,
     /// Test seam: fixed CLI binaries per agent instead of PATH resolution.
     cli_overrides: Mutex<HashMap<HarnessId, PathBuf>>,
+    /// Test seam: what a sign-in's install step checks and runs instead of
+    /// the harness installer (see [`AgentAccounts::override_installer`]).
+    installer: Mutex<Option<SignInInstaller>>,
+    /// The last snapshot a list, switch or removal made, for whoever follows
+    /// them (plugins' usage and account events). Never holds a credential.
+    snapshots: tokio::sync::watch::Sender<Option<AgentAccountsSnapshot>>,
+    /// Chats pinned to an account of their own; mirrored to disk (see
+    /// [`pins`]).
+    pins: Mutex<pins::PinState>,
+    /// Asked for a chat's account at its first run (a plugin's
+    /// `run.preparing`).
+    pin_hook: Mutex<Option<PinHook>>,
+    /// Crew: the only agents whose own logins are detected, listed and
+    /// switched here (unset: every one, as upstream). See
+    /// [`AgentAccounts::scope_to`].
+    scope: std::sync::OnceLock<Vec<HarnessId>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -795,92 +947,6 @@ impl AgentAccounts {
         Self::with_endpoints(config, ProbeEndpoints::default(), Default::default())
     }
 
-    /// Explicit consent imports only the selected OAuth login. Never switches,
-    /// deletes, or exposes the local credential through an RPC response.
-    pub(crate) async fn import_local_shared(
-        &self,
-        remote: &crate::scaffold::ScaffoldClient,
-        harness: HarnessId,
-        account_id: &str,
-    ) -> Result<crate::scaffold::RemoteAgentAccount, EngineError> {
-        if !matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex) {
-            return Err(EngineError::Other("Only Claude and ChatGPT OAuth accounts can be shared".into()));
-        }
-        let _ops = self.inner.ops.lock().await;
-        *lock(&self.inner.claude_credentials) = None;
-        self.list_locked(false).await?;
-        let slot = self.read_slots(harness).into_iter()
-            .find(|slot| slot.id == account_id && slot.harness == harness)
-            .ok_or_else(|| EngineError::Other("Selected local login no longer exists".into()))?;
-        Self::import_shared_slot(remote, &slot).await
-    }
-
-    async fn import_shared_slot(
-        remote: &crate::scaffold::ScaffoldClient,
-        slot: &Slot,
-    ) -> Result<crate::scaffold::RemoteAgentAccount, EngineError> {
-        if slot.harness == HarnessId::Antigravity {
-            let credential = serde_json::from_value(slot.credentials.clone())
-                .map_err(|_| EngineError::Other("Google credential import is incomplete".into()))?;
-            let import = crate::scaffold::AgentAccountCredentialImport {
-                provider: "antigravity".into(), provider_account_id: slot.account_key.clone(),
-                email: Some(slot.profile.email.clone()), display_name: slot.profile.display_name.clone(),
-                organization: None, plan: slot.profile.plan.clone(), capabilities: vec!["gemini-*".into()], credential,
-            };
-            let account = remote.import_agent_account(&import).await.map_err(|error| EngineError::Other(error.to_string()))?;
-            if account.provider != "antigravity" || account.provider_account_id != slot.account_key {
-                return Err(EngineError::Other("Agent Auth returned a different Google account".into()));
-            }
-            return Ok(account);
-        }
-        let (provider, access, refresh, expiry, scopes) = match slot.harness {
-            HarnessId::ClaudeCode => {
-                let oauth = slot.credentials.get("claudeAiOauth")
-                    .ok_or_else(|| EngineError::Other("Selected login is not Claude OAuth".into()))?;
-                ("anthropic", str_field(oauth, "accessToken"), str_field(oauth, "refreshToken"),
-                    oauth.get("expiresAt").and_then(|value| value.as_i64())
-                        .and_then(DateTime::<Utc>::from_timestamp_millis),
-                    oauth.get("scopes").and_then(|value| value.as_array())
-                        .map(|values| values.iter().filter_map(|value| value.as_str().map(str::to_owned)).collect())
-                        .unwrap_or_default())
-            }
-            HarnessId::Codex => {
-                let tokens = slot.credentials.get("tokens")
-                    .ok_or_else(|| EngineError::Other("Selected login is not ChatGPT OAuth".into()))?;
-                let access = str_field(tokens, "access_token");
-                let expiry = access.as_deref().and_then(jwt_claims)
-                    .and_then(|claims| claims.get("exp").and_then(|value| value.as_i64()))
-                    .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0));
-                ("openai", access, str_field(tokens, "refresh_token"), expiry, Vec::new())
-            }
-            _ => return Err(EngineError::Other("Only Claude and ChatGPT OAuth accounts can be shared".into())),
-        };
-        let required = |value: Option<String>| value.filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| EngineError::Other("Selected OAuth login is incomplete".into()));
-        let import = crate::scaffold::AgentAccountCredentialImport {
-            provider: provider.into(),
-            provider_account_id: slot.account_key.clone(),
-            email: Some(slot.profile.email.clone()),
-            display_name: slot.profile.display_name.clone(),
-            organization: slot.profile.organization.clone(),
-            plan: slot.profile.plan.clone(),
-            capabilities: vec![if provider == "openai" { "gpt-*" } else { "claude-*" }.into()],
-            credential: crate::scaffold::AgentAccountOAuthCredential {
-                access_token: required(access)?,
-                refresh_token: required(refresh)?,
-                expires_at: expiry.ok_or_else(|| EngineError::Other("Selected OAuth expiry is unavailable".into()))?.to_rfc3339(),
-                scopes,
-                google: None,
-            },
-        };
-        let account = remote.import_agent_account(&import).await
-            .map_err(|error| EngineError::Other(error.to_string()))?;
-        if account.provider != provider || account.provider_account_id != slot.account_key {
-            return Err(EngineError::Other("Agent Auth returned a different account identity".into()));
-        }
-        Ok(account)
-    }
-
     /// [`Self::new`], publishing remote logins' callback ports to `routes`
     /// (the engine's P2P service, which serves them to the requester).
     pub fn with_callback_routes(
@@ -913,6 +979,7 @@ impl AgentAccounts {
                 }
             }
         }
+        let pins = pins::PinState::load(&config.root_dir().join(pins::PINS_FILE));
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -922,7 +989,7 @@ impl AgentAccounts {
         let usage = std::fs::read_to_string(config.usage_cache_file())
             .ok()
             .and_then(|raw| serde_json::from_str::<UsageCacheFile>(&raw).ok())
-            .map(|file| file.entries)
+            .map(|file| retry_format_errors(file.entries))
             .unwrap_or_default();
         Self {
             inner: Arc::new(Inner {
@@ -931,7 +998,6 @@ impl AgentAccounts {
                 endpoints,
                 ops: tokio::sync::Mutex::new(()),
                 flows: Mutex::new(HashMap::new()),
-                shared_logins: Mutex::new(HashMap::new()),
                 usage: Mutex::new(usage),
                 inflight_probes: Mutex::new(std::collections::HashSet::new()),
                 inflight_refreshes: Mutex::new(std::collections::HashSet::new()),
@@ -939,8 +1005,60 @@ impl AgentAccounts {
                 callback_routes,
                 identities: Mutex::new(HashMap::new()),
                 cli_overrides: Mutex::new(HashMap::new()),
+                installer: Mutex::new(None),
+                snapshots: tokio::sync::watch::channel(None).0,
+                pins: Mutex::new(pins),
+                pin_hook: Mutex::new(None),
+                scope: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Crew: a managed engine runs every other agent on its shared accounts,
+    /// so it never reads or saves their own logins here, only `harnesses'`.
+    /// Set once, before any list.
+    pub(crate) fn scope_to(&self, harnesses: Vec<HarnessId>) {
+        let _ = self.inner.scope.set(harnesses);
+    }
+
+    /// The agents [`Self::scope_to`] kept (`None`: unscoped, as upstream).
+    pub(crate) fn scope(&self) -> Option<&[HarnessId]> {
+        self.inner.scope.get().map(Vec::as_slice)
+    }
+
+    fn in_scope(&self, harness: HarnessId) -> bool {
+        self.inner.scope.get().is_none_or(|scope| scope.contains(&harness))
+    }
+
+    /// Each snapshot as lists, switches and removals make them (from
+    /// Settings, the composer's usage ring, a plugin): the current one at
+    /// once, then every change.
+    pub fn watch_snapshots(&self) -> tokio::sync::watch::Receiver<Option<AgentAccountsSnapshot>> {
+        self.inner.snapshots.subscribe()
+    }
+
+    fn published(
+        &self,
+        result: Result<AgentAccountsSnapshot, EngineError>,
+    ) -> Result<AgentAccountsSnapshot, EngineError> {
+        // (A live login is saved again at each list: when isn't a change.)
+        fn unstamped(s: &AgentAccountsSnapshot) -> AgentAccountsSnapshot {
+            let mut s = s.clone();
+            for a in &mut s.accounts {
+                a.saved_at = None;
+            }
+            s
+        }
+        if let Ok(snapshot) = &result {
+            self.inner.snapshots.send_if_modified(|last| {
+                let changed = last.as_ref().map(unstamped) != Some(unstamped(snapshot));
+                if changed {
+                    *last = Some(snapshot.clone());
+                }
+                changed
+            });
+        }
+        result
     }
 
     /// Test seam: run `harness`'s sign-in with the CLI at `path` instead of
@@ -948,6 +1066,38 @@ impl AgentAccounts {
     #[doc(hidden)]
     pub fn override_cli(&self, harness: HarnessId, path: impl Into<PathBuf>) {
         lock(&self.inner.cli_overrides).insert(harness, path.into());
+    }
+
+    /// Test seam: a sign-in's install step asks `installer` whether the agent
+    /// is installed and has it install it, instead of the harness installer.
+    #[doc(hidden)]
+    pub fn override_installer(&self, installer: SignInInstaller) {
+        *lock(&self.inner.installer) = Some(installer);
+    }
+
+    /// Whether `harness`'s CLI is installed here (a CLI override counts, unless
+    /// an installer override says otherwise).
+    fn agent_installed(&self, harness: HarnessId) -> bool {
+        if let Some(installer) = lock(&self.inner.installer).as_ref() {
+            return (installer.installed)(harness);
+        }
+        lock(&self.inner.cli_overrides).contains_key(&harness)
+            || zeron_harness::install::installed(harness)
+    }
+
+    /// Install `harness`'s CLI as Settings' Install does. Dropping the future
+    /// stops the installer and its process group.
+    async fn install_agent(&self, harness: HarnessId) -> Result<(), String> {
+        let seam = lock(&self.inner.installer).as_ref().map(|i| i.install.clone());
+        match seam {
+            Some(install) => install(harness).await,
+            None => zeron_harness::install::install_harness(
+                harness,
+                zeron_harness::CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| error.to_string()),
+        }
     }
 
     /// The ACP harness for `harness`'s CLI, honouring [`Self::override_cli`].
@@ -976,7 +1126,8 @@ impl AgentAccounts {
     /// backoff window or probed in the last [`FORCED_MIN_INTERVAL`].
     pub async fn list(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let _ops = self.inner.ops.lock().await;
-        self.list_locked(force_usage).await
+        let listed = self.list_locked(force_usage).await;
+        self.published(listed)
     }
 
     /// Caller holds [`Inner::ops`].
@@ -996,7 +1147,10 @@ impl AgentAccounts {
                 .insert(detected.account_key.clone());
         };
 
-        let (claude, claude_warning) = self.detect_claude().await;
+        let (claude, claude_warning) = match self.in_scope(HarnessId::ClaudeCode) {
+            true => self.detect_claude().await,
+            false => (None, None),
+        };
         if let Some(message) = claude_warning {
             warnings.push(AgentAccountWarning {
                 harness: HarnessId::ClaudeCode,
@@ -1011,12 +1165,15 @@ impl AgentAccounts {
                 unreadable.push((HarnessId::ClaudeCode, detected));
             }
         }
-        self.migrate_codex_slot_keys()?;
-        if let Some(detected) = self.detect_codex() {
+        let codex = self.in_scope(HarnessId::Codex);
+        if codex {
+            self.migrate_codex_slot_keys()?;
+        }
+        if let Some(detected) = codex.then(|| self.detect_codex()).flatten() {
             live(HarnessId::Codex, &detected);
             self.snapshot_detected(HarnessId::Codex, &detected)?;
         }
-        if let Some(detected) = self.detect_cursor() {
+        if let Some(detected) = self.in_scope(HarnessId::Cursor).then(|| self.detect_cursor()).flatten() {
             live(HarnessId::Cursor, &detected);
             self.snapshot_detected(HarnessId::Cursor, &detected)?;
             // The SDK's minted keys expire (90-day default) — an expired live
@@ -1030,9 +1187,19 @@ impl AgentAccounts {
             }
         }
         let mut detected_more: Vec<(HarnessId, Detected)> = Vec::new();
-        detected_more.extend(self.detect_grok().map(|d| (HarnessId::Grok, d)));
-        detected_more.extend(self.detect_devin().map(|d| (HarnessId::Devin, d)));
-        for harness in [HarnessId::Opencode, HarnessId::Pi] {
+        if self.in_scope(HarnessId::Grok) {
+            detected_more.extend(self.detect_grok().map(|d| (HarnessId::Grok, d)));
+        }
+        if self.in_scope(HarnessId::Devin) {
+            detected_more.extend(self.detect_devin().map(|d| (HarnessId::Devin, d)));
+        }
+        let antigravity_file = match self.in_scope(HarnessId::Antigravity) {
+            true => self.detect_antigravity_file().await,
+            false => None,
+        };
+        let antigravity_in_file = antigravity_file.is_some();
+        detected_more.extend(antigravity_file.map(|d| (HarnessId::Antigravity, d)));
+        for harness in [HarnessId::Opencode, HarnessId::Pi].into_iter().filter(|harness| self.in_scope(*harness)) {
             let (resolved, unresolved) = self.detect_keyed(harness).await;
             detected_more.extend(resolved.into_iter().map(|d| (harness, d)));
             for detected in unresolved {
@@ -1044,13 +1211,28 @@ impl AgentAccounts {
             live(*harness, detected);
             self.snapshot_detected(*harness, detected)?;
         }
-        if let Some(message) = stores::opencode_env_warning() {
+        let opencode = self.in_scope(HarnessId::Opencode);
+        if opencode && self.opencode_keeps_its_own_store() {
+            warnings.push(AgentAccountWarning {
+                harness: HarnessId::Opencode,
+                message: "This OpenCode keeps its logins in its own database: switching or adding \
+                          them here doesn't reach it yet — use `opencode auth switch` / \
+                          `opencode auth login`."
+                    .into(),
+            });
+        }
+        if let Some(message) = opencode.then(stores::opencode_env_warning).flatten() {
             warnings.push(AgentAccountWarning {
                 harness: HarnessId::Opencode,
                 message,
             });
         }
-        let antigravity = self.detect_antigravity().await;
+        // A login Zeron can't read or switch (the Keychain's, a key, Gemini
+        // Enterprise): one row of its own, when no token file is live.
+        let antigravity = match antigravity_in_file || !self.in_scope(HarnessId::Antigravity) {
+            true => None,
+            false => self.detect_antigravity().await,
+        };
 
         // Stable presentation order: provider, then slot creation order (never
         // active-first — switching must not reshuffle the cards). Hermes'
@@ -1063,19 +1245,24 @@ impl AgentAccounts {
             HarnessId::Devin,
             HarnessId::Opencode,
             HarnessId::Pi,
+            HarnessId::Antigravity,
             HarnessId::Muse,
         ]
         .into_iter()
+        .filter(|harness| self.in_scope(*harness))
         .map(|harness| (harness, self.read_slots(harness)))
         .collect();
-        let (hermes, hermes_active) = self.hermes_slots();
-        active_keys.insert(HarnessId::Hermes, hermes_active);
-        providers.push((HarnessId::Hermes, hermes));
-        if let Some(slot) = self.muse_active() {
+        // Muse: the zeron-kept account runs use (none: Muse's own login).
+        if let Some(slot) = self.in_scope(HarnessId::Muse).then(|| self.muse_active()).flatten() {
             active_keys
                 .entry(HarnessId::Muse)
                 .or_default()
                 .insert(slot.account_key);
+        }
+        if self.in_scope(HarnessId::Hermes) {
+            let (hermes, hermes_active) = self.hermes_slots();
+            active_keys.insert(HarnessId::Hermes, hermes_active);
+            providers.push((HarnessId::Hermes, hermes));
         }
         if force_usage {
             let targets: Vec<(HarnessId, &Slot, bool)> = providers
@@ -1124,6 +1311,8 @@ impl AgentAccounts {
                     usage_windows: snapshot
                         .map(|usage| usage.windows.clone())
                         .unwrap_or_default(),
+                    codex_reset_credits: snapshot
+                        .and_then(|usage| usage.codex_reset_credits.clone()),
                     usage_fetched_at: entry.and_then(|entry| entry.fetched_at),
                     usage_error: entry.and_then(|entry| {
                         usage_error_message(
@@ -1157,6 +1346,7 @@ impl AgentAccounts {
                     plan_label: u.profile.plan.clone(),
                     active: true,
                     usage_windows: Vec::new(),
+                    codex_reset_credits: None,
                     usage_fetched_at: None,
                     usage_error: None,
                     display_name: u.profile.display_name.clone(),
@@ -1168,10 +1358,25 @@ impl AgentAccounts {
                 });
             }
         }
-        // Antigravity keeps exactly one login whose token zeron never reads:
-        // one active, unswitchable row, and no usage (it has no quota view).
+        // An Antigravity login whose token zeron can't read: one active,
+        // unswitchable row. Its usage is the CLI's own report (it reads the
+        // Keychain itself), probed and backed off like a slot's.
         if let Some(login) = antigravity {
-            accounts.push(login.account());
+            let mut row = login.account();
+            if login.reports_usage() {
+                if force_usage {
+                    self.refresh_antigravity_keychain_usage().await;
+                }
+                let usage = lock(&self.inner.usage);
+                if let Some(entry) = usage.get(&usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE)) {
+                    if let Some(snapshot) = &entry.usage {
+                        row.usage_windows = snapshot.windows.clone();
+                        row.plan_label = snapshot.plan_label.clone().or(row.plan_label);
+                    }
+                    row.usage_fetched_at = entry.fetched_at;
+                }
+            }
+            accounts.push(row);
         }
         Ok(AgentAccountsSnapshot { accounts, warnings })
     }
@@ -1191,6 +1396,15 @@ impl AgentAccounts {
         harness: HarnessId,
         account_id: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
+        let activated = self.activate_unpublished(harness, account_id).await;
+        self.published(activated)
+    }
+
+    async fn activate_unpublished(
+        &self,
+        harness: HarnessId,
+        account_id: &str,
+    ) -> Result<AgentAccountsSnapshot, EngineError> {
         if harness == HarnessId::Hermes {
             return Err(EngineError::Other(
                 "Hermes picks from its own credential pool — zeron doesn't reorder it. Use \
@@ -1199,6 +1413,13 @@ impl AgentAccounts {
             ));
         }
         let _ops = self.inner.ops.lock().await;
+        // Claude: no CLI may be mid-refresh from here until the swap is
+        // written — its rotated pair would be dropped, leaving the old
+        // account's slot (snapshotted next) with a spent refresh token.
+        let _claude_lock = match harness {
+            HarnessId::ClaudeCode => Some(self.claude_refresh_lock().await?),
+            _ => None,
+        };
         // The pre-swap snapshot must hold the CURRENT tokens (the CLI may have
         // rotated its refresh token seconds ago) — never a cached read.
         *lock(&self.inner.claude_credentials) = None;
@@ -1213,19 +1434,24 @@ impl AgentAccounts {
                 )
             })?;
         match harness {
-            HarnessId::ClaudeCode => self.activate_claude(&slot).await?,
+            HarnessId::ClaudeCode => {
+                let slot = self.revive_claude_slot(slot).await?;
+                self.activate_claude(&slot).await?
+            }
             HarnessId::Codex => self.activate_codex(&slot)?,
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => {
                 self.write_grok_entry(slot.store_key.as_deref(), &slot.credentials)?
             }
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
+            // Nothing is swapped: runs are pointed at this account's root.
             HarnessId::Muse => self.set_muse_active(Some(&slot.id))?,
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = slot.store_key.as_deref().ok_or_else(|| {
                     EngineError::Other("That saved login names no provider.".into())
                 })?;
-                self.write_keyed_entry(harness, key, Some(&slot.credentials))?;
+                self.swap_keyed(harness, key, &slot).await?;
             }
             other => {
                 return Err(EngineError::Other(format!(
@@ -1235,6 +1461,97 @@ impl AgentAccounts {
         }
         *lock(&self.inner.claude_credentials) = None;
         self.list_locked(false).await
+    }
+
+    /// Point OpenCode's / Pi's entry for `key` at `slot`'s login, under the
+    /// agent's own lock (Pi's is the one it refreshes under). The login in
+    /// use is identified first and saved into its slot with the tokens it
+    /// has NOW — the agent may have refreshed it since the last list, and
+    /// Claude's and ChatGPT's refresh tokens are single-use. If it can't be
+    /// identified (its profile call rate limited), or it changes between
+    /// that and the lock, the switch is refused rather than overwrite a
+    /// login no slot holds.
+    async fn swap_keyed(&self, harness: HarnessId, key: &str, slot: &Slot) -> Result<(), EngineError> {
+        let live = match self.detect_keyed_entry(harness, key).await {
+            None => None,
+            Some(Some(detected)) => Some(detected),
+            Some(None) => {
+                return Err(EngineError::Other(
+                    "Couldn't confirm the login in use — try again in a moment.".into(),
+                ));
+            }
+        };
+        if let Some(detected) = &live
+            && detected.account_key != slot.account_key
+        {
+            self.snapshot_detected(harness, detected)?;
+        }
+        let saved = live.as_ref().and_then(|d| d.credentials.clone());
+        self.swap_keyed_entry(harness, key, &slot.credentials, &mut |old| {
+            if old.cloned() == saved {
+                Ok(())
+            } else {
+                Err(EngineError::Other(
+                    "The login in use just changed — try again in a moment.".into(),
+                ))
+            }
+        })
+    }
+
+    /// Claude Code's own refresh lock (see
+    /// [`zeron_harness::claude::refresh_lock`]), held while the live Claude
+    /// login is read and replaced.
+    async fn claude_refresh_lock(
+        &self,
+    ) -> Result<zeron_harness::claude::refresh_lock::RefreshLock, EngineError> {
+        zeron_harness::claude::refresh_lock::RefreshLock::acquire(
+            &self.inner.config.claude_config_dir,
+            CLAUDE_REFRESH_LOCK_WAIT,
+        )
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock => EngineError::Other(
+                "Claude Code is still saving a refreshed login — try again in a moment.".into(),
+            ),
+            _ => EngineError::Other(format!("Couldn't lock Claude Code's login: {err}")),
+        })
+    }
+
+    /// A saved Claude login about to become live, checked first. Its access
+    /// token expired (or never said when): refresh it here — zeron is the
+    /// only holder of a slot that isn't live — so a spent refresh token is
+    /// refused with a way out instead of installed, where the CLI's
+    /// `invalid_grant` would wipe it: the user signed out of everything.
+    /// A refresh that merely failed (offline, 5xx) still switches: the CLI
+    /// refreshes on its own once it can.
+    async fn revive_claude_slot(&self, slot: Slot) -> Result<Slot, EngineError> {
+        let fresh_for = slot
+            .credentials
+            .get("claudeAiOauth")
+            .and_then(|oauth| oauth.get("expiresAt"))
+            .and_then(|v| v.as_i64())
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms - now_ms());
+        if fresh_for.is_some_and(|ms| ms > 5 * 60_000)
+            || self
+                .live_account_key(HarnessId::ClaudeCode, None)
+                .await
+                .as_deref()
+                == Some(slot.account_key.as_str())
+        {
+            return Ok(slot);
+        }
+        match self.refresh_claude_slot(&slot).await {
+            Ok(Some(_)) => Ok(self
+                .read_slot(HarnessId::ClaudeCode, &slot.id)
+                .unwrap_or(slot)),
+            Err(ProbeError::Unauthorized { .. }) => Err(EngineError::Other(format!(
+                "The saved Claude login for {} has expired. Sign in to it again with Add \
+                 account, then switch.",
+                slot.profile.email
+            ))),
+            Ok(None) | Err(_) => Ok(slot),
+        }
     }
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
@@ -1318,6 +1635,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.detect_cursor().map(|d| d.account_key),
             HarnessId::Grok => self.detect_grok().map(|d| d.account_key),
             HarnessId::Devin => self.detect_devin().map(|d| d.account_key),
+            HarnessId::Antigravity => self.detect_antigravity_file().await.map(|d| d.account_key),
             HarnessId::Opencode | HarnessId::Pi => self
                 .detect_keyed_entry(harness, store_key?)
                 .await
@@ -1345,6 +1663,10 @@ impl AgentAccounts {
     /// is no live login at all (nothing to strand; "add" must mean "works").
     /// Any other live login stays untouched — switching remains explicit.
     async fn adopt_if_live(&self, slot: &Slot) -> Result<(), EngineError> {
+        let _claude_lock = match slot.harness {
+            HarnessId::ClaudeCode => Some(self.claude_refresh_lock().await?),
+            _ => None,
+        };
         let store_key = slot.store_key.as_deref();
         let live = self.live_account_key(slot.harness, store_key).await;
         let usable = match slot.harness {
@@ -1360,6 +1682,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => self.write_grok_entry(store_key, &slot.credentials)?,
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
             HarnessId::Opencode | HarnessId::Pi => {
                 if let Some(key) = store_key {
                     self.write_keyed_entry(slot.harness, key, Some(&slot.credentials))?;
@@ -1386,6 +1709,7 @@ impl AgentAccounts {
         }
         match harness {
             HarnessId::ClaudeCode => {
+                let _claude_lock = self.claude_refresh_lock().await?;
                 let (live, warning) = self.read_claude_credentials().await;
                 if self.live_account_key(harness, None).await.as_deref()
                     != Some(expected_account_key)
@@ -1430,6 +1754,13 @@ impl AgentAccounts {
                 self.remove_grok_entry(&map_key)?;
             }
             HarnessId::Devin => remove_if_exists(&self.inner.config.devin_credentials_file)?,
+            // Its token file: a login it keeps elsewhere (the Keychain) runs
+            // again, as before a sign-in through Zeron.
+            HarnessId::Antigravity => {
+                let home = self.antigravity_home()?;
+                remove_if_exists(&zeron_harness::acp::antigravity_oauth_token_file(home))?;
+                remove_if_exists(&zeron_harness::acp::antigravity_token_file(home))?;
+            }
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = store_key
                     .ok_or_else(|| EngineError::Other("That login names no provider.".into()))?;
@@ -1447,6 +1778,15 @@ impl AgentAccounts {
     // ── forget ──────────────────────────────────────────────────────────────
 
     pub async fn forget(
+        &self,
+        harness: HarnessId,
+        account_id: &str,
+    ) -> Result<AgentAccountsSnapshot, EngineError> {
+        let forgotten = self.forget_unpublished(harness, account_id).await;
+        self.published(forgotten)
+    }
+
+    async fn forget_unpublished(
         &self,
         harness: HarnessId,
         account_id: &str,
@@ -1471,6 +1811,7 @@ impl AgentAccounts {
         }
         let _ops = self.inner.ops.lock().await;
         if harness == HarnessId::Muse {
+            // Its own root, not a live store: signed out and deleted alone.
             self.forget_muse(account_id).await?;
             return self.list_locked(false).await;
         }
@@ -1512,78 +1853,6 @@ impl AgentAccounts {
 
     // ── add-account OAuth flows ─────────────────────────────────────────────
 
-    pub(crate) async fn start_shared_login(&self, harness: HarnessId) -> Result<AgentLoginStart, EngineError> {
-        let _ops = self.inner.ops.lock().await;
-        self.sweep_flows();
-        let start = match harness {
-            HarnessId::ClaudeCode => self.start_claude_paste_login(),
-            HarnessId::Codex => self.start_codex_login(None).await?,
-            HarnessId::Antigravity => self.start_shared_antigravity_login()?,
-            _ => return Err(EngineError::Other("Only Claude and ChatGPT OAuth accounts can be shared".into())),
-        };
-        lock(&self.inner.shared_logins).insert(start.login_id.clone(), None);
-        Ok(start)
-    }
-
-    pub(crate) async fn complete_shared_login(
-        &self,
-        remote: &crate::scaffold::ScaffoldClient,
-        login_id: &str,
-        code: &str,
-    ) -> Result<(), EngineError> {
-        // Serialize exchange/import/cancel so a one-use code is never redeemed twice.
-        let _ops = self.inner.ops.lock().await;
-        self.sweep_flows();
-        let cached = lock(&self.inner.shared_logins).get(login_id).cloned()
-            .ok_or_else(|| EngineError::Other("Shared sign-in expired — start again.".into()))?;
-        if cached.is_none() {
-            let slot = self.exchange_claude_login(login_id, code).await?;
-            let mut logins = lock(&self.inner.shared_logins);
-            let pending = logins.get_mut(login_id)
-                .ok_or_else(|| EngineError::Other("Shared sign-in was cancelled.".into()))?;
-            *pending = Some(Arc::new(slot));
-        }
-        self.finish_shared_login(remote, login_id).await
-    }
-
-    async fn finish_shared_login(
-        &self,
-        remote: &crate::scaffold::ScaffoldClient,
-        login_id: &str,
-    ) -> Result<(), EngineError> {
-        let slot = lock(&self.inner.shared_logins).get(login_id).and_then(Clone::clone)
-            .ok_or_else(|| EngineError::Other("Shared sign-in has no exchanged credential.".into()))?;
-        Self::import_shared_slot(remote, &slot).await?;
-        self.cancel_login(login_id);
-        Ok(())
-    }
-
-    pub(crate) async fn poll_shared_login(
-        &self,
-        remote: &crate::scaffold::ScaffoldClient,
-        login_id: &str,
-    ) -> Result<AgentLoginPoll, EngineError> {
-        let _ops = self.inner.ops.lock().await;
-        self.poll_login_with_sink(login_id, Some(remote)).await
-    }
-
-    pub(crate) async fn cancel_shared_login(&self, login_id: &str) {
-        let _ops = self.inner.ops.lock().await;
-        let shared = lock(&self.inner.shared_logins).contains_key(login_id);
-        if shared { self.cancel_login(login_id); }
-    }
-
-    async fn poll_shared_import(&self, remote: &crate::scaffold::ScaffoldClient, login_id: &str) -> AgentLoginPoll {
-        match self.finish_shared_login(remote, login_id).await {
-            Ok(()) => AgentLoginPoll { status: AgentLoginStatus::Done, message: None, url: None, callback_port: None },
-            // Keep the tokens and retry on the next poll, never redeem the code again.
-            Err(error) => AgentLoginPoll { status: AgentLoginStatus::Pending,
-                message: Some(format!("Agent Auth has not acknowledged the account: {}. Retrying; cancel to discard this sign-in.",
-                    zeron_harness::redact::redact_output(&error.to_string()))),
-                url: None, callback_port: None },
-        }
-    }
-
     pub async fn start_login(&self, harness: HarnessId) -> Result<AgentLoginStart, EngineError> {
         self.start_login_for(harness, None).await
     }
@@ -1601,8 +1870,12 @@ impl AgentAccounts {
 
     /// [`Self::start_login_for`] for one model provider of an agent that
     /// keeps a login per provider (`provider`: OpenCode's `openai` /
-    /// `github-copilot`, Pi's `openai-codex`, Hermes' `openai-codex` /
-    /// `nous`); `None` picks the agent's default.
+    /// `github-copilot`, Pi's `openai-codex` / `github-copilot`, Hermes'
+    /// `openai-codex` / `nous` / `xai-oauth` —
+    /// `zeron_proto::providers::login_options`); `None` picks the agent's
+    /// default. The new login joins its provider's group only: it takes
+    /// over that provider's live login when there is none (or it re-signs
+    /// that one in), and never touches another provider's.
     pub async fn start_login_with(
         &self,
         harness: HarnessId,
@@ -1610,6 +1883,34 @@ impl AgentAccounts {
         requester: Option<&str>,
     ) -> Result<AgentLoginStart, EngineError> {
         self.sweep_flows();
+        // A new start supersedes an install still under way for this agent.
+        self.reap_installing_flows(harness);
+        if sign_in_runs_cli(harness) && !self.agent_installed(harness) {
+            if harness == HarnessId::Antigravity {
+                if let Err(error) = self.install_agent(harness).await {
+                    tracing::warn!(?harness, %error, "installing Antigravity for sign-in failed");
+                    return Err(EngineError::Other(format!(
+                        "Couldn't install Antigravity on this computer ({error}) — install it first, \
+                         then sign in again."
+                    )));
+                }
+            } else {
+                return Ok(self.start_installing_login(harness, provider, requester));
+            }
+        }
+        self.start_installed_login(harness, provider, requester)
+            .await
+    }
+
+    /// `harness`'s sign-in, its CLI (when it runs one) installed: the
+    /// sign-in flow of each agent, and the callback route a remote login's
+    /// browser lands through.
+    async fn start_installed_login(
+        &self,
+        harness: HarnessId,
+        provider: Option<&str>,
+        requester: Option<&str>,
+    ) -> Result<AgentLoginStart, EngineError> {
         let provider = provider.filter(|p| !p.is_empty());
         let mut start = match harness {
             HarnessId::ClaudeCode => {
@@ -1620,9 +1921,12 @@ impl AgentAccounts {
             }
             HarnessId::Codex => self.start_codex_login(requester).await?,
             HarnessId::Cursor => self.start_cursor_login().await?,
-            HarnessId::Antigravity => self.start_antigravity_login(requester),
+            HarnessId::Antigravity => self.start_antigravity_login(requester).await?,
             HarnessId::Grok => self.start_grok_login(requester).await?,
             HarnessId::Devin => self.start_devin_login(requester)?,
+            // Every agent from the ACP registry: its own sign-in, `provider`
+            // naming one of the methods it offers.
+            HarnessId::Registry(agent) => self.start_registry_login(agent, provider, requester)?,
             HarnessId::Muse => self.start_muse_login().await?,
             HarnessId::Opencode => match provider.unwrap_or("openai") {
                 "openai" => {
@@ -1637,6 +1941,8 @@ impl AgentAccounts {
                     self.start_openai_login(HarnessId::Pi, "openai-codex")
                         .await?
                 }
+                "github-copilot" => self.start_copilot_login(HarnessId::Pi).await?,
+                "anthropic" => self.start_pi_claude_login().await?,
                 other => return Err(stores::unsupported_login(harness, other)),
             },
             HarnessId::Hermes => {
@@ -1667,17 +1973,23 @@ impl AgentAccounts {
     /// `localhost:<port>/callback` we serve, finishing when the browser lands
     /// there. Pasting the code is the fallback when no port can be bound.
     async fn start_claude_login(&self) -> AgentLoginStart {
+        self.start_claude_login_with(None).await
+    }
+
+    /// [`Self::start_claude_login`]; with `capture`, the redeemed tokens go
+    /// there instead of a slot / the live login.
+    async fn start_claude_login_with(&self, capture: Option<CaptureSink>) -> AgentLoginStart {
         match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await {
             Ok(listener) => match listener.local_addr() {
-                Ok(address) => self.start_claude_loopback_login(listener, address.port()),
+                Ok(address) => self.start_claude_loopback_login(listener, address.port(), capture),
                 Err(error) => {
                     tracing::warn!(%error, "Claude login callback has no port; pasting the code instead");
-                    self.start_claude_paste_login()
+                    self.start_claude_paste_login_with(capture)
                 }
             },
             Err(error) => {
                 tracing::warn!(%error, "no loopback port for the Claude login; pasting the code instead");
-                self.start_claude_paste_login()
+                self.start_claude_paste_login_with(capture)
             }
         }
     }
@@ -1686,6 +1998,7 @@ impl AgentAccounts {
         &self,
         listener: tokio::net::TcpListener,
         port: u16,
+        capture: Option<CaptureSink>,
     ) -> AgentLoginStart {
         let login_id = new_id();
         let (verifier, challenge) = pkce_pair();
@@ -1708,7 +2021,13 @@ impl AgentAccounts {
         let outcome_state = task_state.clone();
         let handle = tokio::spawn(async move {
             let outcome = this
-                .finish_claude_loopback_login(listener, &state, &verifier, &redirect)
+                .finish_claude_loopback_login(
+                    listener,
+                    &state,
+                    &verifier,
+                    &redirect,
+                    capture.as_ref(),
+                )
                 .await;
             lock(&outcome_state).outcome = Some(outcome.map_err(|e| e.to_string()));
         });
@@ -1739,24 +2058,24 @@ impl AgentAccounts {
         state: &str,
         verifier: &str,
         redirect: &str,
+        capture: Option<&CaptureSink>,
     ) -> Result<(), EngineError> {
         use tokio::io::AsyncWriteExt as _;
         let (callback, mut browser) = await_claude_callback(&listener, state).await;
         drop(listener);
         let result = match callback {
-            Ok(code) => async {
-                let slot = self.redeem_claude_code(
+            Ok(code) => {
+                self.redeem_claude_code(
                     &self.inner.endpoints.claude_loopback_token,
                     &code,
                     state,
                     verifier,
                     redirect,
                     CLAUDE_LOOPBACK_SCOPES,
-                ).await?;
-                let _ops = self.inner.ops.lock().await;
-                self.write_slot(&slot)?;
-                self.adopt_if_live(&slot).await
-            }.await,
+                    capture,
+                )
+                .await
+            }
             Err(message) => Err(EngineError::Other(message)),
         };
         let response = match &result {
@@ -1770,7 +2089,7 @@ impl AgentAccounts {
                 &[("Content-Type", "text/html; charset=utf-8")],
                 &format!(
                     "<!doctype html><title>Sign-in failed</title><p>{}</p>\
-                     <p>Go back to Crew to try again.</p>",
+                     <p>Return to Zeron to try again.</p>",
                     html_escape(&zeron_harness::redact::redact_output(&error.to_string()))
                 ),
             ),
@@ -1782,7 +2101,12 @@ impl AgentAccounts {
 
     /// The paste-code fallback: Anthropic's manual redirect shows the code
     /// for the user to paste back ([`Self::complete_login`]).
+    #[cfg(test)]
     fn start_claude_paste_login(&self) -> AgentLoginStart {
+        self.start_claude_paste_login_with(None)
+    }
+
+    fn start_claude_paste_login_with(&self, capture: Option<CaptureSink>) -> AgentLoginStart {
         let login_id = new_id();
         let (verifier, challenge) = pkce_pair();
         let state = random_url_token();
@@ -1799,6 +2123,7 @@ impl AgentAccounts {
                 verifier,
                 state,
                 started_at: Instant::now(),
+                capture,
             },
         );
         AgentLoginStart {
@@ -1806,6 +2131,110 @@ impl AgentAccounts {
             url,
             mode: AgentLoginMode::PasteCode,
             callback_port: None,
+        }
+    }
+
+    /// `harness`'s sign-in when its CLI isn't installed on this device: the
+    /// agent installs first (the poll says so, as Cloud's Antigravity
+    /// sign-in does), then its own sign-in starts and is followed under this
+    /// login id — its page, code, words and outcome — so the app sees one
+    /// sign-in, its page arriving with a poll. Cancelling it cancels both.
+    fn start_installing_login(
+        &self,
+        harness: HarnessId,
+        provider: Option<&str>,
+        requester: Option<&str>,
+    ) -> AgentLoginStart {
+        let login_id = new_id();
+        let name = zeron_proto::providers::provider_name(harness);
+        let state = Arc::new(Mutex::new(TaskLoginState {
+            message: Some(format!("Installing {name} on this computer…")),
+            requester: requester.map(str::to_string),
+            ..Default::default()
+        }));
+        let inner: Arc<Mutex<Option<String>>> = Arc::default();
+        let (provider, requester) = (provider.map(str::to_string), requester.map(str::to_string));
+        let (this, task_state, task_inner) = (self.clone(), state.clone(), inner.clone());
+        let handle = tokio::spawn(async move {
+            let outcome = async {
+                if let Err(error) = this.install_agent(harness).await {
+                    tracing::warn!(?harness, %error, "installing an agent for its sign-in failed");
+                    return Err(format!(
+                        "Couldn't install {name} on this computer ({error}) — install it first, \
+                         then sign in again."
+                    ));
+                }
+                lock(&task_state).message = None;
+                let start = this
+                    .start_installed_login(harness, provider.as_deref(), requester.as_deref())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                *lock(&task_inner) = Some(start.login_id.clone());
+                if !start.url.is_empty() {
+                    lock(&task_state).url = Some(start.url);
+                }
+                loop {
+                    let poll = this
+                        .poll_login(&start.login_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let finished = {
+                        let mut followed = lock(&task_state);
+                        if poll.url.is_some() {
+                            followed.url = poll.url;
+                        }
+                        followed.code = poll.code;
+                        match poll.status {
+                            AgentLoginStatus::Pending => {
+                                followed.message = poll.message;
+                                None
+                            }
+                            AgentLoginStatus::Done => Some(Ok(())),
+                            AgentLoginStatus::Error => Some(Err(poll
+                                .message
+                                .unwrap_or_else(|| format!("The {name} sign-in failed.")))),
+                        }
+                    };
+                    if let Some(finished) = finished {
+                        return finished;
+                    }
+                    tokio::time::sleep(INSTALLED_SIGN_IN_POLL).await;
+                }
+            }
+            .await;
+            // (Finished: nothing left to cancel with it.)
+            *lock(&task_inner) = None;
+            lock(&task_state).outcome = Some(outcome);
+        });
+        lock(&self.inner.flows).insert(
+            login_id.clone(),
+            LoginFlow::Installing {
+                harness,
+                started_at: Instant::now(),
+                state,
+                handle,
+                inner,
+            },
+        );
+        AgentLoginStart {
+            login_id,
+            url: String::new(),
+            mode: AgentLoginMode::Browser,
+            callback_port: None,
+        }
+    }
+
+    /// Cancel any install-then-sign-in still under way for `harness`.
+    fn reap_installing_flows(&self, harness: HarnessId) {
+        let stale: Vec<String> = lock(&self.inner.flows)
+            .iter()
+            .filter(|(_, f)| {
+                matches!(f, LoginFlow::Installing { harness: h, .. } if *h == harness)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.cancel_login(&id);
         }
     }
 
@@ -1821,7 +2250,8 @@ impl AgentAccounts {
                     f,
                     LoginFlow::Spawned { harness: h, .. } | LoginFlow::Task { harness: h, .. }
                         if *h == harness
-                )
+                ) || (harness == HarnessId::Antigravity
+                    && matches!(f, LoginFlow::AntigravityPaste { .. }))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1869,7 +2299,7 @@ impl AgentAccounts {
             .stdin(zeron_harness::process::Stdio::null())
             .stdout(zeron_harness::process::Stdio::piped())
             .stderr(zeron_harness::process::Stdio::piped());
-        let child = match command.spawn() {
+        let child = match zeron_harness::process::spawn_agent(&mut command) {
             Ok(child) => child,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&home);
@@ -1965,58 +2395,742 @@ impl AgentAccounts {
         .await
     }
 
-    /// Add an independent Google grant without touching the device's live login.
-    fn start_shared_antigravity_login(&self) -> Result<AgentLoginStart, EngineError> {
-        self.reap_spawned_flows(HarnessId::Antigravity);
-        let login_id = new_id();
-        let home = self.login_home(&login_id)?;
-        let state = Arc::new(Mutex::new(TaskLoginState::default()));
-        let task_state = state.clone();
-        let task_home = home.clone();
-        let inner = self.inner.clone();
-        let pending_id = login_id.clone();
-        let harness = self.acp_harness(HarnessId::Antigravity).expect("Antigravity ACP");
-        #[cfg(unix)]
-        let browser = ensure_noop_browser(&self.inner.config.private_root()?);
-        #[cfg(not(unix))]
-        let browser = None;
-        let handle = tokio::spawn(async move {
-            let progress = task_state.clone();
-            let outcome = async {
-                if !zeron_harness::Harness::installed(&harness) {
-                    zeron_harness::acp::install_harness(HarnessId::Antigravity).await
-                        .map_err(|error| error.to_string())?;
-                }
-                harness.sign_in_with(zeron_harness::acp::SignInOptions {
-                    browser, method: Some("oauth-personal".into()),
-                    env: vec![("GEMINI_HOME".into(), task_home.as_os_str().to_owned()),
-                        ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into())],
-                    url_filter: None,
-                }, move |zeron_harness::acp::SignInProgress::OpenBrowser(url)| { lock(&progress).url = Some(url); })
-                    .await.map_err(|error| error.to_string())?;
-                let user_agent = antigravity::gateway_user_agent(&harness).await.map_err(|error| error.to_string())?;
-                let slot = antigravity::read_slot(&task_home, user_agent).await.map_err(|error| error.to_string())?;
-                let mut pending = lock(&inner.shared_logins);
-                if let Some(entry) = pending.get_mut(&pending_id) { *entry = Some(Arc::new(slot)); }
-                else { return Err("Google sign-in was cancelled".into()); }
-                Ok(())
-            }.await;
-            // Credentials are now retained only in the acknowledged-import lifecycle.
-            let _ = std::fs::remove_dir_all(&task_home);
-            lock(&task_state).outcome = Some(outcome);
-        });
-        lock(&self.inner.flows).insert(login_id.clone(), LoginFlow::Task {
-            harness: HarnessId::Antigravity, started_at: Instant::now(), state, handle, home: Some(home), port: None,
-        });
-        Ok(AgentLoginStart { login_id, url: String::new(), mode: AgentLoginMode::Browser, callback_port: None })
+    /// Sign in to `harness` for a credential that LEAVES this device — the
+    /// Cloud credential vault (docs/design/cloud-device.md, "Sign-in stays on
+    /// the device"). The provider's own flow runs exactly as for "Add
+    /// account", but the result goes to `capture` and nowhere else: no slot,
+    /// no live credential store or Keychain, no adoption. This device's own
+    /// login is untouched and the capturer is the grant's only refresher.
+    ///
+    /// Same lifecycle as [`Self::start_login`]: the reply is an
+    /// [`AgentLoginStart`]; a `browser` flow is polled with
+    /// [`Self::poll_login`] (`done` once `capture` succeeded, its message on
+    /// failure), a `paste-code` flow is finished with [`Self::complete_login`],
+    /// and [`Self::cancel_login`] stops either. Abandoned flows are reaped
+    /// after [`FLOW_TTL`].
+    ///
+    /// What `capture` receives: Codex's `auth.json` (also for Pi's ChatGPT —
+    /// one `codex` login serves both), Claude's `{credential, profile}`, and
+    /// for every other sign-in the vault upload itself, `{provider, material,
+    /// profile?}` (Cursor's minted key, Grok's token set, Devin's
+    /// `credentials.toml`, Pi's GitHub Copilot token).
+    pub async fn start_capture_login(
+        &self,
+        harness: HarnessId,
+        provider: Option<&str>,
+        capture: CaptureSink,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.start_capture_login_with(harness, provider, capture, None)
+            .await
     }
 
-    /// Antigravity: its ACP server's own Google sign-in. The start replies at
-    /// once — a first sign-in may download a large server — and polls carry
-    /// the browser url once the server prints it. A server that already holds
+    /// [`Self::start_capture_login`]; with `catalog`, an agent whose new
+    /// account is all Cloud runs it on (`sign_in_catalog::discovers_at_sign_in`)
+    /// has its models discovered in the sign-in's home once the upload is
+    /// done, and they go to `catalog` (kept as that account's).
+    pub async fn start_capture_login_with(
+        &self,
+        harness: HarnessId,
+        provider: Option<&str>,
+        capture: CaptureSink,
+        catalog: Option<CatalogPublisher>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.sweep_flows();
+        let provider = provider.filter(|p| !p.is_empty());
+        // Logins several agents share go through one capture each: Pi's
+        // Claude is Claude Code's sign-in (the `claude` login), every agent's
+        // ChatGPT is Codex's (`codex`), every Copilot is Pi's editor-app
+        // device flow (`copilot`).
+        let mut start = match (harness, provider) {
+            (HarnessId::ClaudeCode, _) | (HarnessId::Pi, Some("anthropic")) => {
+                self.reap_spawned_flows(HarnessId::ClaudeCode);
+                self.start_claude_login_with(Some(capture)).await
+            }
+            (HarnessId::Codex, _)
+            | (HarnessId::Pi, None | Some("openai-codex"))
+            | (HarnessId::Opencode, None | Some("openai"))
+            | (HarnessId::Hermes, None | Some("openai-codex")) => {
+                self.start_codex_capture(capture).await?
+            }
+            (HarnessId::Pi | HarnessId::Opencode, Some("github-copilot")) => {
+                self.start_copilot_login_with(HarnessId::Pi, Some(capture))
+                    .await?
+            }
+            (HarnessId::Hermes, Some(which @ ("nous" | "xai-oauth"))) => {
+                self.start_hermes_capture(which, capture).await?
+            }
+            (HarnessId::Cursor, _) => self.start_cursor_capture(capture, catalog).await?,
+            (HarnessId::Grok, _) => self.start_grok_capture(capture, catalog).await?,
+            (HarnessId::Devin, _) => {
+                self.start_devin_login_with(None, Some(capture), catalog)?
+            }
+            (HarnessId::Antigravity, _) => self.start_antigravity_capture(capture, catalog).await?,
+            (HarnessId::Muse, _) => self.start_muse_capture(capture, catalog).await?,
+            (other, _) => {
+                return Err(EngineError::Other(format!(
+                    "{other:?} sign-ins can't be connected to Cloud"
+                )));
+            }
+        };
+        if start.callback_port.is_none() {
+            start.callback_port = loopback_port(&start.url);
+        }
+        Ok(start)
+    }
+
+    /// Codex half of [`Self::start_capture_login`]: `codex login` into a
+    /// throwaway `CODEX_HOME`; once its `auth.json` holds a ChatGPT token set
+    /// it goes to `capture` and the home is shredded. Holds ChatGPT's fixed
+    /// callback port like every Codex sign-in, so a newer one supersedes it.
+    async fn start_codex_capture(
+        &self,
+        capture: CaptureSink,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.reap_spawned_flows(HarnessId::Codex);
+        self.reap_port_flows(oauth::OPENAI_LOOPBACK_PORT);
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        // From here on every exit path — error, success, cancel (abort),
+        // engine shutdown — shreds the throwaway home.
+        let shred = ShredOnDrop(home.clone());
+        let cli = lock(&self.inner.cli_overrides)
+            .get(&HarnessId::Codex)
+            .cloned();
+        let mut command = match cli {
+            Some(cli) => {
+                let mut command = zeron_harness::process::Command::new(cli);
+                command.arg("login").env("CODEX_HOME", &home);
+                command
+            }
+            None => zeron_harness::codex::login_command(&home).map_err(|err| {
+                EngineError::Other(match err {
+                    zeron_harness::HarnessError::NotInstalled(hint) => format!(
+                        "The `codex` CLI was not found on this device — install it first. ({hint})"
+                    ),
+                    other => format!("Could not resolve the codex CLI for login: {other}"),
+                })
+            })?,
+        };
+        command
+            .stdin(zeron_harness::process::Stdio::null())
+            .stdout(zeron_harness::process::Stdio::piped())
+            .stderr(zeron_harness::process::Stdio::piped());
+        // The app opens the one authorization tab (see `start_codex_login`).
+        #[cfg(unix)]
+        if let Some(noop_browser) = ensure_noop_browser(&self.inner.config.root_dir()) {
+            command.env("BROWSER", noop_browser);
+        }
+        let child = zeron_harness::process::spawn_agent(&mut command).map_err(|err| {
+            EngineError::Other(if err.kind() == std::io::ErrorKind::NotFound {
+                "The `codex` CLI was not found on this device — install it first.".into()
+            } else {
+                format!("Could not start the codex sign-in: {err}")
+            })
+        })?;
+        let (child, output, exit) = wire_login_child(child);
+        let kill = KillOnDrop(child);
+        let url = await_login_url(&output, &exit, scan_openai_url).await;
+        if url.is_empty()
+            && let Some(code) = *lock(&exit)
+        {
+            return Err(EngineError::Other(login_child_failure(code, &output)));
+        }
+        let state = Arc::new(Mutex::new(TaskLoginState {
+            url: (!url.is_empty()).then(|| url.clone()),
+            ..Default::default()
+        }));
+        let task_state = state.clone();
+        let auth_file = home.join("auth.json");
+        let handle = tokio::spawn(async move {
+            let waited = tokio::time::timeout(
+                FLOW_TTL,
+                await_codex_capture(&auth_file, &output, &exit, &task_state),
+            )
+            .await
+            .unwrap_or_else(|_| Err("The sign-in timed out — start again.".into()));
+            // The CLI answers the browser right after writing auth.json; give
+            // it a moment to exit on its own, then stop it either way.
+            if waited.is_ok() {
+                for _ in 0..30 {
+                    if lock(&exit).is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            drop(kill);
+            // Off the disk before the upload: the token set lives on only in
+            // this task's memory until the capturer has it.
+            drop(shred);
+            let outcome = match waited {
+                Ok(auth) => capture(auth).await,
+                Err(message) => Err(message),
+            };
+            lock(&task_state).outcome = Some(outcome);
+        });
+        lock(&self.inner.flows).insert(
+            login_id.clone(),
+            LoginFlow::Task {
+                harness: HarnessId::Codex,
+                started_at: Instant::now(),
+                state,
+                handle,
+                // The task's own guard shreds the home; a plain remove here
+                // could beat it to the files.
+                home: None,
+                port: Some(oauth::OPENAI_LOOPBACK_PORT),
+            },
+        );
+        Ok(AgentLoginStart {
+            login_id,
+            url,
+            mode: AgentLoginMode::Browser,
+            callback_port: None,
+        })
+    }
+
+    /// Cursor half of [`Self::start_capture_login`]: the SDK's browser
+    /// sign-in mints its key into a throwaway store, and the key (with its
+    /// expiry) goes to `capture` as a `cursor-key` upload.
+    async fn start_cursor_capture(
+        &self,
+        capture: CaptureSink,
+        catalog: Option<CatalogPublisher>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.reap_spawned_flows(HarnessId::Cursor);
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        let shred = ShredOnDrop(home.clone());
+        let command = zeron_harness::cursor::login_command(&home.join("auth.json"))
+            .await
+            .map_err(|e| EngineError::Other(format!("Could not start the Cursor login: {e}")))?;
+        self.start_file_capture(
+            HarnessId::Cursor,
+            login_id,
+            command,
+            shred,
+            scan_cursor_url,
+            cursor_capture,
+            capture,
+            catalog,
+        )
+        .await
+    }
+
+    /// Grok half of [`Self::start_capture_login`]: `grok login --device-auth`
+    /// against a throwaway `GROK_HOME`; its xAI token set goes to `capture`
+    /// as a `grok` upload (the vault refreshes it from then on).
+    async fn start_grok_capture(
+        &self,
+        capture: CaptureSink,
+        catalog: Option<CatalogPublisher>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.reap_spawned_flows(HarnessId::Grok);
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        let shred = ShredOnDrop(home.clone());
+        let mut command = self
+            .cli_command(
+                HarnessId::Grok,
+                &["--no-auto-update", "login", "--device-auth"],
+            )
+            .await?;
+        command.env("GROK_HOME", &home);
+        #[cfg(unix)]
+        if let Some(noop) = ensure_noop_browser(&self.inner.config.root_dir()) {
+            command.env("BROWSER", noop);
+        }
+        self.start_file_capture(
+            HarnessId::Grok,
+            login_id,
+            command,
+            shred,
+            stores::scan_grok_url,
+            grok_capture,
+            capture,
+            catalog,
+        )
+        .await
+    }
+
+    /// Hermes half of [`Self::start_capture_login`] (`nous`, `xai-oauth`):
+    /// `hermes auth add <provider> --type oauth --no-browser` (a device code)
+    /// against a throwaway `HERMES_HOME` — and shared Nous store — so the
+    /// new grant lands there, never in this device's pool; its record goes
+    /// to `capture` as a `nous` / `xai-oauth` upload (the vault refreshes it
+    /// from then on).
+    async fn start_hermes_capture(
+        &self,
+        provider: &str,
+        capture: CaptureSink,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.reap_spawned_flows(HarnessId::Hermes);
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        let shred = ShredOnDrop(home.clone());
+        let mut command = self
+            .cli_command(
+                HarnessId::Hermes,
+                &["auth", "add", provider, "--type", "oauth", "--no-browser"],
+            )
+            .await?;
+        command
+            .env("HERMES_HOME", &home)
+            .env("HERMES_SHARED_AUTH_DIR", home.join("shared"));
+        let read: fn(&Path) -> Result<Option<serde_json::Value>, String> = match provider {
+            "nous" => hermes_nous_capture,
+            _ => hermes_xai_capture,
+        };
+        self.start_file_capture(
+            HarnessId::Hermes,
+            login_id,
+            command,
+            shred,
+            stores::scan_hermes_url,
+            read,
+            capture,
+            None,
+        )
+        .await
+    }
+
+    /// Antigravity half of [`Self::start_capture_login`]: its own Google
+    /// sign-in (ACP `authenticate`, `oauth-personal`) against a throwaway
+    /// `GEMINI_HOME`, its token stored as a file there whatever the OS
+    /// (`AGY_ACP_FORCE_FILE_STORAGE`), then uploaded as an `antigravity`
+    /// login. Google refresh tokens don't rotate, so the account's email is
+    /// looked up with a token minted from it first (best effort).
+    async fn start_antigravity_capture(
+        &self,
+        capture: CaptureSink,
+        catalog: Option<CatalogPublisher>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        self.reap_spawned_flows(HarnessId::Antigravity);
+        if !self.agent_installed(HarnessId::Antigravity) {
+            if let Err(error) = self.install_agent(HarnessId::Antigravity).await {
+                return Err(EngineError::Other(format!(
+                    "Couldn't install Antigravity's sign-in on this computer: {error}"
+                )));
+            }
+        }
+        let acp = self
+            .acp_harness(HarnessId::Antigravity)
+            .ok_or_else(|| EngineError::Other("Antigravity has no sign-in".into()))?;
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        if acp.uses_unified_antigravity_cli() {
+            let paste = match acp.start_antigravity_paste_login(&home).await {
+                Ok(paste) => paste,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&home);
+                    return Err(EngineError::Other(error.to_string()));
+                }
+            };
+            let url = paste.url().to_owned();
+            lock(&self.inner.flows).insert(
+                login_id.clone(),
+                LoginFlow::AntigravityPaste {
+                    login: Arc::new(tokio::sync::Mutex::new(Some(paste))),
+                    home,
+                    started_at: Instant::now(),
+                    capture: Some(capture),
+                    catalog,
+                },
+            );
+            return Ok(AgentLoginStart {
+                login_id,
+                url,
+                mode: AgentLoginMode::PasteCode,
+                callback_port: None,
+            });
+        }
+        let shred = ShredOnDrop(home.clone());
+        #[cfg(unix)]
+        let browser = self
+            .inner
+            .config
+            .private_root()
+            .ok()
+            .and_then(|root| ensure_noop_browser(&root));
+        #[cfg(not(unix))]
+        let browser = None;
+        let options = zeron_harness::acp::SignInOptions {
+            browser,
+            // Its Google sign-in, whatever method this device's own
+            // Antigravity is set to.
+            method: Some("oauth-personal".into()),
+            env: vec![
+                ("GEMINI_HOME".into(), home.clone().into()),
+                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+            ],
+            url_filter: None,
+        };
+        let state = Arc::new(Mutex::new(TaskLoginState::default()));
+        let task_state = state.clone();
+        let this = self.clone();
+        let handle = tokio::spawn(async move {
+            let progress_state = task_state.clone();
+            let signed_in = acp
+                .sign_in_with(options, move |progress| {
+                    if let zeron_harness::acp::SignInProgress::OpenBrowser(url) = progress {
+                        lock(&progress_state).url.get_or_insert(url);
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let found = signed_in.and_then(|()| {
+                antigravity_capture(&shred.0)?.ok_or_else(|| {
+                    "Antigravity reported a successful sign-in, but saved no Google login."
+                        .to_string()
+                })
+            });
+            let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
+            let outcome = match found {
+                Ok(mut upload) => {
+                    if let Some(email) = this.google_email(&upload["material"]["antigravityToken"]).await {
+                        upload["profile"] = serde_json::json!({ "email": email });
+                    }
+                    capture(upload).await
+                }
+                Err(message) => Err(message),
+            };
+            kept.after_upload(&outcome);
+            lock(&task_state).outcome = Some(outcome);
+        });
+        lock(&self.inner.flows).insert(
+            login_id.clone(),
+            LoginFlow::Task {
+                harness: HarnessId::Antigravity,
+                started_at: Instant::now(),
+                state,
+                handle,
+                home: Some(home),
+                port: None,
+            },
+        );
+        Ok(AgentLoginStart {
+            login_id,
+            url: String::new(),
+            mode: AgentLoginMode::Browser,
+            callback_port: None,
+        })
+    }
+
+    async fn google_userinfo_email(&self, access_token: &str) -> Option<String> {
+        let info = self
+            .inner
+            .http
+            .get(&self.inner.endpoints.google_userinfo)
+            .bearer_auth(access_token)
+            .timeout(HTTP_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status);
+        let info: serde_json::Value = match info {
+            Ok(res) => res.json().await.ok()?,
+            Err(error) => {
+                tracing::warn!(error = %crate::http_error::describe_http_error(error), "Google login: its account didn't say who it is");
+                return None;
+            }
+        };
+        str_field(&info, "email").filter(|email| email.contains('@'))
+    }
+
+    /// The Google account behind an Antigravity token blob: for legacy
+    /// `acp_token.json` mints a token from its refresh token + client_id, then
+    /// reads `id_token` or `userinfo`; for unified CLI `antigravity-oauth-token`
+    /// queries `userinfo` directly with `token.access_token` (refreshing via
+    /// the CLI once if expired). `None` on any failure — it only names the
+    /// account.
+    async fn google_email(&self, blob: &serde_json::Value) -> Option<String> {
+        if let (Some(refresh), Some(client_id)) =
+            (str_field(blob, "refresh_token"), str_field(blob, "client_id"))
+        {
+            let form = [
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+                ("client_id", client_id.as_str()),
+                ("client_secret", blob["client_secret"].as_str().unwrap_or_default()),
+            ];
+            let endpoints = &self.inner.endpoints;
+            let refreshed = self
+                .inner
+                .http
+                .post(&endpoints.google_token)
+                .form(&form)
+                .timeout(HTTP_TIMEOUT)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status);
+            let token: serde_json::Value = match refreshed {
+                Ok(res) => res.json().await.ok()?,
+                Err(error) => {
+                    tracing::warn!(error = %crate::http_error::describe_http_error(error), "Google login: no token to look its account up with");
+                    return None;
+                }
+            };
+            // The refresh's `id_token` names the account (its `email` claim);
+            // the profile endpoint only when it doesn't.
+            if let Some(email) = token["id_token"]
+                .as_str()
+                .and_then(jwt_claims)
+                .and_then(|claims| str_field(&claims, "email"))
+                .filter(|email| email.contains('@'))
+            {
+                return Some(email);
+            }
+            return self
+                .google_userinfo_email(token["access_token"].as_str()?)
+                .await;
+        }
+        if let Some(access_token) = antigravity_access_token(blob)
+            && let Some(email) = self.google_userinfo_email(&access_token).await
+        {
+            return Some(email);
+        }
+        if is_unified_antigravity_token(blob)
+            && let Some(acp) = self.acp_harness(HarnessId::Antigravity)
+            && acp.uses_unified_antigravity_cli()
+            && let Ok(refreshed) = acp.refresh_antigravity_oauth_token(blob).await
+            && let Some(access_token) = antigravity_access_token(&refreshed)
+        {
+            return self.google_userinfo_email(&access_token).await;
+        }
+        None
+    }
+
+    /// A captured sign-in run by a CLI that writes its credential file under
+    /// the throwaway home `shred` owns: polled until `read` finds a complete
+    /// login there, which goes to `capture` once the home is shredded. The
+    /// CLI is killed and the home shredded on every exit path (done, failed,
+    /// timed out, cancelled, superseded).
+    #[allow(clippy::too_many_arguments)]
+    async fn start_file_capture(
+        &self,
+        harness: HarnessId,
+        login_id: String,
+        mut command: zeron_harness::process::Command,
+        shred: ShredOnDrop,
+        scan_url: fn(&str) -> Option<String>,
+        read: fn(&Path) -> Result<Option<serde_json::Value>, String>,
+        capture: CaptureSink,
+        catalog: Option<CatalogPublisher>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        command
+            .stdin(zeron_harness::process::Stdio::null())
+            .stdout(zeron_harness::process::Stdio::piped())
+            .stderr(zeron_harness::process::Stdio::piped());
+        let cli = stores::cli_name(harness);
+        let child = zeron_harness::process::spawn_agent(&mut command).map_err(|err| {
+            EngineError::Other(if err.kind() == std::io::ErrorKind::NotFound {
+                format!("The `{cli}` CLI was not found on this device — install it first.")
+            } else {
+                format!("Could not start the {cli} sign-in: {err}")
+            })
+        })?;
+        let (child, output, exit) = wire_login_child(child);
+        let kill = KillOnDrop(child);
+        let url = await_login_url(&output, &exit, scan_url).await;
+        let state = Arc::new(Mutex::new(TaskLoginState {
+            url: (!url.is_empty()).then(|| url.clone()),
+            ..Default::default()
+        }));
+        let task_state = state.clone();
+        let device_code = matches!(harness, HarnessId::Grok | HarnessId::Hermes);
+        let handle = tokio::spawn(async move {
+            let home = shred.0.clone();
+            let wait = async {
+                loop {
+                    // Read before checking exit: a CLI may write and exit in one tick.
+                    let exited = *lock(&exit);
+                    if let Some(found) = read(&home)? {
+                        return Ok(found);
+                    }
+                    if let Some(code) = exited {
+                        return Err(login_child_failure(code, &output));
+                    }
+                    {
+                        let output = lock(&output);
+                        let mut state = lock(&task_state);
+                        if state.url.is_none() {
+                            state.url = scan_url(&output);
+                        }
+                        if device_code && state.message.is_none() {
+                            state.message = scan_device_code(&output)
+                                .map(|code| format!("Enter the code {code} when asked."));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let waited = tokio::time::timeout(FLOW_TTL, wait)
+                .await
+                .unwrap_or_else(|_| Err("The sign-in timed out — start again.".into()));
+            drop(kill);
+            let kept = SignInHome::keep(harness, shred, catalog);
+            let outcome = match waited {
+                Ok(found) => capture(found).await,
+                Err(message) => Err(message),
+            };
+            kept.after_upload(&outcome);
+            lock(&task_state).outcome = Some(outcome);
+        });
+        lock(&self.inner.flows).insert(
+            login_id.clone(),
+            LoginFlow::Task {
+                harness,
+                started_at: Instant::now(),
+                state,
+                handle,
+                home: None,
+                port: None,
+            },
+        );
+        Ok(AgentLoginStart {
+            login_id,
+            url,
+            mode: AgentLoginMode::Browser,
+            callback_port: None,
+        })
+    }
+
+    /// Antigravity: its ACP server's Google sign-in (`oauth-personal`) into a
+    /// throwaway `GEMINI_HOME`, its token kept in a file there — never a
+    /// session already on this computer (the Keychain's), whose account
+    /// zeron can't name or switch, so "Sign in" always asks Google and the
+    /// account picked is the one saved. The token is saved as a slot named
+    /// by its Google account, and goes live when no other file login is
+    /// (Zeron's runs read it: `zeron_harness::acp::antigravity_reads_token_file`).
+    /// Polls carry the browser url once the server prints it.
+    async fn start_antigravity_login(
+        &self,
+        requester: Option<&str>,
+    ) -> Result<AgentLoginStart, EngineError> {
+        if let Some(home) = &self.inner.config.antigravity_home
+            && zeron_harness::acp::antigravity_saved_auth_method(home)
+                .is_some_and(|method| method != "oauth-personal")
+        {
+            return Ok(self.start_antigravity_method_login(requester));
+        }
+        self.reap_spawned_flows(HarnessId::Antigravity);
+        let acp = self
+            .acp_harness(HarnessId::Antigravity)
+            .ok_or_else(|| EngineError::Other("Antigravity has no sign-in".into()))?;
+        let login_id = new_id();
+        let home = self.login_home(&login_id)?;
+        if acp.uses_unified_antigravity_cli() {
+            let paste = match acp.start_antigravity_paste_login(&home).await {
+                Ok(paste) => paste,
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&home);
+                    return Err(EngineError::Other(error.to_string()));
+                }
+            };
+            let url = paste.url().to_owned();
+            lock(&self.inner.flows).insert(
+                login_id.clone(),
+                LoginFlow::AntigravityPaste {
+                    login: Arc::new(tokio::sync::Mutex::new(Some(paste))),
+                    home,
+                    started_at: Instant::now(),
+                    capture: None,
+                    catalog: None,
+                },
+            );
+            return Ok(AgentLoginStart {
+                login_id,
+                url,
+                mode: AgentLoginMode::PasteCode,
+                callback_port: None,
+            });
+        }
+        #[cfg(unix)]
+        let browser = self
+            .inner
+            .config
+            .private_root()
+            .ok()
+            .and_then(|root| ensure_noop_browser(&root));
+        #[cfg(not(unix))]
+        let browser = None;
+        let options = zeron_harness::acp::SignInOptions {
+            browser,
+            method: Some("oauth-personal".into()),
+            env: vec![
+                ("GEMINI_HOME".into(), home.clone().into()),
+                ("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into()),
+            ],
+            url_filter: None,
+        };
+        let state = Arc::new(Mutex::new(TaskLoginState {
+            requester: requester.map(str::to_string),
+            ..Default::default()
+        }));
+        let task_state = state.clone();
+        let this = self.clone();
+        let task_home = home.clone();
+        let handle = tokio::spawn(async move {
+            let progress_state = task_state.clone();
+            let signed_in = acp
+                .sign_in_with(options, move |progress| {
+                    if let zeron_harness::acp::SignInProgress::OpenBrowser(url) = progress {
+                        lock(&progress_state).url.get_or_insert(url);
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let token = signed_in.and_then(|()| {
+                antigravity_capture(&task_home)?
+                    .map(|found| found["material"]["antigravityToken"].clone())
+                    .ok_or_else(|| {
+                        "Antigravity reported a successful sign-in, but saved no Google login."
+                            .to_string()
+                    })
+            });
+            // Off the disk before anything else: the token lives on in this
+            // task until it's saved.
+            let _ = std::fs::remove_dir_all(&task_home);
+            let outcome = match token {
+                Ok(token) => {
+                    // (Remembered: the list names this login without asking again.)
+                    let email = this.antigravity_email(&token).await;
+                    match antigravity_file_login(&token, email) {
+                        Some(detected) => this
+                            .save_new_login(HarnessId::Antigravity, &detected)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        None => Err("Antigravity saved a Google login zeron can't read.".into()),
+                    }
+                }
+                Err(message) => Err(message),
+            };
+            lock(&task_state).outcome = Some(outcome);
+        });
+        lock(&self.inner.flows).insert(
+            login_id.clone(),
+            LoginFlow::Task {
+                harness: HarnessId::Antigravity,
+                started_at: Instant::now(),
+                state,
+                handle,
+                home: Some(home),
+                port: None,
+            },
+        );
+        Ok(AgentLoginStart {
+            login_id,
+            url: String::new(),
+            mode: AgentLoginMode::Browser,
+            callback_port: None,
+        })
+    }
+
+    /// Antigravity set to a sign-in other than a personal Google account's
+    /// (Gemini Enterprise, a key): its ACP server's own sign-in in its own
+    /// home, the method its settings name kept. A server that already holds
     /// a valid token answers `authenticate` without any browser at all, which
     /// is success: the poll reports done and the list shows the login.
-    fn start_antigravity_login(&self, requester: Option<&str>) -> AgentLoginStart {
+    fn start_antigravity_method_login(&self, requester: Option<&str>) -> AgentLoginStart {
         self.reap_spawned_flows(HarnessId::Antigravity);
         let login_id = new_id();
         let state = Arc::new(Mutex::new(TaskLoginState {
@@ -2035,12 +3149,15 @@ impl AgentAccounts {
         let browser = None;
         let home = self.inner.config.antigravity_home.clone();
         let keychain = self.inner.config.antigravity_keychain;
+        let acp = self
+            .acp_harness(HarnessId::Antigravity)
+            .unwrap_or_else(zeron_harness::AcpHarness::antigravity);
         let task_state = state.clone();
         let handle = tokio::spawn(async move {
             let progress_state = task_state.clone();
-            let mut outcome = zeron_harness::AcpHarness::antigravity()
-                .sign_in(browser, move |progress| match progress {
-                    zeron_harness::acp::SignInProgress::OpenBrowser(url) => {
+            let mut outcome = acp
+                .sign_in(browser, move |progress| {
+                    if let zeron_harness::acp::SignInProgress::OpenBrowser(url) = progress {
                         lock(&progress_state).url = Some(url);
                     }
                 })
@@ -2111,33 +3228,95 @@ impl AgentAccounts {
         login_id: &str,
         code: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        if lock(&self.inner.shared_logins).contains_key(login_id) {
-            return Err(EngineError::Other("Shared sign-ins require Crew account operations.".into()));
-        }
-        let slot = self.exchange_claude_login(login_id, code).await?;
-        {
-            let _ops = self.inner.ops.lock().await;
-            self.write_slot(&slot)?;
-            self.adopt_if_live(&slot).await?;
-        }
-        self.remove_flow(login_id);
-        self.list(false).await
-    }
-
-    async fn exchange_claude_login(&self, login_id: &str, code: &str) -> Result<Slot, EngineError> {
-        let (verifier, expected_state) = match lock(&self.inner.flows).get(login_id) {
+        let trimmed = code.trim();
+        let kind = match lock(&self.inner.flows).get(login_id) {
             Some(LoginFlow::Claude {
-                verifier, state, ..
-            }) => (verifier.clone(), state.clone()),
+                verifier,
+                state,
+                capture,
+                ..
+            }) => Ok((verifier.clone(), state.clone(), capture.clone())),
+            Some(LoginFlow::AntigravityPaste { .. }) => Err(()),
             _ => {
                 return Err(EngineError::Other(
                     "This sign-in attempt expired — start again.".into(),
                 ));
             }
         };
-        let (auth_code, state) = match code.trim().split_once('#') {
+        if kind.is_err() {
+            if trimmed.is_empty() {
+                return Err(EngineError::Other(
+                    "That code looks empty — paste the authorization code or callback URL.".into(),
+                ));
+            }
+            let Some(LoginFlow::AntigravityPaste {
+                login,
+                home,
+                capture,
+                catalog,
+                ..
+            }) = self.remove_flow(login_id)
+            else {
+                return Err(EngineError::Other(
+                    "This sign-in attempt expired — start again.".into(),
+                ));
+            };
+            let shred = ShredOnDrop(home);
+            let Some(paste) = login.lock().await.take() else {
+                return Err(EngineError::Other(
+                    "This sign-in attempt already completed — start again.".into(),
+                ));
+            };
+            paste
+                .complete(trimmed)
+                .await
+                .map_err(|e| EngineError::Other(e.to_string()))?;
+            let found = antigravity_capture(&shred.0).map_err(EngineError::Other)?;
+            // Since 1.5.16 the unified CLI keeps a macOS sign-in in the login
+            // Keychain whenever it's unlocked, whatever `SSH_CONNECTION` says:
+            // nothing lands in the sign-in's home, and the new login is the
+            // live one (Keychain account `antigravity`). Its row is the live
+            // login's, unswitchable, as for a sign-in made in a terminal.
+            if found.is_none()
+                && capture.is_none()
+                && self.inner.config.antigravity_keychain
+                && antigravity_keychain_login().await
+            {
+                drop(shred);
+                return self.list(false).await;
+            }
+            let mut upload = found.ok_or_else(|| {
+                EngineError::Other(
+                    "Antigravity reported a successful sign-in, but saved no Google login.".into(),
+                )
+            })?;
+            if let Some(capture) = capture {
+                let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
+                if let Some(email) = self
+                    .google_email(&upload["material"]["antigravityToken"])
+                    .await
+                {
+                    upload["profile"] = serde_json::json!({ "email": email });
+                }
+                let outcome = capture(upload).await;
+                kept.after_upload(&outcome);
+                outcome.map_err(EngineError::Other)?;
+            } else {
+                let token = upload["material"]["antigravityToken"].clone();
+                drop(shred);
+                let email = self.antigravity_email(&token).await;
+                let detected = antigravity_file_login(&token, email).ok_or_else(|| {
+                    EngineError::Other("Antigravity saved a Google login zeron can't read.".into())
+                })?;
+                self.save_new_login(HarnessId::Antigravity, &detected)
+                    .await?;
+            }
+            return self.list(false).await;
+        }
+        let (verifier, expected_state, capture) = kind.unwrap();
+        let (auth_code, state) = match trimmed.split_once('#') {
             Some((c, s)) => (c.to_string(), s.to_string()),
-            None => (code.trim().to_string(), expected_state.clone()),
+            None => (trimmed.to_string(), expected_state.clone()),
         };
         if state != expected_state {
             return Err(EngineError::Other(
@@ -2150,18 +3329,25 @@ impl AgentAccounts {
             ));
         }
         self.redeem_claude_code(
-            &self.inner.endpoints.claude_token,
+            CLAUDE_TOKEN_URL,
             &auth_code,
             &state,
             &verifier,
             CLAUDE_REDIRECT,
             CLAUDE_SCOPES,
+            capture.as_ref(),
         )
-        .await
+        .await?;
+        self.remove_flow(login_id);
+        self.list(false).await
     }
 
-    /// Redeem a Claude authorization code without persisting or activating it.
-    /// `redirect` must be the one the authorize url named.
+    /// Redeem a Claude authorization code at `token_url` and save the account
+    /// as a slot (see [`Self::adopt_if_live`] for when it also becomes live).
+    /// `redirect` must be the one the authorize url named. With `capture`
+    /// the `claudeAiOauth` blob goes there INSTEAD: no slot, no live store,
+    /// no Keychain — the capturer becomes the grant's only holder.
+    #[allow(clippy::too_many_arguments)]
     async fn redeem_claude_code(
         &self,
         token_url: &str,
@@ -2170,7 +3356,8 @@ impl AgentAccounts {
         verifier: &str,
         redirect: &str,
         default_scopes: &str,
-    ) -> Result<Slot, EngineError> {
+        capture: Option<&CaptureSink>,
+    ) -> Result<(), EngineError> {
         let token = self
             .inner
             .http
@@ -2272,6 +3459,22 @@ impl AgentAccounts {
         if let (Some(sub), Some(map)) = (subscription_type, oauth.as_object_mut()) {
             map.insert("subscriptionType".into(), serde_json::json!(sub));
         }
+        if let Some(capture) = capture {
+            // The login's identity rides along (never secret): Cloud keeps
+            // several logins and tells them apart by it.
+            let profile = serde_json::json!({
+                "email": email,
+                "displayName": display_name,
+                "organization": org_name,
+                "plan": claude_plan(org_type.as_deref(), rate_tier.as_deref()),
+                // Crew: who it is, as a slot is keyed (Agent Auth's import;
+                // the vault's profile ignores it).
+                "accountUuid": account_uuid,
+            });
+            return capture(serde_json::json!({ "credential": oauth, "profile": profile }))
+                .await
+                .map_err(EngineError::Other);
+        }
         let mut oauth_account = serde_json::json!({
             "accountUuid": account_uuid,
             "emailAddress": email,
@@ -2305,26 +3508,13 @@ impl AgentAccounts {
             created_at: None,
             store_key: None,
         };
-        Ok(slot)
+        let _ops = self.inner.ops.lock().await;
+        self.write_slot(&slot)?;
+        self.adopt_if_live(&slot).await
     }
 
     pub async fn poll_login(&self, login_id: &str) -> Result<AgentLoginPoll, EngineError> {
-        self.poll_login_with_sink(login_id, None).await
-    }
-
-    async fn poll_login_with_sink(
-        &self,
-        login_id: &str,
-        remote: Option<&crate::scaffold::ScaffoldClient>,
-    ) -> Result<AgentLoginPoll, EngineError> {
         self.sweep_flows();
-        let shared = lock(&self.inner.shared_logins).get(login_id).cloned();
-        if shared.is_some() != remote.is_some() {
-            return Err(EngineError::Other("Sign-in requires its original account operation, or has expired.".into()));
-        }
-        if let (Some(Some(_)), Some(remote)) = (shared, remote) {
-            return Ok(self.poll_shared_import(remote, login_id).await);
-        }
         if let Some(poll) = self.poll_task_login(login_id) {
             return Ok(poll);
         }
@@ -2335,15 +3525,18 @@ impl AgentAccounts {
                         "This sign-in attempt expired — start again.".into(),
                     ));
                 }
-                Some(LoginFlow::Claude { .. }) => {
+                Some(LoginFlow::Claude { .. } | LoginFlow::AntigravityPaste { .. }) => {
                     return Ok(AgentLoginPoll {
+                        code: None,
                         status: AgentLoginStatus::Pending,
                         message: None,
                         url: None,
                         callback_port: None,
                     });
                 }
-                Some(LoginFlow::Task { .. }) => unreachable!("task logins poll above"),
+                Some(LoginFlow::Task { .. } | LoginFlow::Installing { .. }) => {
+                    unreachable!("task logins poll above")
+                }
                 Some(LoginFlow::Spawned {
                     harness,
                     home,
@@ -2376,26 +3569,6 @@ impl AgentAccounts {
             SpawnedCompletion::ExitSuccess => None,
         };
         if let Some(detected) = detected {
-            if let Some(remote) = remote {
-                let slot = Slot {
-                    id: slot_id_for(harness, &detected.account_key),
-                    harness,
-                    account_key: detected.account_key,
-                    profile: detected.profile,
-                    credentials: detected.credentials.ok_or_else(|| EngineError::Other("Sign-in returned no credentials.".into()))?,
-                    claude_config: detected.claude_config,
-                    saved_at: now_ms(),
-                    created_at: None,
-                    store_key: detected.store_key,
-                };
-                {
-                    let mut logins = lock(&self.inner.shared_logins);
-                    let pending = logins.get_mut(login_id)
-                        .ok_or_else(|| EngineError::Other("Shared sign-in was cancelled.".into()))?;
-                    *pending = Some(Arc::new(slot));
-                }
-                return Ok(self.poll_shared_import(remote, login_id).await);
-            }
             let _ops = self.inner.ops.lock().await;
             self.snapshot_detected(harness, &detected)?;
             // "Connect" semantics: with no (usable) live login, or a re-login
@@ -2406,6 +3579,7 @@ impl AgentAccounts {
             }
             self.cancel_login(login_id);
             return Ok(AgentLoginPoll {
+                code: None,
                 status: AgentLoginStatus::Done,
                 message: None,
                 url: None,
@@ -2415,6 +3589,7 @@ impl AgentAccounts {
         if completion == SpawnedCompletion::ExitSuccess && exited == Some(Some(0)) {
             self.cancel_login(login_id);
             return Ok(AgentLoginPoll {
+                code: None,
                 status: AgentLoginStatus::Done,
                 message: None,
                 url: None,
@@ -2441,6 +3616,7 @@ impl AgentAccounts {
             // A CLI's last words can carry an authorize url, a device code or
             // worse — never hand them to the UI (or a log) raw.
             return Ok(AgentLoginPoll {
+                code: None,
                 status: AgentLoginStatus::Error,
                 message: Some(zeron_harness::redact::redact_output(&message)),
                 url: None,
@@ -2468,6 +3644,7 @@ impl AgentAccounts {
                 .register(login_id, port, requester, FLOW_TTL);
         }
         Ok(AgentLoginPoll {
+                code: None,
             status: AgentLoginStatus::Pending,
             message: message.map(|code| format!("Enter the code {code} when asked.")),
             url,
@@ -2480,7 +3657,9 @@ impl AgentAccounts {
     /// for a remote requester before the poll hands the url out.
     fn poll_task_login(&self, login_id: &str) -> Option<AgentLoginPoll> {
         let state = match lock(&self.inner.flows).get(login_id) {
-            Some(LoginFlow::Task { state, .. }) => state.clone(),
+            Some(LoginFlow::Task { state, .. } | LoginFlow::Installing { state, .. }) => {
+                state.clone()
+            }
             _ => return None,
         };
         let poll = {
@@ -2496,25 +3675,22 @@ impl AgentAccounts {
                             .register(login_id, port, requester, FLOW_TTL);
                     }
                     return Some(AgentLoginPoll {
+                        code: state.code.clone(),
                         status: AgentLoginStatus::Pending,
                         message: state.message.clone(),
                         url: state.url.clone(),
                         callback_port,
                     });
                 }
-                Some(Ok(())) if lock(&self.inner.shared_logins).contains_key(login_id) => {
-                    // Completion can race the poll's first cached-slot read.
-                    // Only the acknowledged remote import may finish this login.
-                    return Some(AgentLoginPoll { status: AgentLoginStatus::Pending,
-                        message: None, url: None, callback_port: None });
-                }
                 Some(Ok(())) => AgentLoginPoll {
+                code: None,
                     status: AgentLoginStatus::Done,
                     message: None,
                     url: None,
                     callback_port: None,
                 },
                 Some(Err(message)) => AgentLoginPoll {
+                code: None,
                     status: AgentLoginStatus::Error,
                     message: Some(zeron_harness::redact::redact_output(message)),
                     url: None,
@@ -2526,10 +3702,12 @@ impl AgentAccounts {
         Some(poll)
     }
 
-    /// Drop a flow's bookkeeping, and with it any callback route it published.
-    /// Replay a sign-in browser callback that another device caught on its
-    /// loopback listener. Only a live login registered for `requester` can be
-    /// reached, and only a plain HTTP path is forwarded.
+    /// Replay a sign-in's browser callback that another device caught on its
+    /// own loopback (the phone, which can't pipe the connection): one GET of
+    /// `path` to the port this login registered for `requester` — only a
+    /// live login that device started, only that port, only a plain path.
+    /// The CLI (or engine) listening there finishes the login as if the
+    /// browser had landed on this computer.
     pub async fn relay_callback(
         &self,
         login_id: &str,
@@ -2570,7 +3748,7 @@ impl AgentAccounts {
                     break;
                 }
                 response.extend_from_slice(&buf[..read]);
-                if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                if response.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
                 }
             }
@@ -2596,9 +3774,21 @@ impl AgentAccounts {
         Ok(RelayedCallback { status, location })
     }
 
+    /// Drop a flow's bookkeeping, and with it any callback route it published.
+    /// The agent a pending sign-in of upstream's signs in (`None`: no such
+    /// sign-in here).
+    pub(crate) fn login_harness(&self, login_id: &str) -> Option<HarnessId> {
+        Some(match lock(&self.inner.flows).get(login_id)? {
+            LoginFlow::Claude { .. } => HarnessId::ClaudeCode,
+            LoginFlow::AntigravityPaste { .. } => HarnessId::Antigravity,
+            LoginFlow::Spawned { harness, .. }
+            | LoginFlow::Task { harness, .. }
+            | LoginFlow::Installing { harness, .. } => *harness,
+        })
+    }
+
     fn remove_flow(&self, login_id: &str) -> Option<LoginFlow> {
         self.inner.callback_routes.remove(login_id);
-        lock(&self.inner.shared_logins).remove(login_id);
         lock(&self.inner.flows).remove(login_id)
     }
 
@@ -2614,9 +3804,39 @@ impl AgentAccounts {
                 }
                 let _ = std::fs::remove_dir_all(&home);
             }
-            Some(LoginFlow::Task { handle, home, .. }) => {
+            Some(LoginFlow::Task {
+                handle, home, harness, ..
+            }) => {
+                tracing::info!(%login_id, ?harness, "agent sign-in cancelled");
                 handle.abort();
                 if let Some(home) = home {
+                    let _ = std::fs::remove_dir_all(&home);
+                }
+            }
+            Some(LoginFlow::Installing {
+                handle,
+                inner,
+                harness,
+                ..
+            }) => {
+                tracing::info!(%login_id, ?harness, "agent install for its sign-in cancelled");
+                handle.abort();
+                let started = lock(&inner).take();
+                if let Some(started) = started {
+                    self.cancel_login(&started);
+                }
+            }
+            Some(LoginFlow::AntigravityPaste { login, home, .. }) => {
+                tracing::info!(%login_id, "Antigravity paste sign-in cancelled");
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Some(paste) = login.lock().await.take() {
+                            paste.cancel().await;
+                        }
+                        let _ = std::fs::remove_dir_all(&home);
+                    });
+                } else {
+                    drop(login);
                     let _ = std::fs::remove_dir_all(&home);
                 }
             }
@@ -2658,6 +3878,11 @@ impl AgentAccounts {
         };
         let account_key = str_field(&oauth, "accountUuid").unwrap_or_else(|| email.clone());
         let (credentials, warning) = self.read_claude_credentials_cached(&account_key).await;
+        // A read that came with a warning (the Keychain refused or didn't
+        // answer) fell back to the credentials file, which may be days stale:
+        // never snapshot it as this account's login — switching back to it
+        // would install a spent refresh token. The row stays, unswitchable.
+        let credentials = credentials.filter(|_| warning.is_none());
         let user_id = cfg.as_ref().and_then(|c| c.get("userID")).cloned();
         let mut claude_config = serde_json::json!({ "oauthAccount": oauth });
         if let (Some(uid), Some(map)) = (user_id, claude_config.as_object_mut())
@@ -2685,6 +3910,92 @@ impl AgentAccounts {
             }),
             warning,
         )
+    }
+
+    /// Antigravity's live Google login in its token file — what a sign-in
+    /// through Zeron writes, and what Zeron's runs then read
+    /// ([`zeron_harness::acp::antigravity_reads_token_file`]) — unless its home
+    /// is set to another method, which runs instead.
+    async fn detect_antigravity_file(&self) -> Option<Detected> {
+        let home = self.inner.config.antigravity_home.as_ref()?;
+        if zeron_harness::acp::antigravity_saved_auth_method(home)
+            .is_some_and(|method| method != "oauth-personal")
+        {
+            return None;
+        }
+        let token = read_antigravity_token_file(home)?;
+        let email = self.antigravity_email(&token).await;
+        antigravity_file_login(&token, email)
+    }
+
+    /// Whose Google login `token` is: asked once per login (its refresh
+    /// token's fingerprint), a failed lookup again after [`IDENTITY_RETRY`]
+    /// rather than the login staying a nameless "Google account".
+    async fn antigravity_email(&self, token: &serde_json::Value) -> Option<String> {
+        let refresh = antigravity_refresh_token(token)?;
+        let fingerprint = format!("antigravity:{}", crate::repos::hex(&Sha256::digest(refresh.as_bytes())));
+        let cached = lock(&self.inner.identities).get(&fingerprint).cloned();
+        match cached {
+            Some(IdentityLookup::Known(_, profile)) => return Some(profile.email),
+            Some(IdentityLookup::Failed(at)) if at.elapsed() < IDENTITY_RETRY => return None,
+            _ => {}
+        }
+        let email = self.google_email(token).await;
+        let lookup = match &email {
+            Some(email) => IdentityLookup::Known(
+                fingerprint.clone(),
+                SlotProfile {
+                    email: email.clone(),
+                    display_name: None,
+                    organization: None,
+                    plan: None,
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+            ),
+            None => IdentityLookup::Failed(Instant::now()),
+        };
+        lock(&self.inner.identities).insert(fingerprint, lookup);
+        email
+    }
+
+    fn antigravity_home(&self) -> Result<&Path, EngineError> {
+        self.inner.config.antigravity_home.as_deref().ok_or_else(|| {
+            EngineError::Other("Antigravity's home couldn't be found on this computer.".into())
+        })
+    }
+
+    /// Make `token` Antigravity's live login: writes the unified CLI's
+    /// `antigravity-oauth-token` (converting legacy slots on the fly), keeps
+    /// legacy `acp_token.json` in sync for legacy slots (or removes stale ones
+    /// when activating a unified-only slot), and sets `settings.json` to
+    /// `oauth-personal` (preserving everything else).
+    fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
+        let home = self.antigravity_home()?;
+        let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
+        let legacy_file = zeron_harness::acp::antigravity_token_file(home);
+        if let Some(dir) = oauth_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(oauth_doc) = antigravity_oauth_token_from_slot(token) {
+            write_file_atomic(&oauth_file, oauth_doc.to_string().as_bytes(), true)?;
+        }
+        if str_field(token, "refresh_token").is_some() && str_field(token, "client_id").is_some() {
+            write_file_atomic(&legacy_file, token.to_string().as_bytes(), true)?;
+        } else {
+            remove_if_exists(&legacy_file)?;
+        }
+        let settings_file = home.join("antigravity-acp").join("settings.json");
+        let mut settings = read_json(&settings_file)
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if settings["auth"]["type"].as_str() != Some("oauth-personal") {
+            if !settings["auth"].is_object() {
+                settings["auth"] = serde_json::json!({});
+            }
+            settings["auth"]["type"] = serde_json::json!("oauth-personal");
+            write_file_atomic(&settings_file, settings.to_string().as_bytes(), true)?;
+        }
+        Ok(())
     }
 
     async fn detect_antigravity(&self) -> Option<AntigravityLogin> {
@@ -2751,6 +4062,16 @@ impl AgentAccounts {
             return Ok(());
         };
         let id = slot_id_for(harness, &d.account_key);
+        if harness == HarnessId::ClaudeCode
+            && let Some(existing) = self.read_slot(harness, &id)
+            && claude_login_is_older(credentials, &existing.credentials)
+        {
+            // A stale read (a leftover credentials file, a store mid-swap)
+            // must never replace a newer pair: the older refresh token is
+            // spent, and switching back to this slot would install it.
+            tracing::warn!(slot = %id, "live Claude login is older than its slot; slot kept");
+            return Ok(());
+        }
         // A store without identity (Devin's bare key) must not overwrite the
         // identity a usage probe already wrote into the slot.
         let profile = match d.identity_known {
@@ -2842,9 +4163,28 @@ impl AgentAccounts {
             // wherever Claude Code will READ it (see `read_claude_credentials`):
             // the Keychain whenever it holds an item or no file exists; the
             // file only for a file-only (Keychain-less) login.
-            if keychain::has_item(service).await || !self.inner.config.claude_creds_file().exists()
-            {
-                return keychain::write_credentials(service, &json).await;
+            let has_item = keychain::has_item(service).await;
+            if has_item || !self.inner.config.claude_creds_file().exists() {
+                match keychain::write_credentials(service, &json).await {
+                    Ok(()) => return Ok(()),
+                    // Claude Code's own fallback when the Keychain can't be
+                    // used (no item it can see, writes refused — e.g. an
+                    // engine outside the login session): the plaintext file,
+                    // which it reads whenever the Keychain holds nothing. A
+                    // failed write must not leave the CLI signed out.
+                    Err(err) if !has_item => {
+                        tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                    }
+                    // An item we can't update would shadow the file (the
+                    // Keychain is read first): say how to recover.
+                    Err(err) => {
+                        return Err(EngineError::Other(format!(
+                            "macOS Keychain wouldn't update the Claude Code login, so it can't \
+                             be switched here. Run `claude` in a terminal and sign in with \
+                             /login, then refresh. ({err})"
+                        )));
+                    }
+                }
             }
         }
         std::fs::create_dir_all(&self.inner.config.claude_config_dir)?;
@@ -2947,6 +4287,11 @@ impl AgentAccounts {
             let usage = lock(&self.inner.usage);
             let mut inflight = lock(&self.inner.inflight_probes);
             for &(harness, slot, active) in targets {
+                // Muse reports its usage from runs (`record_muse_usage`); a
+                // probe's fresh host has observed none.
+                if harness == HarnessId::Muse {
+                    continue;
+                }
                 let key = usage_key(harness, &slot.account_key);
                 let credentials = credentials_fingerprint(&slot.credentials);
                 if let Some(entry) = usage.get(&key)
@@ -2991,10 +4336,58 @@ impl AgentAccounts {
             .iter()
             .map(|(harness, slot, _)| usage_key(*harness, &slot.account_key))
             .collect();
-        usage.retain(|key, _| live.contains(key));
+        let keychain = usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE);
+        usage.retain(|key, _| live.contains(key) || *key == keychain);
         // Persist under the lock: overlapping lists must not interleave
         // writes of the same file.
         self.persist_usage(&usage);
+    }
+
+    /// The Keychain Antigravity login's usage, as `antigravity usage` reports
+    /// it, into the usage cache under [`ANTIGRAVITY_KEYCHAIN_USAGE`] (one
+    /// probe at a time; the cache's interval and backoff hold).
+    async fn refresh_antigravity_keychain_usage(&self) {
+        let key = usage_key(HarnessId::Antigravity, ANTIGRAVITY_KEYCHAIN_USAGE);
+        let now = now_ms();
+        {
+            let usage = lock(&self.inner.usage);
+            if usage.get(&key).is_some_and(|entry| !entry.probe_due(ANTIGRAVITY_KEYCHAIN_USAGE, now)) {
+                return;
+            }
+            if !lock(&self.inner.inflight_probes).insert(key.clone()) {
+                return;
+            }
+        }
+        let _release = InflightGuard {
+            set: &self.inner.inflight_probes,
+            keys: vec![key.clone()],
+        };
+        let result = self.antigravity_keychain_usage().await;
+        if let Err(error) = &result {
+            tracing::warn!(provider = "antigravity", class = error.class(), "agent usage unavailable (Keychain login)");
+        }
+        let mut usage = lock(&self.inner.usage);
+        usage
+            .entry(key)
+            .or_default()
+            .record(result, ANTIGRAVITY_KEYCHAIN_USAGE.to_owned(), now_ms());
+        self.persist_usage(&usage);
+    }
+
+    async fn antigravity_keychain_usage(&self) -> Result<UsageSnapshot, ProbeError> {
+        let missing = ProbeError::NoCredentials {
+            why: NoCredentials::Missing,
+        };
+        let home = self.inner.config.antigravity_home.clone().ok_or(missing.clone())?;
+        let acp = self
+            .acp_harness(HarnessId::Antigravity)
+            .filter(|acp| acp.uses_unified_antigravity_cli())
+            .ok_or(missing)?;
+        let report = acp.antigravity_usage_report(&home).await.map_err(|error| {
+            tracing::warn!(%error, "antigravity usage report failed");
+            ProbeError::Network { timeout: false }
+        })?;
+        antigravity_cli_usage_snapshot(&report).ok_or_else(|| schema_error("antigravity", &report))
     }
 
     /// Write the usage cache; the caller holds [`Inner::usage`].
@@ -3026,6 +4419,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.cursor_usage(slot).await,
             HarnessId::Grok => self.grok_usage(slot, is_active).await,
             HarnessId::Devin => self.devin_usage(slot).await,
+            HarnessId::Antigravity => self.antigravity_usage(slot).await,
             HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes => {
                 self.keyed_usage(harness, slot).await
             }
@@ -3072,7 +4466,9 @@ impl AgentAccounts {
             // single-use refresh token for nothing. The active login is never
             // rotated: the running CLI may hold its single-use refresh token.
             Err(ProbeError::Unauthorized { status })
-                if !is_active && self.inner.endpoints.allow_slot_refresh =>
+                if !is_active
+                    && self.inner.endpoints.allow_slot_refresh
+                    && self.claude_slot_is_not_live(slot).await =>
             {
                 match self.refresh_claude_slot(slot).await? {
                     Some(fresh) => self.claude_usage_request(&fresh).await,
@@ -3128,7 +4524,120 @@ impl AgentAccounts {
                 ),
         )
         .await?;
-        codex_usage_snapshot(&body).ok_or_else(|| schema_error("codex", &body))
+        if let Some(account_id) = str_field(&body, "account_id")
+            && account_id != codex_workspace(&slot.account_key)
+        {
+            return Err(ProbeError::NoCredentials {
+                why: NoCredentials::Missing,
+            });
+        }
+        let reset_count = body
+            .pointer("/rate_limit_reset_credits/available_count")
+            .and_then(|count| count.as_u64());
+        let codex_reset_credits = match reset_count {
+            Some(0) => Some(CodexResetCredits {
+                available_count: 0,
+                credits: Vec::new(),
+            }),
+            _ => self.codex_reset_credits(slot).await.ok(),
+        };
+        // an exhausted account can report no windows yet still hold banked resets
+        let mut snapshot = codex_usage_snapshot(&body)
+            .or_else(|| {
+                codex_reset_credits.is_some().then(|| UsageSnapshot {
+                    plan_label: codex_plan(str_field(&body, "plan_type").as_deref()),
+                    ..Default::default()
+                })
+            })
+            .ok_or_else(|| schema_error("codex", &body))?;
+        snapshot.codex_reset_credits = codex_reset_credits;
+        Ok(snapshot)
+    }
+
+    async fn codex_reset_credits(&self, slot: &Slot) -> Result<CodexResetCredits, ProbeError> {
+        let (access_token, account_id) =
+            codex_slot_auth(slot).map_err(|_| ProbeError::NoCredentials {
+                why: NoCredentials::Missing,
+            })?;
+        let body = probe_json(
+            "codex",
+            "reset-credits",
+            self.inner
+                .http
+                .get(&self.inner.endpoints.codex_reset_credits)
+                .bearer_auth(access_token)
+                .header("chatgpt-account-id", account_id),
+        )
+        .await?;
+        parse_codex_reset_credits(&body).ok_or_else(|| schema_error("codex", &body))
+    }
+
+    pub async fn consume_codex_reset_credit(
+        &self,
+        account_id: &str,
+        credit_id: &str,
+        idempotency_key: &str,
+    ) -> Result<CodexResetOutcome, EngineError> {
+        if credit_id.is_empty() || idempotency_key.is_empty() {
+            return Err(EngineError::Other("Select a reset and try again.".into()));
+        }
+        if let Some(detected) = self.detect_codex() {
+            self.snapshot_detected(HarnessId::Codex, &detected)?;
+        }
+        let slot = self
+            .read_slots(HarnessId::Codex)
+            .into_iter()
+            .find(|slot| slot.id == account_id)
+            .ok_or_else(|| EngineError::Other("This Codex account is no longer saved.".into()))?;
+        let (access_token, provider_account_id) = codex_slot_auth(&slot)?;
+        let usage: serde_json::Value = self
+            .inner
+            .http
+            .get(&self.inner.endpoints.codex_usage)
+            .bearer_auth(access_token)
+            .header("chatgpt-account-id", provider_account_id)
+            .send()
+            .await
+            .map_err(|e| EngineError::Other(format!("Could not verify Codex account: {e}")))?
+            .error_for_status()
+            .map_err(|e| EngineError::Other(format!("Could not verify Codex account: {e}")))?
+            .json()
+            .await
+            .map_err(|e| EngineError::Other(format!("Could not read Codex account: {e}")))?;
+        if str_field(&usage, "account_id").as_deref() != Some(provider_account_id) {
+            return Err(EngineError::Other(
+                "Codex returned a different account. Refresh Accounts and try again.".into(),
+            ));
+        }
+        let body: serde_json::Value = self
+            .inner
+            .http
+            .post(&self.inner.endpoints.codex_consume_reset)
+            .bearer_auth(access_token)
+            .header("chatgpt-account-id", provider_account_id)
+            .json(&serde_json::json!({
+                "redeem_request_id": idempotency_key,
+                "credit_id": credit_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| EngineError::Other(format!("Could not use Codex reset: {e}")))?
+            .error_for_status()
+            .map_err(|e| EngineError::Other(format!("Could not use Codex reset: {e}")))?
+            .json()
+            .await
+            .map_err(|e| EngineError::Other(format!("Could not read Codex reset result: {e}")))?;
+        let outcome = str_field(&body, "code")
+            .ok_or_else(|| EngineError::Other("Codex returned an unknown reset result.".into()))?;
+        if outcome == "reset" || outcome == "already_redeemed" {
+            // keep the last known meters on screen but let the next forced list re-probe at once
+            let key = usage_key(HarnessId::Codex, &slot.account_key);
+            if let Some(entry) = lock(&self.inner.usage).get_mut(&key) {
+                entry.checked_at = 0;
+                entry.retry_at = None;
+            }
+        }
+        Ok(CodexResetOutcome { outcome })
     }
 
     async fn cursor_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
@@ -3170,12 +4679,68 @@ impl AgentAccounts {
                 .json(&serde_json::json!({})),
         )
         .await?;
-        cursor_usage_window(&body)
-            .map(|window| UsageSnapshot {
-                windows: vec![window],
-                plan_label: None,
-            })
-            .ok_or_else(|| schema_error("cursor", &body))
+        let mut windows = cursor_bucket_windows(&body);
+        if windows.is_empty() {
+            windows.extend(cursor_usage_window(&body));
+        }
+        if windows.is_empty() {
+            return Err(schema_error("cursor", &body));
+        }
+        // Best effort: a failed or absent Grok quota never hides the plan meters.
+        let sand = probe_json(
+            "cursor",
+            "grok",
+            self.inner
+                .http
+                .post(format!("{backend}/{CURSOR_SAND_USAGE}"))
+                .bearer_auth(&access_token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&serde_json::json!({})),
+        )
+        .await
+        .ok();
+        // Cursor, Grok, Other: the weekly Grok quota sits between the two monthly buckets.
+        if let Some(grok) = sand.as_ref().and_then(cursor_grok_window) {
+            windows.insert(1.min(windows.len()), grok);
+        }
+        Ok(UsageSnapshot {
+            windows,
+            plan_label: None,
+            codex_reset_credits: None,
+        })
+    }
+
+    /// Whether `slot` is provably NOT the grant Claude Code runs on, so zeron
+    /// may rotate its refresh token. `is_active` alone isn't proof: it is
+    /// false whenever the live identity couldn't be read (`~/.claude.json`
+    /// mid-rewrite), and rotating the CLI's own refresh token logs it out.
+    async fn claude_slot_is_not_live(&self, slot: &Slot) -> bool {
+        let file = &self.inner.config.claude_config_file;
+        let cfg = read_json(file);
+        if cfg.is_none() && file.exists() {
+            return false;
+        }
+        let live_key = cfg.as_ref().and_then(|cfg| {
+            let oauth = cfg.get("oauthAccount")?;
+            str_field(oauth, "accountUuid").or_else(|| str_field(oauth, "emailAddress"))
+        });
+        if live_key.as_deref() == Some(slot.account_key.as_str()) {
+            return false;
+        }
+        let (live, warning) = self
+            .read_claude_credentials_cached(live_key.as_deref().unwrap_or_default())
+            .await;
+        if live.is_none() && warning.is_some() {
+            return false;
+        }
+        let refresh = |creds: &serde_json::Value| {
+            creds
+                .get("claudeAiOauth")
+                .and_then(|oauth| str_field(oauth, "refreshToken"))
+        };
+        live.as_ref()
+            .and_then(refresh)
+            .is_none_or(|live| Some(live) != refresh(&slot.credentials))
     }
 
     /// Refresh a saved Claude slot's expired access token so its usage stays
@@ -3240,6 +4805,24 @@ impl AgentAccounts {
                 "expiresAt".into(),
                 serde_json::json!(now_ms() + expires_in * 1000),
             );
+            // The rotated refresh token's own lifetime: a stale one would read
+            // as an expired sign-in to the CLI once this slot is switched to.
+            match body
+                .get("refresh_token_expires_in")
+                .and_then(|v| v.as_i64())
+            {
+                Some(secs) if secs > 0 => {
+                    map.insert(
+                        "refreshTokenExpiresAt".into(),
+                        serde_json::json!(now_ms() + secs * 1000),
+                    );
+                }
+                _ => {
+                    if str_field(&body, "refresh_token").is_some() {
+                        map.remove("refreshTokenExpiresAt");
+                    }
+                }
+            }
         }
         let mut refreshed = slot.clone();
         // Keep sibling keys (mcpOAuth, pluginSecrets, …) — rewriting the blob
@@ -3270,19 +4853,65 @@ mod keychain {
 
     const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
+    /// Tests stand a fake `security` in (never a real Keychain).
+    #[cfg(test)]
+    pub(super) static SECURITY_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
+        std::sync::Mutex::new(None);
+
+    fn security_bin() -> std::path::PathBuf {
+        #[cfg(test)]
+        if let Some(path) = SECURITY_OVERRIDE.lock().unwrap().clone() {
+            return path;
+        }
+        std::path::PathBuf::from("/usr/bin/security")
+    }
+
     async fn exec(args: &[&str]) -> (bool, String, String) {
+        let (code, stdout, stderr) = exec_code(args).await;
+        (code == Some(0), stdout, stderr)
+    }
+
+    /// [`exec`] with the exit code (`None`: never ran or timed out).
+    async fn exec_code(args: &[&str]) -> (Option<i32>, String, String) {
+        // A Cloud device never uses a keychain (see `detect`); this also
+        // covers lookups that don't go through the config.
+        if crate::runner::is_cloud_platform() {
+            return (None, String::new(), "a Cloud device has no keychain".into());
+        }
         // Absolute path: a PATH-planted `security` must never see secrets.
-        let run = tokio::process::Command::new("/usr/bin/security")
+        let run = tokio::process::Command::new(security_bin())
             .args(args)
             .stdin(std::process::Stdio::null())
             .output();
         match tokio::time::timeout(EXEC_TIMEOUT, run).await {
             Ok(Ok(out)) => (
-                out.status.success(),
+                out.status.code(),
                 String::from_utf8_lossy(&out.stdout).to_string(),
                 String::from_utf8_lossy(&out.stderr).to_string(),
             ),
-            _ => (false, String::new(), "security timed out".into()),
+            _ => (None, String::new(), "security timed out".into()),
+        }
+    }
+
+    /// `security`'s exit status for `errSecItemNotFound`.
+    const ITEM_NOT_FOUND: i32 = 44;
+
+    /// What a metadata lookup of a Keychain item found.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Lookup {
+        Present,
+        /// The Keychain answered: no such item.
+        Absent,
+        /// No answer (timed out, refused, no Keychain reachable from this
+        /// process) — the item may well exist.
+        Unknown,
+    }
+
+    pub(super) async fn lookup(service: &str) -> Lookup {
+        match exec_code(&["find-generic-password", "-s", service]).await.0 {
+            Some(0) => Lookup::Present,
+            Some(ITEM_NOT_FOUND) => Lookup::Absent,
+            _ => Lookup::Unknown,
         }
     }
 
@@ -3302,11 +4931,26 @@ mod keychain {
             .0
     }
 
+    /// `(None, None)` only when the Keychain says there is no item; an
+    /// unanswered lookup is a warning, never "not logged in" (the caller
+    /// would fall back to a possibly stale credentials file as if it were
+    /// the live login).
     pub(super) async fn read_credentials(
         service: &str,
     ) -> (Option<serde_json::Value>, Option<String>) {
-        if !has_item(service).await {
-            return (None, None);
+        match lookup(service).await {
+            Lookup::Present => {}
+            Lookup::Absent => return (None, None),
+            Lookup::Unknown => {
+                return (
+                    None,
+                    Some(
+                        "macOS Keychain didn't answer for the Claude Code login — refresh to \
+                         try again."
+                            .into(),
+                    ),
+                );
+            }
         }
         let (ok, stdout, _) = exec(&[
             "find-generic-password",
@@ -3372,7 +5016,16 @@ struct AntigravityLogin {
     method: String,
 }
 
+/// The usage cache's key for the Antigravity login only the Keychain holds.
+const ANTIGRAVITY_KEYCHAIN_USAGE: &str = "keychain";
+
 impl AntigravityLogin {
+    /// A Google sign-in, whose plan the CLI reports limits for (a key or
+    /// Agent Platform login has none).
+    fn reports_usage(&self) -> bool {
+        matches!(self.method.as_str(), "oauth-personal" | "oauth-business")
+    }
+
     /// The account row. The token blob holds no identity (the server looks
     /// the email up per session and keeps it in memory), so the row names
     /// the kind of login instead of an address.
@@ -3399,6 +5052,7 @@ impl AntigravityLogin {
             plan_label: plan.map(str::to_string),
             active: true,
             usage_windows: Vec::new(),
+            codex_reset_credits: None,
             usage_fetched_at: None,
             usage_error: None,
             display_name: Some(label.to_string()),
@@ -3418,21 +5072,132 @@ impl AntigravityLogin {
 /// or its file fallback. Key-based methods keep the key in the environment,
 /// so the saved method is all there is. A first run saves no method; its
 /// default is the personal Google sign-in.
+fn antigravity_refresh_token(blob: &serde_json::Value) -> Option<String> {
+    blob.get("token")
+        .and_then(|t| str_field(t, "refresh_token"))
+        .or_else(|| str_field(blob, "refresh_token"))
+}
+
+fn antigravity_access_token(blob: &serde_json::Value) -> Option<String> {
+    blob.get("token")
+        .and_then(|t| str_field(t, "access_token"))
+        .or_else(|| str_field(blob, "token"))
+        .or_else(|| str_field(blob, "access_token"))
+}
+
+fn antigravity_token_expiry(blob: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let raw = blob
+        .get("token")
+        .and_then(|t| str_field(t, "expiry"))
+        .or_else(|| str_field(blob, "expiry"))?;
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(naive.and_utc());
+    }
+    None
+}
+
+fn is_unified_antigravity_token(blob: &serde_json::Value) -> bool {
+    blob.get("token")
+        .and_then(|t| str_field(t, "refresh_token"))
+        .is_some()
+}
+
+fn read_antigravity_token_file(home: &Path) -> Option<serde_json::Value> {
+    let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
+    if let Some(blob) = read_json(&oauth_file)
+        && is_unified_antigravity_token(&blob)
+    {
+        return Some(blob);
+    }
+    read_json(&zeron_harness::acp::antigravity_token_file(home))
+}
+
+fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_json::Value> {
+    if is_unified_antigravity_token(token) {
+        return Some(token.clone());
+    }
+    let refresh = str_field(token, "refresh_token")?;
+    let access = str_field(token, "token")
+        .or_else(|| str_field(token, "access_token"))
+        .unwrap_or_default();
+    let expiry = antigravity_token_expiry(token)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| "2020-01-01T00:00:00Z".to_string());
+    Some(serde_json::json!({
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": refresh,
+            "expiry": expiry,
+        },
+        "auth_method": "consumer",
+    }))
+}
+
+/// An Antigravity Google token blob as a login: keyed by its refresh token,
+/// which Google never rotates (the blob names no account, and its access
+/// token changes at every refresh), named by `email` when it's known — a
+/// sign-in looks it up; the live file alone can't say, so a slot keeps the
+/// one it was saved with. Accepts both the unified CLI's
+/// `antigravity-oauth-token` and legacy `acp_token.json`.
+fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> Option<Detected> {
+    let refresh = if is_unified_antigravity_token(token) {
+        antigravity_refresh_token(token)?
+    } else {
+        let r = str_field(token, "refresh_token")?;
+        str_field(token, "client_id")?;
+        r
+    };
+    let digest = Sha256::digest(refresh.as_bytes());
+    Some(Detected {
+        account_key: format!("google:{}", &crate::repos::hex(&digest)[..16]),
+        identity_known: email.is_some(),
+        profile: SlotProfile {
+            email: email.unwrap_or_else(|| "Google account".into()),
+            display_name: None,
+            organization: None,
+            plan: None,
+            auth_kind: AgentAuthKind::Oauth,
+        },
+        credentials: Some(token.clone()),
+        claude_config: None,
+        store_key: None,
+    })
+}
+
 async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<AntigravityLogin> {
     let method = zeron_harness::acp::antigravity_saved_auth_method(home)
         .unwrap_or_else(|| "oauth-personal".into());
-    let token = match method.as_str() {
-        "oauth-personal" => Some(("acp_token.json", "antigravity-acp")),
-        "oauth-business" => Some(("acp_business_token.json", "antigravity-acp-business")),
-        _ => None,
+    let has_token = match method.as_str() {
+        "oauth-personal" => {
+            zeron_harness::acp::antigravity_oauth_token_file(home).is_file()
+                || zeron_harness::acp::antigravity_token_file(home).is_file()
+                || (keychain && antigravity_keychain_login().await)
+        }
+        "oauth-business" => {
+            home.join("antigravity-acp")
+                .join("acp_business_token.json")
+                .is_file()
+                || (keychain && antigravity_keychain_item("antigravity-acp-business").await)
+        }
+        _ => true,
     };
-    if let Some((file, account)) = token
-        && !home.join("antigravity-acp").join(file).is_file()
-        && !(keychain && antigravity_keychain_item(account).await)
-    {
+    if !has_token {
         return None;
     }
     Some(AntigravityLogin { method })
+}
+
+/// A Google login of the unified CLI's in the login Keychain: account
+/// `antigravity` since 1.5.16, `antigravity-acp` before.
+async fn antigravity_keychain_login() -> bool {
+    antigravity_keychain_item("antigravity").await || antigravity_keychain_item("antigravity-acp").await
 }
 
 #[cfg(target_os = "macos")]
@@ -3468,12 +5233,14 @@ fn harness_slug(harness: HarnessId) -> &'static str {
         HarnessId::Devin => "devin",
         HarnessId::Grok => "grok",
         HarnessId::Hermes => "hermes",
+        HarnessId::Fx => "fx",
         HarnessId::Pi => "pi",
         HarnessId::Omp => "omp",
         HarnessId::Opencode => "opencode",
         HarnessId::Antigravity => "antigravity",
         HarnessId::Muse => "muse",
         HarnessId::Mock => "mock",
+        HarnessId::Registry(agent) => agent.slug(),
     }
 }
 
@@ -3539,14 +5306,7 @@ fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
 }
 
 fn codex_plan(plan: Option<&str>) -> Option<String> {
-    let plan = plan?;
-    let mut chars = plan.chars();
-    let first = chars.next()?;
-    Some(format!(
-        "ChatGPT {}{}",
-        first.to_uppercase(),
-        chars.as_str()
-    ))
+    zeron_proto::plan_usage::codex_plan(plan)
 }
 
 /// Meter label for a Codex rate-limit window from its `limit_window_seconds`:
@@ -3555,14 +5315,7 @@ fn codex_plan(plan: Option<&str>) -> Option<String> {
 /// week" rule mislabeled the monthly window "Week"; thresholds in seconds
 /// leave the middle gaps to the nearest label rather than guessing a plan.
 fn codex_window_label(span_seconds: i64) -> &'static str {
-    const DAY: i64 = 86_400;
-    if span_seconds >= 28 * DAY {
-        "Month"
-    } else if span_seconds >= 5 * DAY {
-        "Week"
-    } else {
-        "Session"
-    }
+    zeron_proto::plan_usage::codex_window_label(span_seconds)
 }
 
 /// Compose a target Claude login with the machine's current shared fields.
@@ -3615,6 +5368,28 @@ fn compose_claude_credentials(
 }
 
 /// Replace `claudeAiOauth` without dropping sibling keys on the same blob.
+/// Whether `candidate`'s Claude.ai token pair is an OLDER rotation than
+/// `saved`'s: a different refresh token whose access token expires earlier.
+/// Unknown expiries (a CLI regression wrote `expiresAt: 0`/null) never
+/// count as older.
+fn claude_login_is_older(candidate: &serde_json::Value, saved: &serde_json::Value) -> bool {
+    let pair = |creds: &serde_json::Value| {
+        let oauth = creds.get("claudeAiOauth")?;
+        let refresh = str_field(oauth, "refreshToken").filter(|t| !t.is_empty())?;
+        let expires = oauth
+            .get("expiresAt")
+            .and_then(|v| v.as_i64())
+            .filter(|ms| *ms > 0)?;
+        Some((refresh, expires))
+    };
+    match (pair(candidate), pair(saved)) {
+        (Some((cand_refresh, cand_expires)), Some((saved_refresh, saved_expires))) => {
+            cand_refresh != saved_refresh && cand_expires < saved_expires
+        }
+        _ => false,
+    }
+}
+
 fn with_claude_ai_oauth(
     credentials: &serde_json::Value,
     oauth: serde_json::Value,
@@ -3692,6 +5467,62 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
     })
 }
 
+// account keys put the user id before "::" so team seats sharing a workspace
+// stay distinct (`parse_codex_auth`), but openai only ever reports the workspace
+fn codex_workspace(account_key: &str) -> &str {
+    account_key
+        .rsplit_once("::")
+        .map_or(account_key, |(_, workspace)| workspace)
+}
+
+fn codex_slot_auth(slot: &Slot) -> Result<(&str, &str), EngineError> {
+    let detected = parse_codex_auth(slot.credentials.clone())
+        .ok_or_else(|| EngineError::Other("This Codex login needs to be refreshed.".into()))?;
+    let tokens = slot.credentials.get("tokens");
+    let account_id = tokens
+        .and_then(|tokens| tokens.get("account_id"))
+        .and_then(|v| v.as_str());
+    let access_token = tokens
+        .and_then(|tokens| tokens.get("access_token"))
+        .and_then(|v| v.as_str());
+    match (account_id, access_token) {
+        (Some(account_id), Some(access_token))
+            if !access_token.is_empty()
+                && account_id == codex_workspace(&slot.account_key)
+                && detected.account_key == slot.account_key =>
+        {
+            Ok((access_token, account_id))
+        }
+        _ => Err(EngineError::Other(
+            "This Codex login could not be verified for reset redemption.".into(),
+        )),
+    }
+}
+
+fn parse_codex_reset_credits(body: &serde_json::Value) -> Option<CodexResetCredits> {
+    let credits = body
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .filter(|credit| {
+            credit.get("status").and_then(|v| v.as_str()) == Some("available")
+                && credit.get("reset_type").and_then(|v| v.as_str()) == Some("codex_rate_limits")
+        })
+        .filter_map(|credit| {
+            Some(CodexResetCredit {
+                id: str_field(credit, "id")?,
+                title: str_field(credit, "title").unwrap_or_else(|| "Full reset".into()),
+                description: str_field(credit, "description"),
+                expires_at: parse_when(credit.get("expires_at")),
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(CodexResetCredits {
+        available_count: credits.len() as u64,
+        credits,
+    })
+}
+
 /// ISO string (Claude) or unix seconds (Codex) → timestamp.
 /// The Cursor SDK's credential store (`StoredSdkCredentials`, version 1):
 /// the named user API key its browser login minted, plus identity/expiry.
@@ -3745,13 +5576,7 @@ fn cursor_key_usable(auth: &serde_json::Value) -> bool {
 }
 
 fn parse_when(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
-    match value? {
-        serde_json::Value::Number(n) => DateTime::<Utc>::from_timestamp(n.as_i64()?, 0),
-        serde_json::Value::String(s) => DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|t| t.with_timezone(&Utc)),
-        _ => None,
-    }
+    zeron_proto::plan_usage::parse_when(value)
 }
 
 fn usage_key(harness: HarnessId, account_key: &str) -> String {
@@ -3950,56 +5775,123 @@ fn short_duration(ms: i64) -> String {
     }
 }
 
-/// Codex `/wham/usage`: primary/secondary windows + the live plan.
-fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
-    let rl = body.get("rate_limit")?;
-    let mut windows = Vec::new();
-    for key in ["primary_window", "secondary_window"] {
-        if let Some(w) = rl.get(key)
-            && let Some(used) = w.get("used_percent").and_then(|v| v.as_f64())
-        {
-            let span = w
-                .get("limit_window_seconds")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            windows.push(AgentUsageWindow {
-                label: codex_window_label(span).to_string(),
-                used_fraction: (used / 100.0) as f32,
-                resets_at: parse_when(w.get("reset_at")),
-            });
-        }
-    }
-    if windows.is_empty() {
-        return None;
-    }
-    // Live plan ("free"/"plus"/"pro"…) — beats the login-time JWT claim,
-    // so a plan change shows up on the next forced refresh without a
-    // re-login.
-    let plan_label = codex_plan(str_field(body, "plan_type").as_deref());
-    Some(UsageSnapshot {
+/// A usage reply from `harness`'s plan endpoint (Claude's `/api/oauth/usage`,
+/// Codex's `/wham/usage`) as windows and the live plan label — for logins
+/// whose usage is read elsewhere (Cloud's, by the vault).
+pub(crate) fn usage_windows_from_reply(
+    harness: HarnessId,
+    body: &serde_json::Value,
+) -> Option<(Vec<AgentUsageWindow>, Option<String>)> {
+    let snapshot = match harness {
+        HarnessId::ClaudeCode => claude_usage_windows(body),
+        HarnessId::Codex => codex_usage_snapshot(body),
+        HarnessId::Antigravity => antigravity_usage_snapshot(body),
+        _ => None,
+    }?;
+    Some((snapshot.windows, snapshot.plan_label))
+}
+
+/// Antigravity's limits per group of models, and its paid plan
+/// ([`zeron_proto::plan_usage::antigravity`]).
+/// `antigravity usage --json`'s `command.data` as Google's quota summary
+/// reads (`plan_usage::antigravity`): its groups are named by `name`, and a
+/// limit not yet used resets at the epoch, which isn't a time to show.
+fn antigravity_cli_usage_snapshot(report: &serde_json::Value) -> Option<UsageSnapshot> {
+    let groups: Vec<serde_json::Value> = report
+        .get("groups")?
+        .as_array()?
+        .iter()
+        .map(|group| {
+            let buckets: Vec<serde_json::Value> = group
+                .get("buckets")
+                .and_then(|b| b.as_array())
+                .into_iter()
+                .flatten()
+                .map(|bucket| {
+                    let mut bucket = bucket.clone();
+                    let epoch = bucket
+                        .get("reset_time")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.starts_with("1970-"));
+                    if epoch && let Some(map) = bucket.as_object_mut() {
+                        map.remove("reset_time");
+                    }
+                    bucket
+                })
+                .collect();
+            serde_json::json!({ "displayName": group.get("name").cloned().unwrap_or_default(), "buckets": buckets })
+        })
+        .collect();
+    let snapshot = antigravity_usage_snapshot(&serde_json::json!({ "groups": groups }))?;
+    (!snapshot.windows.is_empty()).then_some(snapshot)
+}
+
+fn antigravity_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
+    zeron_proto::plan_usage::antigravity(body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
         plan_label,
+        codex_reset_credits: None,
+    })
+}
+
+/// Codex `/wham/usage`: primary/secondary windows + the live plan.
+fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
+    zeron_proto::plan_usage::codex(body).map(|(windows, plan_label)| UsageSnapshot {
+        windows,
+        plan_label,
+        codex_reset_credits: None,
     })
 }
 
 /// Windows from Claude's `/api/oauth/usage`: the 5-hour session and weekly
 /// buckets, each a 0-100 `utilization` with an RFC3339 `resets_at`.
 fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
-    let mut windows = Vec::new();
-    for (key, label) in [("five_hour", "Session"), ("seven_day", "Week")] {
-        if let Some(w) = body.get(key)
-            && let Some(utilization) = w.get("utilization").and_then(|v| v.as_f64())
-        {
-            windows.push(AgentUsageWindow {
-                label: label.to_string(),
-                used_fraction: (utilization / 100.0) as f32,
-                resets_at: parse_when(w.get("resets_at")),
-            });
-        }
-    }
-    (!windows.is_empty()).then_some(UsageSnapshot {
+    zeron_proto::plan_usage::claude(body).map(|windows| UsageSnapshot {
         windows,
         plan_label: None,
+        codex_reset_credits: None,
+    })
+}
+
+/// The plan's two monthly buckets as Cursor itself reports them: first-party
+/// models (Composer, Grok, ...; `autoPercentUsed`) and third-party API models
+/// (`apiPercentUsed`). `totalSpend / limit` is wrong once bonus usage is
+/// granted on top of the paid allowance (it counts the bonus against the limit:
+/// 63989 / 7000 = 914% when Cursor shows 49%), so these are read as given.
+fn cursor_bucket_windows(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
+    let Some(plan) = body.get("planUsage") else {
+        return Vec::new();
+    };
+    let resets_at = json_ms(body.get("billingCycleEnd"));
+    [
+        (zeron_proto::CURSOR_USAGE_CURSOR, "autoPercentUsed"),
+        (zeron_proto::CURSOR_USAGE_OTHER, "apiPercentUsed"),
+    ]
+    .into_iter()
+    .filter_map(|(label, field)| {
+        let percent = plan.get(field).and_then(|v| v.as_f64())?;
+        Some(AgentUsageWindow {
+            label: label.to_string(),
+            used_fraction: (percent / 100.0).clamp(0.0, 1.0) as f32,
+            resets_at,
+        })
+    })
+    .collect()
+}
+
+/// `GetSandUsageStatus`: the Grok Bot plan's weekly quota. `usagePercent` is
+/// read on the same 0-100 scale as the plan buckets (observed 0.177784 an hour
+/// into a fresh period), not as a 0-1 fraction.
+fn cursor_grok_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
+    let percent = body.get("usagePercent").and_then(|v| v.as_f64())?;
+    Some(AgentUsageWindow {
+        label: zeron_proto::CURSOR_USAGE_GROK.to_string(),
+        used_fraction: (percent / 100.0).clamp(0.0, 1.0) as f32,
+        resets_at: body
+            .get("nextResetTimestampUtc")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc)),
     })
 }
 
@@ -4264,6 +6156,344 @@ fn wire_login_child(mut child: zeron_harness::process::Child) -> LoginChildHandl
         });
     }
     (child, output, exit)
+}
+
+/// The user-facing reason a login child exited without credentials: its last
+/// output line, redacted (a CLI's last words can carry a url or a code).
+fn login_child_failure(code: Option<i32>, output: &Mutex<String>) -> String {
+    if code == Some(0) {
+        return "The sign-in finished without credentials.".into();
+    }
+    let output = lock(output);
+    let last = strip_ansi(&output)
+        .trim()
+        .lines()
+        .last()
+        .unwrap_or("sign-in failed")
+        .to_string();
+    zeron_harness::redact::redact_output(&last)
+}
+
+/// Wait for a captured `codex login` to write a ChatGPT token set into its
+/// throwaway home. An API-key login can't be refreshed by the vault, so it
+/// is refused rather than uploaded.
+async fn await_codex_capture(
+    auth_file: &Path,
+    output: &Mutex<String>,
+    exit: &Mutex<Option<Option<i32>>>,
+    state: &Mutex<TaskLoginState>,
+) -> Result<serde_json::Value, String> {
+    let complete = |auth: &serde_json::Value| {
+        let tokens = auth.get("tokens")?;
+        ["id_token", "access_token", "refresh_token"]
+            .iter()
+            .all(|k| {
+                tokens
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.is_empty())
+            })
+            .then_some(())
+    };
+    loop {
+        // Read before checking exit: the CLI may write and exit in one tick.
+        let exited = *lock(exit);
+        if let Some(auth) = read_json(auth_file) {
+            if complete(&auth).is_some() {
+                return Ok(auth);
+            }
+            if auth.get("OPENAI_API_KEY").is_some() && auth.get("tokens").is_none() {
+                return Err(
+                    "Codex signed in with an API key, which Cloud can't refresh — sign \
+                            in with ChatGPT, or save the key as an OpenAI API key instead."
+                        .into(),
+                );
+            }
+        }
+        if let Some(code) = exited {
+            return Err(login_child_failure(code, output));
+        }
+        {
+            let mut state = lock(state);
+            if state.url.is_none() {
+                state.url = scan_openai_url(&lock(output));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// A captured Cursor sign-in's upload, once the shim minted its key into
+/// `home/auth.json`: `{provider: "cursor-key", material: {key, expiresAt?}}`.
+fn cursor_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    let Some(auth) = read_json(&home.join("auth.json")) else {
+        return Ok(None);
+    };
+    let Some(key) = str_field(&auth, "apiKey") else {
+        return Ok(None);
+    };
+    let mut material = serde_json::json!({ "key": key });
+    if let Some(expires_at) = auth.get("apiKeyExpiresAtMs").and_then(|v| v.as_i64()) {
+        material["expiresAt"] = serde_json::json!(expires_at);
+    }
+    let mut upload = serde_json::json!({ "provider": "cursor-key", "material": material });
+    if let Some(email) = str_field(&auth, "email") {
+        upload["profile"] = serde_json::json!({ "email": email });
+    }
+    Ok(Some(upload))
+}
+
+/// A captured Grok sign-in's upload, once `grok login` wrote a complete xAI
+/// token set to `home/auth.json`: `{provider: "grok", material: {grokAuth,
+/// scope}, profile}` — the one issuer entry the agent would use, refresh
+/// token included (the vault becomes its only refresher).
+fn grok_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    let Some(auth) = read_json(&home.join("auth.json")) else {
+        return Ok(None);
+    };
+    let Some(detected) = stores::parse_grok_auth(auth) else {
+        return Ok(None);
+    };
+    let (Some(entry), Some(scope)) = (detected.credentials, detected.store_key) else {
+        return Ok(None);
+    };
+    if str_field(&entry, "refresh_token").is_none() {
+        // Written in two steps by some builds: wait for the whole set.
+        return Ok(None);
+    }
+    let mut profile = serde_json::Map::new();
+    let email = &detected.profile.email;
+    if email.contains('@') {
+        profile.insert("email".into(), serde_json::json!(email));
+    }
+    if let Some(name) = &detected.profile.display_name {
+        profile.insert("displayName".into(), serde_json::json!(name));
+    }
+    if let Some(plan) = &detected.profile.plan {
+        profile.insert("plan".into(), serde_json::json!(plan));
+    }
+    Ok(Some(serde_json::json!({
+        "provider": "grok",
+        "material": { "grokAuth": entry, "scope": scope },
+        "profile": profile,
+    })))
+}
+
+/// The email a JWT names, if it is one with an `email` claim.
+fn jwt_email(token: Option<&str>) -> Option<String> {
+    let claims = jwt_claims(token?)?;
+    str_field(&claims, "email").filter(|email| email.contains('@'))
+}
+
+/// `profile` with the email, when there is one.
+fn email_profile(email: Option<String>) -> serde_json::Value {
+    match email {
+        Some(email) => serde_json::json!({ "email": email }),
+        None => serde_json::json!({}),
+    }
+}
+
+/// A captured Hermes Nous Portal sign-in, once `hermes auth add nous` wrote
+/// a complete token set to `home/auth.json` (`providers.nous`): `{provider:
+/// "nous", material: {nousAuth}, profile}`, refresh token included (the
+/// vault becomes its only refresher).
+fn hermes_nous_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    let Some(auth) = read_json(&home.join("auth.json")) else {
+        return Ok(None);
+    };
+    let record = &auth["providers"]["nous"];
+    if str_field(record, "access_token").is_none() || str_field(record, "refresh_token").is_none()
+    {
+        return Ok(None);
+    }
+    let email = jwt_email(record["access_token"].as_str());
+    Ok(Some(serde_json::json!({
+        "provider": "nous",
+        "material": { "nousAuth": record },
+        "profile": email_profile(email),
+    })))
+}
+
+/// A captured Hermes xAI sign-in (`providers["xai-oauth"]`, its `tokens`
+/// complete): `{provider: "xai-oauth", material: {xaiOauth}, profile}`.
+fn hermes_xai_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    let Some(auth) = read_json(&home.join("auth.json")) else {
+        return Ok(None);
+    };
+    let record = &auth["providers"]["xai-oauth"];
+    let tokens = &record["tokens"];
+    if str_field(tokens, "access_token").is_none() || str_field(tokens, "refresh_token").is_none()
+    {
+        return Ok(None);
+    }
+    let email = jwt_email(tokens["id_token"].as_str())
+        .or_else(|| jwt_email(tokens["access_token"].as_str()));
+    Ok(Some(serde_json::json!({
+        "provider": "xai-oauth",
+        "material": { "xaiOauth": record },
+        "profile": email_profile(email),
+    })))
+}
+
+/// A captured Antigravity Google sign-in, once its server saved the token
+/// file under the throwaway `GEMINI_HOME`: `{provider: "antigravity",
+/// material: {antigravityToken}}` (the blob names no account; the caller
+/// adds the profile it can look up).
+fn antigravity_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
+    if let Some(blob) = read_json(&zeron_harness::acp::antigravity_oauth_token_file(home))
+        && is_unified_antigravity_token(&blob)
+    {
+        return Ok(Some(serde_json::json!({
+            "provider": "antigravity",
+            "material": { "antigravityToken": blob },
+        })));
+    }
+    let Some(blob) = read_json(&zeron_harness::acp::antigravity_token_file(home)) else {
+        return Ok(None);
+    };
+    if str_field(&blob, "refresh_token").is_none() || str_field(&blob, "client_id").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::json!({
+        "provider": "antigravity",
+        "material": { "antigravityToken": blob },
+    })))
+}
+
+/// A captured Muse sign-in: its whole `auth.json` once it holds a Meta
+/// login (`{provider: "muse", material: {museAuth}, profile}`). The record
+/// is found wherever Muse nests it (`providers.meta`), by its access token.
+pub(crate) fn muse_capture(file: &Path) -> Option<serde_json::Value> {
+    let auth = read_json(file)?;
+    let login = muse_login_record(&auth)?;
+    let mut profile = serde_json::Map::new();
+    if let Some(email) = str_field(login, "user_email").filter(|e| e.contains('@')) {
+        profile.insert("email".into(), serde_json::json!(email));
+    }
+    if let Some(name) = str_field(login, "user_full_name") {
+        profile.insert("displayName".into(), serde_json::json!(name));
+    }
+    Some(serde_json::json!({
+        "provider": "muse",
+        "material": { "museAuth": auth },
+        "profile": profile,
+    }))
+}
+
+/// Muse's Meta login inside its `auth.json`: `providers.meta` when it is
+/// there, else the first object holding an `access_token` (the nesting is
+/// Muse's to change).
+fn muse_login_record(auth: &serde_json::Value) -> Option<&serde_json::Value> {
+    let meta = &auth["providers"]["meta"];
+    if str_field(meta, "access_token").is_some() {
+        return Some(meta);
+    }
+    fn find(value: &serde_json::Value, depth: usize) -> Option<&serde_json::Value> {
+        let map = value.as_object()?;
+        if map
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !t.is_empty())
+        {
+            return Some(value);
+        }
+        if depth == 0 {
+            return None;
+        }
+        map.values().find_map(|v| find(v, depth - 1))
+    }
+    find(auth, 3)
+}
+
+/// Kills a captured sign-in's CLI when its task ends or is aborted (cancel,
+/// a superseding sign-in, engine shutdown).
+struct KillOnDrop(Arc<Mutex<Option<zeron_harness::process::Child>>>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = lock(&self.0).as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// A Cloud sign-in's throwaway home past its sign-in. Off the disk before
+/// the upload — the credential lives on only in the task's memory until the
+/// capturer has it — unless the new account's models are discovered there
+/// once the vault has it (`sign_in_catalog`): then it's shredded as that
+/// discovery ends, in seconds, on a task of its own.
+enum SignInHome {
+    Shredded,
+    Kept(HarnessId, ShredOnDrop, CatalogPublisher),
+}
+
+impl SignInHome {
+    fn keep(harness: HarnessId, shred: ShredOnDrop, catalog: Option<CatalogPublisher>) -> Self {
+        match catalog.filter(|_| crate::sign_in_catalog::discovers_at_sign_in(harness)) {
+            Some(catalog) => Self::Kept(harness, shred, catalog),
+            None => Self::Shredded,
+        }
+    }
+
+    /// The upload's done (`outcome`): discover and keep the models when it
+    /// went; the home goes either way.
+    fn after_upload(self, outcome: &Result<(), String>) {
+        if let (Self::Kept(harness, shred, catalog), Ok(())) = (self, outcome) {
+            let env = crate::sign_in_catalog::home_env(harness, &shred.0);
+            crate::sign_in_catalog::discover_then_publish(harness, env, shred, Some(catalog));
+        }
+    }
+}
+
+/// Securely deletes a captured sign-in's throwaway home when dropped: every
+/// regular file is overwritten with zeros and synced before the tree is
+/// removed. Best effort by nature — copy-on-write filesystems and SSD wear
+/// levelling may keep old blocks — but nothing readable stays behind under
+/// the path, and a crash leaves only `.login-*` dirs the startup sweep
+/// reclaims.
+struct ShredOnDrop(PathBuf);
+
+impl Drop for ShredOnDrop {
+    fn drop(&mut self) {
+        shred_dir(&self.0);
+    }
+}
+
+fn shred_dir(dir: &Path) {
+    fn overwrite(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                overwrite(&entry.path());
+            } else if kind.is_file()
+                && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(entry.path())
+                && let Ok(meta) = file.metadata()
+            {
+                use std::io::Write;
+                let zeros = [0u8; 4096];
+                let mut left = meta.len();
+                while left > 0 {
+                    let n = left.min(zeros.len() as u64) as usize;
+                    if file.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    left -= n as u64;
+                }
+                let _ = file.sync_all();
+            }
+        }
+    }
+    overwrite(dir);
+    if let Err(error) = std::fs::remove_dir_all(dir)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), %error, "could not remove a sign-in home");
+    }
 }
 
 /// Wait briefly for the login child to print its authorize URL (empty when it
@@ -4533,7 +6763,212 @@ fn stage_file_atomic(
 
 #[cfg(test)]
 mod tests {
+
+    /// A start retries a probe that failed on a reply the last build couldn't
+    /// read; any other failure keeps its backoff.
+    #[test]
+    fn a_start_retries_format_errors_only() {
+        let failed = |error: ProbeError| UsageEntry {
+            error: Some(error),
+            retry_at: Some(now_ms() + 60_000),
+            ..Default::default()
+        };
+        let entries = HashMap::from([
+            ("schema".to_string(), failed(ProbeError::Schema)),
+            ("limited".to_string(), failed(ProbeError::RateLimited { retry_after_secs: Some(600) })),
+        ]);
+        let entries = retry_format_errors(entries);
+        assert_eq!(entries["schema"].retry_at, None);
+        assert!(entries["limited"].retry_at.is_some());
+    }
+
+    /// A Cloud sign-in's home is gone before its upload, unless its agent's
+    /// new account has its models discovered there: then it stays through
+    /// the upload, the models go to the publisher, and it's gone as
+    /// discovery ends. A failed upload, or an agent that reaches several
+    /// providers (Hermes), keeps nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sign_in_home_stays_only_for_its_new_accounts_models() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = |name: &str| {
+            let home = dir.path().join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("auth.json"), "{}").unwrap();
+            home
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(HarnessId, Vec<String>)>();
+        let publisher: CatalogPublisher = Arc::new(move |harness, models: Vec<zeron_proto::Model>| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send((harness, models.into_iter().map(|m| m.id).collect()));
+            })
+        });
+
+        let plain = home("plain");
+        let kept = SignInHome::keep(HarnessId::Grok, ShredOnDrop(plain.clone()), None);
+        assert!(!plain.exists(), "no publisher: gone before the upload");
+        kept.after_upload(&Ok(()));
+
+        let hermes = home("hermes");
+        let _kept = SignInHome::keep(HarnessId::Hermes, ShredOnDrop(hermes.clone()), Some(publisher.clone()));
+        assert!(!hermes.exists(), "Hermes reaches several providers: nothing to discover");
+
+        let failed = home("failed");
+        let kept = SignInHome::keep(HarnessId::Grok, ShredOnDrop(failed.clone()), Some(publisher.clone()));
+        assert!(failed.exists(), "kept through the upload");
+        kept.after_upload(&Err("refused".into()));
+        assert!(!failed.exists(), "a failed upload: gone, nothing discovered");
+
+        // The child lists models only when pointed at the home, and only
+        // while it's still there.
+        let grok = home("grok");
+        let script = dir.path().join("engine");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n[ \"$GROK_HOME\" = \"{}\" ] && [ -f \"$GROK_HOME/auth.json\" ] && echo '[{{\"id\":\"grok-4.7\",\"label\":\"Grok 4.7\"}}]'\n",
+                grok.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sign_in_catalog::test_exe::set(Some(script));
+        let kept = SignInHome::keep(HarnessId::Grok, ShredOnDrop(grok.clone()), Some(publisher));
+        kept.after_upload(&Ok(()));
+        let published = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        crate::sign_in_catalog::test_exe::set(None);
+        assert_eq!(published, (HarnessId::Grok, vec!["grok-4.7".to_string()]));
+        assert!(!grok.exists(), "gone once discovery ended");
+        assert!(rx.try_recv().is_err(), "nothing else was published");
+    }
     use super::*;
+
+    /// A Keychain the engine can't use (the search and the write both
+    /// refused, as reported from an engine outside the login session) must
+    /// not leave Claude Code signed out: the login lands in its credentials
+    /// file, Claude Code's own fallback. An item it can't update would shadow
+    /// that file, so then it errs with the way out.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let security = dir.path().join("security");
+        let item = dir.path().join("item-exists");
+        std::fs::write(
+            &security,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                 find-generic-password) [ -f '{}' ] && exit 0; exit 44 ;;\n\
+                 add-generic-password) echo 'security: SecKeychainSearchCreateFromAttributes: One or more parameters passed to a function were not valid.' >&2;\n\
+                   echo 'security: SecKeychainItemCreateFromContent (<default>): Unable to obtain authorization for this operation.' >&2; exit 1 ;;\n\
+                 esac\nexit 1\n",
+                item.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.claude_keychain_service = Some("Claude Code-credentials-test".into());
+        let accounts = AgentAccounts::new(config.clone());
+        let creds =
+            serde_json::json!({ "claudeAiOauth": { "accessToken": "a", "refreshToken": "r" } });
+
+        accounts
+            .write_claude_credentials(&creds)
+            .await
+            .expect("falls back to the file");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config.claude_creds_file()).unwrap()).unwrap();
+        assert_eq!(written, creds);
+        assert_eq!(
+            std::fs::metadata(config.claude_creds_file())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Read back the same way Claude Code would: Keychain empty → the file.
+        assert_eq!(
+            accounts.read_claude_credentials().await.0,
+            Some(creds.clone())
+        );
+
+        std::fs::remove_file(config.claude_creds_file()).unwrap();
+        std::fs::write(&item, "").unwrap();
+        let err = accounts.write_claude_credentials(&creds).await.unwrap_err();
+        assert!(err.to_string().contains("/login"), "{err}");
+        assert!(
+            !config.claude_creds_file().exists(),
+            "no file the Keychain item would shadow"
+        );
+
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn codex_reset_credits_include_only_available_codex_resets() {
+        let body = serde_json::json!({
+            "available_count": 2,
+            "credits": [
+                {
+                    "id": "credit-1",
+                    "reset_type": "codex_rate_limits",
+                    "status": "available",
+                    "title": "Full reset (Weekly + 5 hr)",
+                    "expires_at": "2026-10-04T02:01:00Z"
+                },
+                { "id": "credit-2", "reset_type": "future_type", "status": "available" },
+                { "id": "credit-3", "reset_type": "codex_rate_limits", "status": "redeemed" }
+            ]
+        });
+        let parsed = parse_codex_reset_credits(&body).unwrap();
+        assert_eq!(parsed.available_count, 1);
+        assert_eq!(parsed.credits.len(), 1);
+        assert_eq!(parsed.credits[0].id, "credit-1");
+        assert_eq!(parsed.credits[0].title, "Full reset (Weekly + 5 hr)");
+        assert_eq!(
+            parsed.credits[0].expires_at,
+            Some("2026-10-04T02:01:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn codex_reset_auth_rejects_an_account_mismatch() {
+        let claims = serde_json::json!({
+            "email": "alice@example.com",
+            "https://api.openai.com/auth": { "chatgpt_account_id": "account-alice" }
+        });
+        let id_token = format!("x.{}.x", BASE64_URL.encode(claims.to_string()));
+        let credentials = serde_json::json!({
+            "tokens": {
+                "id_token": id_token,
+                "access_token": "access-token",
+                "account_id": "account-bob"
+            }
+        });
+        let detected = parse_codex_auth(credentials.clone()).unwrap();
+        let mut slot = Slot {
+            id: slot_id_for(HarnessId::Codex, &detected.account_key),
+            harness: HarnessId::Codex,
+            account_key: detected.account_key,
+            profile: detected.profile,
+            credentials,
+            claude_config: None,
+            saved_at: 0,
+            created_at: None,
+            store_key: None,
+        };
+        assert!(codex_slot_auth(&slot).is_err());
+        slot.credentials["tokens"]["account_id"] = serde_json::json!("account-alice");
+        assert_eq!(codex_slot_auth(&slot).unwrap().1, "account-alice");
+    }
 
     #[test]
     fn plan_labels() {
@@ -4596,6 +7031,41 @@ mod tests {
         // the UI then says "Usage unavailable" instead of showing nothing.
         assert!(claude_usage_windows(&serde_json::json!({ "extra_usage": {} })).is_none());
         assert!(claude_usage_windows(&serde_json::json!({ "five_hour": {} })).is_none());
+    }
+
+    #[test]
+    fn cursor_buckets_read_cursors_own_percentages_not_spend_over_limit() {
+        // Observed Pro+ payload: $570 of bonus spend on a $70 allowance.
+        let body = serde_json::json!({
+            "billingCycleEnd": "1794158314000",
+            "planUsage": {
+                "totalSpend": 63989, "includedSpend": 7000, "bonusSpend": 56989,
+                "limit": 7000,
+                "autoPercentUsed": 48.918, "apiPercentUsed": 48.064,
+                "totalPercentUsed": 48.847,
+            },
+        });
+        let windows = cursor_bucket_windows(&body);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "Cursor");
+        assert!((windows[0].used_fraction - 0.48918).abs() < 1e-4);
+        assert_eq!(windows[1].label, "Other");
+        assert!((windows[1].used_fraction - 0.48064).abs() < 1e-4);
+        assert!(windows[0].resets_at.is_some());
+        assert!(cursor_bucket_windows(&serde_json::json!({ "planUsage": {} })).is_empty());
+    }
+
+    #[test]
+    fn cursor_grok_window_is_weekly_percent() {
+        let window = cursor_grok_window(&serde_json::json!({
+            "usagePercent": 0.177784,
+            "nextResetTimestampUtc": "2026-11-04T18:46:22.484Z",
+        }))
+        .expect("window");
+        assert_eq!(window.label, "Grok");
+        assert!((window.used_fraction - 0.00177784).abs() < 1e-7);
+        assert_eq!(window.resets_at.unwrap().timestamp(), 1_793_817_982);
+        assert!(cursor_grok_window(&serde_json::json!({})).is_none());
     }
 
     #[test]
@@ -4845,6 +7315,7 @@ mod probe_tests {
                 resets_at: None,
             }],
             plan_label: None,
+            codex_reset_credits: None,
         }
     }
 
@@ -5064,98 +7535,6 @@ mod login_tests {
     fn write(path: &Path, contents: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, contents).unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_login_retries_import_without_redeeming_or_writing_local_credentials() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let account = |id: &str| serde_json::json!({"account": {
-            "id": "shared-account", "provider": "anthropic", "providerAccountId": id,
-            "status": "connected"
-        }}).to_string();
-        let responses = vec![
-            ("200 OK", serde_json::json!({
-                "access_token": "access", "refresh_token": "refresh", "expires_in": 3600,
-                "account": {"email_address": "new@example.com", "uuid": "acct-new"}
-            }).to_string()),
-            ("503 Service Unavailable", "{}".into()), // Optional provider profile.
-            ("503 Service Unavailable", "{}".into()), // Agent Auth did not acknowledge.
-            ("200 OK", account("wrong-account")),
-            ("200 OK", account("acct-new")),
-        ];
-        let server = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, body) in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut chunk = [0; 4096];
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    assert_ne!(n, 0);
-                    bytes.extend_from_slice(&chunk[..n]);
-                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&bytes[..end]);
-                        let length = headers.lines().filter_map(|line| line.split_once(':'))
-                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                            .map(|(_, value)| value.trim().parse::<usize>().unwrap()).unwrap_or(0);
-                        if bytes.len() >= end + 4 + length { break; }
-                    }
-                }
-                requests.push(String::from_utf8(bytes).unwrap());
-                socket.write_all(http_response(status, &[("Content-Type", "application/json")], &body).as_bytes()).await.unwrap();
-                socket.shutdown().await.unwrap();
-            }
-            requests
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        write(&config.claude_creds_file(), "live-claude");
-        write(&config.claude_config_file, "live-profile");
-        write(&config.codex_auth_file(), "live-codex");
-        let accounts = AgentAccounts::with_endpoints(config.clone(), ProbeEndpoints {
-            claude_token: format!("{origin}/token"), claude_profile: format!("{origin}/profile"),
-            ..Default::default()
-        }, Default::default());
-        let remote = crate::scaffold::ScaffoldClient::new(&origin, "project", Arc::new(zeron_rpc::StaticToken("controller".into()))).unwrap();
-        let start = accounts.start_shared_login(HarnessId::ClaudeCode).await.unwrap();
-        assert!(accounts.complete_login(&start.login_id, "code").await.is_err());
-        assert!(accounts.poll_login(&start.login_id).await.is_err());
-        assert!(accounts.complete_shared_login(&remote, &start.login_id, "code#wrong-state").await.is_err());
-        assert!(accounts.complete_shared_login(&remote, &start.login_id, "one-use-code").await.is_err());
-        assert!(lock(&accounts.inner.shared_logins).get(&start.login_id).unwrap().is_some());
-        assert_eq!(accounts.poll_shared_login(&remote, &start.login_id).await.unwrap().status, AgentLoginStatus::Pending);
-        assert_eq!(accounts.poll_shared_login(&remote, &start.login_id).await.unwrap().status, AgentLoginStatus::Done);
-        assert!(!lock(&accounts.inner.shared_logins).contains_key(&start.login_id));
-        assert!(!lock(&accounts.inner.flows).contains_key(&start.login_id));
-        assert!(!config.root_dir().exists(), "managed OAuth must not create steady-state slots");
-        assert_eq!(std::fs::read_to_string(config.claude_creds_file()).unwrap(), "live-claude");
-        assert_eq!(std::fs::read_to_string(&config.claude_config_file).unwrap(), "live-profile");
-        assert_eq!(std::fs::read_to_string(config.codex_auth_file()).unwrap(), "live-codex");
-        let requests = server.await.unwrap();
-        assert_eq!(requests.iter().filter(|request| request.starts_with("POST /token ")).count(), 1);
-        assert_eq!(requests.iter().filter(|request| request.starts_with("POST /api/agent-accounts/import ")).count(), 3);
-        let cancelled = accounts.start_shared_login(HarnessId::ClaudeCode).await.unwrap();
-        accounts.cancel_shared_login(&cancelled.login_id).await;
-        assert!(!lock(&accounts.inner.flows).contains_key(&cancelled.login_id));
-        assert!(!lock(&accounts.inner.shared_logins).contains_key(&cancelled.login_id));
-    }
-
-    #[tokio::test]
-    async fn antigravity_shared_task_completion_waits_for_import_acknowledgement() {
-        let tmp = tempfile::tempdir().unwrap();
-        let accounts = AgentAccounts::new(config(tmp.path()));
-        let login_id = "shared-google-login";
-        lock(&accounts.inner.shared_logins).insert(login_id.into(), None);
-        lock(&accounts.inner.flows).insert(login_id.into(), LoginFlow::Task {
-            harness: HarnessId::Antigravity, started_at: Instant::now(),
-            state: Arc::new(Mutex::new(TaskLoginState { outcome: Some(Ok(())), ..Default::default() })),
-            handle: tokio::spawn(async {}), home: None, port: None,
-        });
-        let poll = accounts.poll_task_login(login_id).unwrap();
-        assert_eq!(poll.status, AgentLoginStatus::Pending);
-        assert!(lock(&accounts.inner.shared_logins).contains_key(login_id));
-        accounts.cancel_login(login_id);
     }
 
     #[test]
@@ -5455,6 +7834,230 @@ mod login_tests {
         AgentAccounts::with_endpoints(config(root), endpoints, Default::default())
     }
 
+    /// Answers every request with `status`/`body`, counting them.
+    async fn fixed_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0u8; 16 * 1024];
+                let _ = socket.read(&mut request).await;
+                // (A preview scan elsewhere in the test process probes every
+                // local listener with `HEAD /`: not counted.)
+                if !request.starts_with(b"HEAD ") {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = socket
+                    .write_all(
+                        http_response(status, &[("Content-Type", "application/json")], body)
+                            .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        (url, hits)
+    }
+
+    fn claude_slot(uuid: &str, email: &str, refresh: &str, expires_at: i64) -> Slot {
+        Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, uuid),
+            harness: HarnessId::ClaudeCode,
+            account_key: uuid.into(),
+            profile: SlotProfile {
+                email: email.into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({ "claudeAiOauth": {
+                "accessToken": format!("at-{refresh}"),
+                "refreshToken": refresh,
+                "expiresAt": expires_at,
+            }}),
+            claude_config: Some(serde_json::json!({
+                "oauthAccount": { "accountUuid": uuid, "emailAddress": email },
+            })),
+            saved_at: now_ms(),
+            created_at: None,
+            store_key: None,
+        }
+    }
+
+    #[test]
+    fn an_older_claude_rotation_is_recognised() {
+        let pair = |refresh: &str, expires: serde_json::Value| serde_json::json!({ "claudeAiOauth": { "refreshToken": refresh, "expiresAt": expires } });
+        assert!(claude_login_is_older(
+            &pair("old", 10.into()),
+            &pair("new", 20.into())
+        ));
+        // The same pair, a newer one, or unknown expiries never count.
+        assert!(!claude_login_is_older(
+            &pair("new", 10.into()),
+            &pair("new", 20.into())
+        ));
+        assert!(!claude_login_is_older(
+            &pair("newer", 30.into()),
+            &pair("new", 20.into())
+        ));
+        assert!(!claude_login_is_older(
+            &pair("old", 0.into()),
+            &pair("new", 20.into())
+        ));
+        assert!(!claude_login_is_older(
+            &pair("old", serde_json::Value::Null),
+            &pair("new", 20.into())
+        ));
+        assert!(!claude_login_is_older(
+            &serde_json::json!({}),
+            &pair("new", 20.into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stale_live_read_never_replaces_a_newer_claude_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        write_live_claude(tmp.path(), "acct-a", "a@example.com", "stale");
+        let newer = claude_slot("acct-a", "a@example.com", "rotated", now_ms() + 3_600_000);
+        accounts.write_slot(&newer).unwrap();
+
+        accounts.list(false).await.unwrap();
+        let slot = accounts
+            .read_slot(HarnessId::ClaudeCode, &newer.id)
+            .unwrap();
+        assert_eq!(slot.credentials["claudeAiOauth"]["refreshToken"], "rotated");
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_spent_claude_login_is_refused_and_the_live_one_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (token_url, hits) =
+            fixed_server("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let endpoints = ProbeEndpoints {
+            claude_token: token_url,
+            ..Default::default()
+        };
+        let accounts =
+            AgentAccounts::with_endpoints(config(tmp.path()), endpoints, Default::default());
+        write_live_claude(tmp.path(), "acct-a", "a@example.com", "live");
+        let dead = claude_slot("acct-b", "b@example.com", "spent", now_ms() - 60_000);
+        accounts.write_slot(&dead).unwrap();
+
+        let err = accounts
+            .activate(HarnessId::ClaudeCode, &dead.id)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let live = read_json(&config(tmp.path()).claude_creds_file()).unwrap();
+        assert_eq!(live["claudeAiOauth"]["accessToken"], "live");
+        let cfg = read_json(&config(tmp.path()).claude_config_file).unwrap();
+        assert_eq!(cfg["oauthAccount"]["accountUuid"], "acct-a");
+        // Claude Code's refresh locks are released.
+        for lock in
+            zeron_harness::claude::refresh_lock::lock_paths(&config(tmp.path()).claude_config_dir)
+        {
+            assert!(!lock.exists(), "{}", lock.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claude_switch_waits_for_a_refresh_in_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        write_live_claude(tmp.path(), "acct-a", "a@example.com", "live");
+        let other = claude_slot("acct-b", "b@example.com", "rt-b", now_ms() + 3_600_000);
+        accounts.write_slot(&other).unwrap();
+        // A Claude Code process is saving a refreshed pair.
+        let claude_dir = config(tmp.path()).claude_config_dir;
+        let [held, _] = zeron_harness::claude::refresh_lock::lock_paths(&claude_dir);
+        std::fs::create_dir_all(&held).unwrap();
+
+        let switch = tokio::spawn({
+            let accounts = accounts.clone();
+            let id = other.id.clone();
+            async move { accounts.activate(HarnessId::ClaudeCode, &id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let live = read_json(&config(tmp.path()).claude_creds_file()).unwrap();
+        assert_eq!(
+            live["claudeAiOauth"]["accessToken"], "live",
+            "swapped mid-refresh"
+        );
+
+        std::fs::remove_dir(&held).unwrap();
+        switch.await.unwrap().unwrap();
+        let live = read_json(&config(tmp.path()).claude_creds_file()).unwrap();
+        assert_eq!(live["claudeAiOauth"]["refreshToken"], "rt-b");
+        assert_eq!(live["mcpOAuth"]["server"], "keep");
+    }
+
+    #[tokio::test]
+    async fn the_live_claude_grant_is_never_refreshed_when_its_identity_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (usage_url, _) = fixed_server("401 Unauthorized", "{}").await;
+        let (token_url, refreshes) = fixed_server(
+            "200 OK",
+            r#"{"access_token":"x","refresh_token":"y","expires_in":3600}"#,
+        )
+        .await;
+        let endpoints = ProbeEndpoints {
+            claude_usage: usage_url,
+            claude_token: token_url,
+            ..Default::default()
+        };
+        let accounts =
+            AgentAccounts::with_endpoints(config(tmp.path()), endpoints, Default::default());
+        write_live_claude(tmp.path(), "acct-a", "a@example.com", "live");
+        accounts.list(false).await.unwrap();
+        // Claude Code is mid-rewrite of ~/.claude.json: no live identity, so
+        // the slot reads as inactive — but it shares the CLI's refresh token.
+        write(&config(tmp.path()).claude_config_file, "{\"oauthAcc");
+
+        accounts.list(true).await.unwrap();
+        assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let slot = accounts
+            .read_slot(
+                HarnessId::ClaudeCode,
+                &slot_id_for(HarnessId::ClaudeCode, "acct-a"),
+            )
+            .unwrap();
+        assert_eq!(slot.credentials["claudeAiOauth"]["refreshToken"], "rt");
+    }
+
+    #[tokio::test]
+    async fn a_saved_claude_slot_refresh_records_the_new_refresh_token_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (token_url, _) = fixed_server(
+            "200 OK",
+            r#"{"access_token":"fresh","refresh_token":"rt2","expires_in":3600,"refresh_token_expires_in":86400}"#,
+        )
+        .await;
+        let endpoints = ProbeEndpoints {
+            claude_token: token_url,
+            ..Default::default()
+        };
+        let accounts =
+            AgentAccounts::with_endpoints(config(tmp.path()), endpoints, Default::default());
+        let mut slot = claude_slot("acct-b", "b@example.com", "rt1", now_ms() - 60_000);
+        slot.credentials["claudeAiOauth"]["refreshTokenExpiresAt"] = 1.into();
+        accounts.write_slot(&slot).unwrap();
+
+        let fresh = accounts.revive_claude_slot(slot).await.unwrap();
+        let oauth = &fresh.credentials["claudeAiOauth"];
+        assert_eq!(oauth["accessToken"], "fresh");
+        assert_eq!(oauth["refreshToken"], "rt2");
+        assert!(oauth["refreshTokenExpiresAt"].as_i64().unwrap() > now_ms() + 80_000_000);
+    }
+
     #[tokio::test]
     async fn re_signing_in_the_live_account_replaces_its_dead_tokens() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5579,6 +8182,52 @@ mod login_tests {
     }
 
     #[tokio::test]
+    async fn a_relayed_callback_reaches_only_the_requesters_login_port() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = zeron_preview::login::CallbackRoutes::default();
+        let accounts = AgentAccounts::with_callback_routes(config(tmp.path()), routes.clone());
+        // The CLI's loopback listener, waiting for the browser.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cli = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            socket
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/done\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+        routes.register("login-1", port, "phone", Duration::from_secs(60));
+        // Another device, an unknown login, or a request that isn't a plain
+        // path go nowhere.
+        for (login, requester, path) in [
+            ("login-1", "laptop", "/callback"),
+            ("login-2", "phone", "/callback"),
+            ("login-1", "phone", "/callback HTTP/1.1\r\nX: y"),
+            ("login-1", "phone", "http://evil/"),
+        ] {
+            let refused = accounts.relay_callback(login, requester, path).await;
+            assert!(refused.is_err(), "{login} {requester} {path:?}");
+        }
+        // The phone's relay lands on the CLI exactly as the browser would.
+        let relayed = accounts
+            .relay_callback("login-1", "phone", "/callback?code=abc&state=xyz")
+            .await
+            .unwrap();
+        assert_eq!(relayed.status, 302);
+        assert_eq!(
+            relayed.location.as_deref(),
+            Some("https://example.com/done")
+        );
+        let request = cli.await.unwrap();
+        assert!(request.starts_with("GET /callback?code=abc&state=xyz HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
     async fn a_login_for_another_device_publishes_its_callback_until_it_ends() {
         let tmp = tempfile::tempdir().unwrap();
         let routes = zeron_preview::login::CallbackRoutes::default();
@@ -5596,5 +8245,478 @@ mod login_tests {
         assert!(routes.is_registered(&remote.login_id));
         accounts.cancel_login(&remote.login_id);
         assert!(!routes.is_registered(&remote.login_id));
+    }
+
+    /// A capture sink that records what it is handed (the vault upload in
+    /// production), failing with `fail` when given.
+    fn recording_sink(
+        fail: Option<&'static str>,
+    ) -> (CaptureSink, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let log = got.clone();
+        let sink: CaptureSink = Arc::new(move |value| {
+            let log = log.clone();
+            Box::pin(async move {
+                lock(&log).push(value);
+                fail.map_or(Ok(()), |message| Err(message.to_string()))
+            })
+        });
+        (sink, got)
+    }
+
+    /// [`poll_until_settled`] with room for a spawned CLI's own timing.
+    async fn poll_until_settled_slowly(accounts: &AgentAccounts, login_id: &str) -> AgentLoginPoll {
+        for _ in 0..200 {
+            let poll = accounts.poll_login(login_id).await.unwrap();
+            if poll.status != AgentLoginStatus::Pending {
+                return poll;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("login never settled");
+    }
+
+    fn no_sign_in_homes_left(root: &Path) -> bool {
+        std::fs::read_dir(config(root).root_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .all(|e| !e.file_name().to_string_lossy().starts_with(".login-"))
+            })
+            .unwrap_or(true)
+    }
+
+    #[tokio::test]
+    async fn claude_capture_hands_off_tokens_without_touching_this_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (token_url, _server) = token_server().await;
+        let accounts = loopback_accounts(tmp.path(), token_url);
+        // No live login: a regular sign-in would go live here at once.
+        let (sink, captured) = recording_sink(None);
+        let start = accounts
+            .start_capture_login(HarnessId::ClaudeCode, None, sink)
+            .await
+            .unwrap();
+        assert_eq!(start.mode, AgentLoginMode::Browser);
+        let port = start.callback_port.unwrap();
+        let state = reqwest::Url::parse(&start.url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let response = browser_get(port, &format!("/callback?code=good-code&state={state}")).await;
+        assert!(response.starts_with("HTTP/1.1 302"), "{response}");
+        let poll = poll_until_settled(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
+
+        // The capturer got the claudeAiOauth blob, with the login's
+        // profile beside it (what tells two stored logins apart)…
+        let captured = lock(&captured).clone();
+        assert_eq!(captured.len(), 1);
+        let credential = &captured[0]["credential"];
+        assert_eq!(credential["accessToken"], "access");
+        assert_eq!(credential["refreshToken"], "refresh");
+        assert!(credential["expiresAt"].as_i64().unwrap() > now_ms());
+        assert!(
+            credential["scopes"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(captured[0]["profile"].is_object());
+        // …and nothing landed on this device: no live credentials, no
+        // identity rewrite, no slot, no account row.
+        let config = config(tmp.path());
+        assert!(!config.claude_creds_file().exists());
+        assert!(!config.claude_config_file.exists());
+        assert!(accounts.read_slots(HarnessId::ClaudeCode).is_empty());
+        let snapshot = accounts.list(false).await.unwrap();
+        assert!(
+            !snapshot
+                .accounts
+                .iter()
+                .any(|a| a.harness == HarnessId::ClaudeCode)
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_capture_keeps_the_live_login_and_reports_upload_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (token_url, _server) = token_server().await;
+        let accounts = loopback_accounts(tmp.path(), token_url);
+        write_live_claude(tmp.path(), "acct-bob", "bob@example.com", "bob-token");
+        accounts.list(false).await.unwrap();
+        let live_before = std::fs::read_to_string(config(tmp.path()).claude_creds_file()).unwrap();
+        let slots_before = accounts.read_slots(HarnessId::ClaudeCode).len();
+
+        let (sink, captured) = recording_sink(Some("The vault refused that sign-in."));
+        let start = accounts
+            .start_capture_login(HarnessId::ClaudeCode, None, sink)
+            .await
+            .unwrap();
+        let state = reqwest::Url::parse(&start.url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let page = browser_get(
+            start.callback_port.unwrap(),
+            &format!("/callback?code=good-code&state={state}"),
+        )
+        .await;
+        assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+        assert!(page.contains("The vault refused that sign-in."), "{page}");
+        let poll = poll_until_settled(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Error);
+        assert_eq!(
+            poll.message.as_deref(),
+            Some("The vault refused that sign-in.")
+        );
+        assert_eq!(lock(&captured).len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(config(tmp.path()).claude_creds_file()).unwrap(),
+            live_before,
+            "the live login is never rewritten"
+        );
+        assert_eq!(
+            accounts.read_slots(HarnessId::ClaudeCode).len(),
+            slots_before
+        );
+    }
+
+    /// A stand-in `codex` CLI: prints the authorize url, then writes
+    /// `auth_json` into `$CODEX_HOME/auth.json` and exits.
+    #[cfg(unix)]
+    fn fake_codex(root: &Path, auth_json: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join("fake-codex");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'Starting local login server on http://localhost:1455.' >&2\n\
+                 echo 'https://auth.openai.com/oauth/authorize?response_type=code&state=s' >&2\n\
+                 sleep 0.3\n\
+                 printf '%s' '{auth_json}' > \"$CODEX_HOME/auth.json\"\n\
+                 sleep 0.2\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_capture_uploads_auth_json_and_shreds_the_throwaway_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        accounts.override_cli(
+            HarnessId::Codex,
+            fake_codex(
+                tmp.path(),
+                r#"{"tokens":{"id_token":"id","access_token":"at","refresh_token":"rt","account_id":"acct"},"last_refresh":"2026-10-01T00:00:00Z"}"#,
+            ),
+        );
+        let (sink, captured) = recording_sink(None);
+        let start = accounts
+            .start_capture_login(HarnessId::Codex, None, sink)
+            .await
+            .unwrap();
+        assert!(
+            start.url.starts_with("https://auth.openai.com/"),
+            "{}",
+            start.url
+        );
+        let poll = poll_until_settled_slowly(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
+
+        let captured = lock(&captured).clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["tokens"]["refresh_token"], "rt");
+        // The throwaway home is gone and nothing touched this device's Codex.
+        assert!(no_sign_in_homes_left(tmp.path()));
+        assert!(!config(tmp.path()).codex_auth_file().exists());
+        assert!(accounts.read_slots(HarnessId::Codex).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_capture_refuses_an_api_key_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        accounts.override_cli(
+            HarnessId::Codex,
+            fake_codex(tmp.path(), r#"{"OPENAI_API_KEY":"sk-test"}"#),
+        );
+        let (sink, captured) = recording_sink(None);
+        let start = accounts
+            .start_capture_login(HarnessId::Codex, None, sink)
+            .await
+            .unwrap();
+        let poll = poll_until_settled_slowly(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Error);
+        assert!(poll.message.unwrap().contains("API key"));
+        assert!(lock(&captured).is_empty(), "nothing is uploaded");
+        assert!(no_sign_in_homes_left(tmp.path()));
+    }
+
+    /// A fake CLI that prints `url` and a device code, then writes
+    /// `contents` to `$<home_var>/auth.json`.
+    #[cfg(unix)]
+    fn fake_login_cli(
+        root: &Path,
+        name: &str,
+        home_var: &str,
+        url: &str,
+        contents: &str,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join(name);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'Open {url} and enter the code ABCD-EFGH' >&2\n\
+                 sleep 0.3\n\
+                 printf '%s' '{contents}' > \"${home_var}/auth.json\"\n\
+                 sleep 0.2\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_capture_uploads_the_token_set_and_leaves_this_device_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        let auth = r#"{"https://auth.x.ai::client-1":{"key":"at","refresh_token":"rt","expires_at":"2030-01-01T00:00:00Z","oidc_issuer":"https://auth.x.ai","oidc_client_id":"client-1","user_id":"u1","email":"ada@x.ai","first_name":"Ada","subscription_tier":"SUBSCRIPTION_TIER_SUPER_GROK"}}"#;
+        accounts.override_cli(
+            HarnessId::Grok,
+            fake_login_cli(
+                tmp.path(),
+                "fake-grok",
+                "GROK_HOME",
+                "https://accounts.x.ai/device",
+                auth,
+            ),
+        );
+        let (sink, captured) = recording_sink(None);
+        let start = accounts
+            .start_capture_login(HarnessId::Grok, None, sink)
+            .await
+            .unwrap();
+        assert!(
+            start.url.starts_with("https://accounts.x.ai/"),
+            "{}",
+            start.url
+        );
+        let poll = poll_until_settled_slowly(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
+        let captured = lock(&captured).clone();
+        assert_eq!(captured.len(), 1);
+        let upload = &captured[0];
+        assert_eq!(upload["provider"], "grok");
+        assert_eq!(upload["material"]["scope"], "https://auth.x.ai::client-1");
+        assert_eq!(upload["material"]["grokAuth"]["refresh_token"], "rt");
+        assert_eq!(upload["profile"]["email"], "ada@x.ai");
+        assert!(no_sign_in_homes_left(tmp.path()));
+        assert!(accounts.read_slots(HarnessId::Grok).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hermes_capture_uploads_its_nous_login_and_leaves_this_device_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        let live = accounts.inner.config.hermes_home.join("auth.json");
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::fs::write(&live, r#"{"version":1,"providers":{}}"#).unwrap();
+        let auth = r#"{"version":1,"providers":{"nous":{"access_token":"nat","refresh_token":"nrt","expires_at":"2030-01-01T00:00:00Z","client_id":"hermes-cli","portal_base_url":"https://portal.nousresearch.com","inference_base_url":"https://inference-api.nousresearch.com/v1","scope":"inference:invoke"}}}"#;
+        accounts.override_cli(
+            HarnessId::Hermes,
+            fake_login_cli(
+                tmp.path(),
+                "fake-hermes",
+                "HERMES_HOME",
+                "https://portal.nousresearch.com/device",
+                auth,
+            ),
+        );
+        let (sink, captured) = recording_sink(None);
+        let start = accounts
+            .start_capture_login(HarnessId::Hermes, Some("nous"), sink)
+            .await
+            .unwrap();
+        let poll = poll_until_settled_slowly(&accounts, &start.login_id).await;
+        assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
+        let captured = lock(&captured).clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["provider"], "nous");
+        assert_eq!(captured[0]["material"]["nousAuth"]["refresh_token"], "nrt");
+        assert_eq!(
+            captured[0]["material"]["nousAuth"]["portal_base_url"],
+            "https://portal.nousresearch.com"
+        );
+        // This device's own pool is untouched, and the throwaway home gone.
+        assert_eq!(
+            std::fs::read_to_string(&live).unwrap(),
+            r#"{"version":1,"providers":{}}"#
+        );
+        assert!(no_sign_in_homes_left(tmp.path()));
+    }
+
+    #[test]
+    fn hermes_xai_antigravity_and_muse_captures_are_their_own_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let claims = |claims: serde_json::Value| {
+            format!(
+                "h.{}.s",
+                BASE64_URL.encode(serde_json::to_vec(&claims).unwrap())
+            )
+        };
+        // Hermes' xAI: its tokens, complete.
+        assert_eq!(hermes_xai_capture(home), Ok(None));
+        let id_token = claims(serde_json::json!({ "email": "ada@x.ai" }));
+        let auth = serde_json::json!({ "providers": { "xai-oauth": {
+            "tokens": { "access_token": "xat", "refresh_token": "xrt", "id_token": id_token },
+            "auth_mode": "oauth_device_code",
+            "discovery": { "token_endpoint": "https://auth.x.ai/oauth2/token" },
+        } } });
+        std::fs::write(home.join("auth.json"), auth.to_string()).unwrap();
+        let xai = hermes_xai_capture(home).unwrap().unwrap();
+        assert_eq!(xai["provider"], "xai-oauth");
+        assert_eq!(xai["material"]["xaiOauth"]["tokens"]["refresh_token"], "xrt");
+        assert_eq!(xai["profile"]["email"], "ada@x.ai");
+        assert_eq!(hermes_nous_capture(home), Ok(None), "no Nous login there");
+        // Antigravity: the Google token blob, once it holds a refresh token.
+        assert_eq!(antigravity_capture(home), Ok(None));
+        let acp = home.join("antigravity-acp");
+        std::fs::create_dir_all(&acp).unwrap();
+        std::fs::write(
+            acp.join("acp_token.json"),
+            r#"{"client_id":"cid","client_secret":"cs","refresh_token":"grt","token_uri":"https://oauth2.googleapis.com/token","scopes":["openid"],"project_id":"p1"}"#,
+        )
+        .unwrap();
+        let google = antigravity_capture(home).unwrap().unwrap();
+        assert_eq!(google["provider"], "antigravity");
+        assert_eq!(google["material"]["antigravityToken"]["project_id"], "p1");
+        // Muse: the whole document, its Meta login found where it nests.
+        let muse = home.join("muse.json");
+        assert_eq!(muse_capture(&muse), None);
+        std::fs::write(
+            &muse,
+            r#"{"schema_version":2,"providers":{"meta":{"mechanism":"oauth","access_token":"mat","expires_at":1900000000,"user_email":"ada@meta.com","user_full_name":"Ada L"}}}"#,
+        )
+        .unwrap();
+        let meta = muse_capture(&muse).unwrap();
+        assert_eq!(meta["provider"], "muse");
+        assert_eq!(meta["material"]["museAuth"]["schema_version"], 2);
+        assert_eq!(meta["profile"]["email"], "ada@meta.com");
+        assert_eq!(meta["profile"]["displayName"], "Ada L");
+        std::fs::write(
+            &muse,
+            r#"{"schema_version":3,"accounts":{"default":{"meta":{"access_token":"mat2"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            muse_capture(&muse).unwrap()["material"]["museAuth"]["schema_version"],
+            3,
+            "found deeper, wherever Muse puts it"
+        );
+    }
+
+    #[test]
+    fn a_cursor_capture_is_its_key_and_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(cursor_capture(tmp.path()), Ok(None), "nothing minted yet");
+        std::fs::write(
+            tmp.path().join("auth.json"),
+            r#"{"apiKey":"key_1","apiKeyExpiresAtMs":1900000000000,"email":"ada@example.com"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_capture(tmp.path()).unwrap(),
+            Some(serde_json::json!({
+                "provider": "cursor-key",
+                "material": {"key": "key_1", "expiresAt": 1900000000000i64},
+                "profile": {"email": "ada@example.com"},
+            }))
+        );
+        // A token set without its refresh token isn't a login yet.
+        std::fs::write(
+            tmp.path().join("auth.json"),
+            r#"{"https://auth.x.ai::c":{"key":"at","user_id":"u"}}"#,
+        )
+        .unwrap();
+        assert_eq!(grok_capture(tmp.path()), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn capture_is_offered_only_for_sign_ins_cloud_takes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(config(tmp.path()));
+        let (sink, _) = recording_sink(None);
+        // (Every agent's own sign-ins are offered on Cloud; these are not
+        // any agent's.)
+        for (harness, provider) in [
+            (HarnessId::Hermes, Some("qwen-oauth")),
+            (HarnessId::Opencode, Some("anthropic")),
+            (HarnessId::Pi, Some("kimi-coding")),
+            (HarnessId::Fx, None),
+            (HarnessId::Mock, None),
+        ] {
+            assert!(
+                accounts
+                    .start_capture_login(harness, provider, sink.clone())
+                    .await
+                    .is_err(),
+                "{harness:?} {provider:?}"
+            );
+        }
+        assert!(no_sign_in_homes_left(tmp.path()));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_watch_tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    /// Lists publish what they found (for plugins' events), once per change.
+    #[tokio::test]
+    async fn a_list_publishes_its_snapshot_once_per_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        write(
+            &config.claude_config_file,
+            &serde_json::json!({ "oauthAccount": { "accountUuid": "u-1", "emailAddress": "one@example.com" } }).to_string(),
+        );
+        write(
+            &config.claude_creds_file(),
+            &serde_json::json!({ "claudeAiOauth": { "accessToken": "at", "refreshToken": "rt", "expiresAt": 1 } }).to_string(),
+        );
+        let accounts = AgentAccounts::new(config);
+        let mut watch = accounts.watch_snapshots();
+        assert!(watch.borrow_and_update().is_none(), "nothing listed yet");
+        let listed = accounts.list(false).await.unwrap();
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(watch.borrow_and_update().as_ref(), Some(&listed));
+        let text = serde_json::to_string(&listed).unwrap();
+        assert!(!text.contains("\"at\"") && !text.contains("\"rt\""), "no credential in a snapshot: {text}");
+        // (A live login is saved again at each list: not a change.)
+        accounts.list(false).await.unwrap();
+        assert!(!watch.has_changed().unwrap(), "the same snapshot again isn't a change");
     }
 }

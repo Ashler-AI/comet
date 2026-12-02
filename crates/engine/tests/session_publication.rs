@@ -258,10 +258,13 @@ async fn turn(core: &EngineCore, cwd: &std::path::Path, live: bool, second: bool
                 auto_approve: true,
                 access: Default::default(),
                 plan: false,
+                code_mode: false,
+                zeron_mcp_only: false,
                 attachments: vec![],
                 worktree: None,
                 resume: None,
                 env: Default::default(),
+                extra_mcp: Vec::new(),
             },
             Some(if second { "second-user" } else { "first-user" }.into()),
         )
