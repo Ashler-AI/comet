@@ -1276,7 +1276,7 @@ impl EngineRpc {
                 };
                 if !harnesses.contains(&p.harness) {
                     return Some(Err(RpcError::Failed(match self.crew_cloud {
-                        Some(_) => "Crew's sandboxes run Claude Code, Codex and OMP".into(),
+                        Some(_) => "Crew's sandboxes run Claude Code, Codex, OMP and Antigravity".into(),
                         None => format!(
                             "{} doesn't run on Cloud",
                             zeron_proto::providers::provider_name(p.harness)
@@ -3990,14 +3990,24 @@ impl RpcService for EngineRpc {
                     .registry
                     .resolve(p.harness)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let models = crate::model_catalogs::list_with_lease(
+                let models = match crate::model_catalogs::list_with_lease(
                     self.repos.data_dir(),
-                    harness,
+                    harness.clone(),
                     p.force,
                     Some(lease),
                 )
                 .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                {
+                    Ok(models) => models,
+                    Err(_)
+                        if crew
+                            .as_ref()
+                            .is_some_and(|c| c.sandbox_managed(p.harness) && p.harness == HarnessId::Antigravity) =>
+                    {
+                        harness.fallback_models()
+                    }
+                    Err(e) => return Err(RpcError::Failed(e.to_string())),
+                };
                 // Crew: the harness's own models, as Agent Auth runs them.
                 let models = match crew {
                     Some(crew) => crew.offer(p.harness, models).await.map_err(RpcError::Failed)?,

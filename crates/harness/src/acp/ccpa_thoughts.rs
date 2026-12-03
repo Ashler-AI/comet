@@ -442,15 +442,19 @@ async fn send_upstream(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let parsed_method =
         reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let is_post = parsed_method == reqwest::Method::POST;
     let mut req = client.request(parsed_method, url);
     for (name, value) in headers {
         if !is_hop_by_hop_request_header(name) {
             req = req.header(name.as_str(), value.as_str());
         }
     }
-    if !body.is_empty() {
-        req = req.body(body);
+    // Always attach the request body (including 0-byte empty POST payloads)
+    // and set Content-Length: 0 on empty POSTs so downstream relays accept it.
+    if body.is_empty() && is_post {
+        req = req.header(reqwest::header::CONTENT_LENGTH, 0_u64);
     }
+    req = req.body(body);
     req.send().await
 }
 
@@ -811,5 +815,49 @@ mod tests {
             seen[3].pointer("/request/generationConfig/thinkingConfig/includeThoughts"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn forwards_empty_post_body_with_explicit_content_length() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_origin = format!("http://{}", upstream.local_addr().unwrap());
+        let seen_cl = Arc::new(tokio::sync::Mutex::new(None::<String>));
+        let seen_cl_server = seen_cl.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&buf).to_string();
+            let cl = req_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().to_owned())
+                });
+            *seen_cl_server.lock().await = cl;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let proxy = ThoughtsProxy::start_with_upstream(Some(upstream_origin)).await.unwrap();
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1internal:fetchUserInfo", proxy.base_url()))
+            .header("authorization", "Bearer test-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(seen_cl.lock().await.as_deref(), Some("0"));
     }
 }

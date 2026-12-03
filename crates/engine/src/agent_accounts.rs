@@ -2787,8 +2787,8 @@ impl AgentAccounts {
             let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
             let outcome = match found {
                 Ok(mut upload) => {
-                    if let Some(email) = this.google_email(&upload["material"]["antigravityToken"]).await {
-                        upload["profile"] = serde_json::json!({ "email": email });
+                    if let Some(profile) = this.google_profile(&upload["material"]["antigravityToken"]).await {
+                        upload["profile"] = profile;
                     }
                     capture(upload).await
                 }
@@ -2816,7 +2816,7 @@ impl AgentAccounts {
         })
     }
 
-    async fn google_userinfo_email(&self, access_token: &str) -> Option<String> {
+    async fn google_userinfo_profile(&self, access_token: &str) -> Option<serde_json::Value> {
         let info = self
             .inner
             .http
@@ -2833,16 +2833,19 @@ impl AgentAccounts {
                 return None;
             }
         };
-        str_field(&info, "email").filter(|email| email.contains('@'))
+        let email = str_field(&info, "email").filter(|email| email.contains('@'))?;
+        let mut profile = serde_json::Map::new();
+        profile.insert("email".into(), serde_json::Value::String(email));
+        if let Some(sub) = str_field(&info, "sub") {
+            profile.insert("sub".into(), serde_json::Value::String(sub));
+        }
+        if let Some(name) = str_field(&info, "name") {
+            profile.insert("name".into(), serde_json::Value::String(name));
+        }
+        Some(serde_json::Value::Object(profile))
     }
 
-    /// The Google account behind an Antigravity token blob: for legacy
-    /// `acp_token.json` mints a token from its refresh token + client_id, then
-    /// reads `id_token` or `userinfo`; for unified CLI `antigravity-oauth-token`
-    /// queries `userinfo` directly with `token.access_token` (refreshing via
-    /// the CLI once if expired). `None` on any failure — it only names the
-    /// account.
-    async fn google_email(&self, blob: &serde_json::Value) -> Option<String> {
+    async fn google_profile(&self, blob: &serde_json::Value) -> Option<serde_json::Value> {
         if let (Some(refresh), Some(client_id)) =
             (str_field(blob, "refresh_token"), str_field(blob, "client_id"))
         {
@@ -2869,24 +2872,28 @@ impl AgentAccounts {
                     return None;
                 }
             };
-            // The refresh's `id_token` names the account (its `email` claim);
-            // the profile endpoint only when it doesn't.
-            if let Some(email) = token["id_token"]
-                .as_str()
-                .and_then(jwt_claims)
-                .and_then(|claims| str_field(&claims, "email"))
-                .filter(|email| email.contains('@'))
+            if let Some(claims) = token["id_token"].as_str().and_then(jwt_claims)
+                && let (Some(email), Some(sub)) = (
+                    str_field(&claims, "email").filter(|email| email.contains('@')),
+                    str_field(&claims, "sub"),
+                )
             {
-                return Some(email);
+                let mut profile = serde_json::Map::new();
+                profile.insert("email".into(), serde_json::Value::String(email));
+                profile.insert("sub".into(), serde_json::Value::String(sub));
+                if let Some(name) = str_field(&claims, "name") {
+                    profile.insert("name".into(), serde_json::Value::String(name));
+                }
+                return Some(serde_json::Value::Object(profile));
             }
             return self
-                .google_userinfo_email(token["access_token"].as_str()?)
+                .google_userinfo_profile(token["access_token"].as_str()?)
                 .await;
         }
         if let Some(access_token) = antigravity_access_token(blob)
-            && let Some(email) = self.google_userinfo_email(&access_token).await
+            && let Some(profile) = self.google_userinfo_profile(&access_token).await
         {
-            return Some(email);
+            return Some(profile);
         }
         if is_unified_antigravity_token(blob)
             && let Some(acp) = self.acp_harness(HarnessId::Antigravity)
@@ -2894,9 +2901,15 @@ impl AgentAccounts {
             && let Ok(refreshed) = acp.refresh_antigravity_oauth_token(blob).await
             && let Some(access_token) = antigravity_access_token(&refreshed)
         {
-            return self.google_userinfo_email(&access_token).await;
+            return self.google_userinfo_profile(&access_token).await;
         }
         None
+    }
+
+    async fn google_email(&self, blob: &serde_json::Value) -> Option<String> {
+        self.google_profile(blob)
+            .await
+            .and_then(|profile| str_field(&profile, "email"))
     }
 
     /// A captured sign-in run by a CLI that writes its credential file under
@@ -3292,11 +3305,11 @@ impl AgentAccounts {
             })?;
             if let Some(capture) = capture {
                 let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
-                if let Some(email) = self
-                    .google_email(&upload["material"]["antigravityToken"])
+                if let Some(profile) = self
+                    .google_profile(&upload["material"]["antigravityToken"])
                     .await
                 {
-                    upload["profile"] = serde_json::json!({ "email": email });
+                    upload["profile"] = profile;
                 }
                 let outcome = capture(upload).await;
                 kept.after_upload(&outcome);

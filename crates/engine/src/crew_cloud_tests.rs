@@ -844,15 +844,15 @@ async fn the_engine_s_cloud_rpcs_and_relays_go_through_crew_s_adapter() {
     };
     let status = value(rpc.handle(methods::CLOUD_STATUS, json!({})).await);
     assert_eq!((status["state"].clone(), status["deviceId"].clone()), (json!("ready"), json!("cloud")));
-    // A sandbox runs Claude Code, Codex and OMP (Crew main #204), nothing else.
+    // A sandbox runs Claude Code, Codex, Antigravity and OMP, nothing else.
     for target in ["cloud", DEVICE] {
         let agents = value(rpc.handle(methods::LIST_HARNESSES, json!({"targetDeviceId": target})).await);
         let mut ids: Vec<String> = agents.as_array().unwrap().iter().map(|agent| agent["id"].as_str().unwrap().to_owned()).collect();
         ids.sort();
-        assert_eq!(ids, ["claude-code", "codex", "omp"], "{target}");
+        assert_eq!(ids, ["antigravity", "claude-code", "codex", "omp"], "{target}");
     }
     let refused = rpc.handle(methods::LIST_MODELS, json!({"targetDeviceId": "cloud", "harness": "cursor"})).await;
-    assert!(refused.err().unwrap().to_string().contains("Claude Code, Codex and OMP"));
+    assert!(refused.err().unwrap().to_string().contains("Claude Code, Codex, OMP and Antigravity"));
 
     let made = value(
         rpc.handle(

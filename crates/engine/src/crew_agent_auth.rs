@@ -266,12 +266,15 @@ impl std::fmt::Debug for AgentAccountImport {
 
 /// An inference request the relay forwards.
 pub(crate) struct AgentInferenceProxyRequest<'a> {
-    /// `messages` or `responses`.
+    /// `messages`, `responses`, `antigravity/generateContent`,
+    /// `antigravity/streamGenerateContent`, or `antigravity/ccpa`.
     pub endpoint: &'a str,
     pub query: Option<&'a str>,
     pub authority: &'a AgentInferenceAuthority,
     pub conversation_id: &'a str,
     pub requested_account_id: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub antigravity_wire: Option<&'a str>,
     pub request_id: &'a str,
     pub headers: reqwest::header::HeaderMap,
     pub content_length: u64,
@@ -288,6 +291,7 @@ pub(crate) const AGENT_AUTH_HEADERS: &[&str] = &[
     "x-agent-auth-provider",
     "x-agent-auth-model",
     "x-agent-auth-harness",
+    "x-agent-auth-antigravity-wire",
     "x-agent-auth-source",
     "x-agent-auth-environment",
     "x-agent-auth-lifecycle-epoch",
@@ -544,6 +548,8 @@ impl AgentAuthClient {
             authority,
             conversation_id,
             requested_account_id,
+            harness,
+            antigravity_wire,
             request_id,
             mut headers,
             content_length,
@@ -553,6 +559,9 @@ impl AgentAuthClient {
         let path = match endpoint {
             "responses" => "/api/agent-auth/v2/responses",
             "messages" => "/api/agent-auth/v2/messages",
+            "antigravity/generateContent" => "/api/agent-auth/v2/antigravity/generateContent",
+            "antigravity/streamGenerateContent" => "/api/agent-auth/v2/antigravity/streamGenerateContent",
+            "antigravity/ccpa" => "/api/agent-auth/v2/antigravity/ccpa",
             _ => return Err(AgentAuthError::InvalidResponse("unsupported inference endpoint".into())),
         };
         for name in [
@@ -566,6 +575,12 @@ impl AgentAuthClient {
         for name in AGENT_AUTH_HEADERS {
             headers.remove(*name);
         }
+        if endpoint == "antigravity/streamGenerateContent" && !headers.contains_key(reqwest::header::ACCEPT) {
+            headers.insert(reqwest::header::ACCEPT, reqwest::header::HeaderValue::from_static("text/event-stream"));
+        }
+        if endpoint.starts_with("antigravity/") && !headers.contains_key(reqwest::header::CONTENT_TYPE) {
+            headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
+        }
         let mut url = self.origin.join(path).expect("static inference path");
         url.set_query(query);
         let mut request = self
@@ -576,6 +591,12 @@ impl AgentAuthClient {
             .header(reqwest::header::CONTENT_LENGTH, content_length)
             .header("x-agent-auth-request-id", request_id)
             .header("x-agent-auth-conversation-id", conversation_id);
+        if let Some(harness) = harness {
+            request = request.header("x-agent-auth-harness", harness);
+        }
+        if let Some(wire) = antigravity_wire {
+            request = request.header("x-agent-auth-antigravity-wire", wire);
+        }
         if let Some(scope) = authority.authority_scope.as_deref() {
             request = request.header("x-agent-auth-authority-scope", scope);
         }

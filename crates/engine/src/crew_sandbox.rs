@@ -112,7 +112,7 @@ pub(crate) fn install(auth: &Auth, registry: &HarnessRegistry) {
 pub(crate) fn inference_allowed(auth: &Auth, chat: Option<&str>, harness: HarnessId) -> Result<(), String> {
     let scope = auth.verified_scope();
     let bound = scope.as_ref().and_then(|scope| scope.session_id.as_deref());
-    if chat.is_none() || chat != bound || !matches!(harness, HarnessId::Omp | HarnessId::ClaudeCode | HarnessId::Codex) {
+    if chat.is_none() || chat != bound || !matches!(harness, HarnessId::Omp | HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Antigravity) {
         return Err("Sandbox inference is bound to its managed session".into());
     }
     Ok(())
@@ -680,12 +680,40 @@ mod tests {
             .unwrap()
         };
         crew.prepare(HarnessId::ClaudeCode, Some("session"), &mut run()).await.unwrap();
-        // A sandbox has no login of its own: Antigravity's own-login runs stay on desktops.
+        let mut agy_run = serde_json::from_value::<zeron_proto::RunRequest>(
+            json!({"prompt": "p", "model": "gemini-pro-orchestrator-neon", "reasoning": "high", "cwd": "/tmp", "sandbox": "workspace-write", "resume": null}),
+        )
+        .unwrap();
+        // A sandbox has no login of its own: Antigravity runs through managed Agent Auth too.
         assert!(crew.own_logins().is_empty());
-        assert!(crew.serves(HarnessId::Antigravity).is_err());
-        assert!(crew.prepare(HarnessId::Antigravity, Some("session"), &mut run()).await.is_err());
+        assert!(crew.serves(HarnessId::Antigravity).is_ok());
+        crew.prepare(HarnessId::Antigravity, Some("session"), &mut agy_run).await.unwrap();
+        assert!(agy_run.env.get("CLOUD_CODE_URL").is_some());
+        assert!(agy_run.env.get("AGY_ACP_CCPA_BASE_URL").is_some());
+        let gemini_home = std::path::PathBuf::from(agy_run.env.get("GEMINI_HOME").expect("GEMINI_HOME set"));
+        let token_file = gemini_home.join("antigravity-acp").join("antigravity-oauth-token");
+        let settings_file = gemini_home.join("antigravity-acp").join("settings.json");
+        let token_raw = std::fs::read_to_string(&token_file).expect("synthetic antigravity-oauth-token exists");
+        assert!(!token_raw.contains("refresh_token"), "sandbox must never hold a Google refresh token");
+        let token_json: serde_json::Value = serde_json::from_str(&token_raw).unwrap();
+        assert!(token_json["token"]["access_token"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), r#"{"auth":{"type":"oauth-personal"}}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&gemini_home).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(agy_run.env.get("SSH_CONNECTION").map(String::as_str), Some("127.0.0.1 0 127.0.0.1 0"));
+        assert_eq!(agy_run.env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str), Some("1"));
         assert_eq!(*bearers.lock().unwrap(), [format!("Bearer {token}")], "Agent Auth sees the device's own token");
-        for (harness, chat) in [(HarnessId::ClaudeCode, Some("other")), (HarnessId::ClaudeCode, None), (HarnessId::Omp, Some("other"))] {
+        for (harness, chat) in [
+            (HarnessId::ClaudeCode, Some("other")),
+            (HarnessId::ClaudeCode, None),
+            (HarnessId::Omp, Some("other")),
+            (HarnessId::Antigravity, Some("other")),
+            (HarnessId::Antigravity, None),
+        ] {
             let refused = crew.prepare(harness, chat, &mut run()).await.unwrap_err();
             assert!(refused.contains("bound to its managed session"), "{chat:?}: {refused}");
         }

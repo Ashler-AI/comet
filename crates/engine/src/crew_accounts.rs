@@ -363,7 +363,7 @@ impl CrewInference {
 }
 
 /// Which login a shared sign-in for `harness` adds: Claude Code's and
-/// Codex's own provider's; OMP's names one (`anthropic` or `openai`).
+/// Codex's own provider's; OMP's names one (`anthropic`, `openai`, or `antigravity`).
 fn login_provider(harness: HarnessId, provider: Option<&str>) -> Result<Provider, String> {
     let provider = provider.map(str::trim).filter(|provider| !provider.is_empty());
     match (harness, provider) {
@@ -371,14 +371,15 @@ fn login_provider(harness: HarnessId, provider: Option<&str>) -> Result<Provider
             Ok(Provider::Anthropic)
         }
         (HarnessId::Codex, None | Some("openai")) | (HarnessId::Omp, Some("openai")) => Ok(Provider::Openai),
-        (HarnessId::Omp, None) => Err("Choose Claude or ChatGPT to add an OMP account.".into()),
+        (HarnessId::Omp, Some("antigravity")) => Ok(Provider::Antigravity),
+        (HarnessId::Omp, None) => Err("Choose Claude, ChatGPT or Antigravity to add an OMP account.".into()),
         (HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Omp, Some(other)) => Err(format!(
             "{} adds {} logins to Crew's shared accounts, not {other:?}.",
             agent_name(harness),
             match harness {
                 HarnessId::ClaudeCode => "Claude",
                 HarnessId::Codex => "ChatGPT",
-                _ => "Claude or ChatGPT",
+                _ => "Claude, ChatGPT or Antigravity",
             }
         )),
         _ => Err(format!(
@@ -392,7 +393,7 @@ fn login_provider(harness: HarnessId, provider: Option<&str>) -> Result<Provider
 fn runs_on(harness: HarnessId, provider: &str) -> bool {
     let provider = provider.to_ascii_lowercase();
     match harness {
-        HarnessId::Omp => matches!(provider.as_str(), "anthropic" | "openai"),
+        HarnessId::Omp => matches!(provider.as_str(), "anthropic" | "openai" | "antigravity"),
         other => Provider::for_harness(other).is_some_and(|own| own.as_str() == provider),
     }
 }
@@ -463,11 +464,12 @@ fn login_containing(accounts: &[RemoteAgentAccount], account_id: &str) -> Option
 }
 
 /// The rows of a login's agents: Anthropic's is Claude Code's and OMP's,
-/// OpenAI's Codex's and OMP's (OMP's grouped by provider).
+/// OpenAI's Codex's and OMP's, Antigravity's OMP's (OMP's grouped by provider).
 fn agents_of(provider: &str) -> &'static [(HarnessId, Option<&'static str>)] {
     match provider.to_ascii_lowercase().as_str() {
         "anthropic" => &[(HarnessId::ClaudeCode, None), (HarnessId::Omp, Some("anthropic"))],
         "openai" => &[(HarnessId::Codex, None), (HarnessId::Omp, Some("openai"))],
+        "antigravity" => &[(HarnessId::Omp, Some("antigravity"))],
         _ => &[],
     }
 }
@@ -757,10 +759,10 @@ mod tests {
         assert_eq!(codex[0]["planLabel"], "ChatGPT Pro");
         assert_eq!(codex[0]["usageWindows"], serde_json::json!([]));
         let omp = rows(&listed, "omp");
-        assert_eq!(ids(&omp), ["claude-1", "chatgpt", "claude-off"]);
+        assert_eq!(ids(&omp), ["claude-1", "chatgpt", "claude-off", "gemini"]);
         let groups: Vec<&str> = omp.iter().map(|row| row["provider"].as_str().unwrap()).collect();
-        assert_eq!(groups, ["anthropic", "openai", "anthropic"]);
-        assert!(!listed.to_string().contains("gemini"), "no managed agent runs a Google login");
+        assert_eq!(groups, ["anthropic", "openai", "anthropic", "antigravity"]);
+        assert!(rows(&listed, "antigravity").is_empty(), "desktop antigravity keeps its own login");
         // A plain list is served from the minute's list.
         client.call(methods::LIST_AGENT_ACCOUNTS, serde_json::json!({})).await.unwrap();
         assert_eq!(fixture.accounts_listed.load(Ordering::SeqCst), 1);
@@ -778,7 +780,7 @@ mod tests {
             .unwrap();
         assert_eq!(*lock(&fixture.revoked), ["chatgpt", "chatgpt-earlier"], "the login with every copy");
         assert!(rows(&after, "codex").is_empty());
-        assert_eq!(ids(&rows(&after, "omp")), ["claude-1", "claude-off"]);
+        assert_eq!(ids(&rows(&after, "omp")), ["claude-1", "claude-off", "gemini"]);
         // The chats' Account option lists again too.
         let accounts = crew.accounts().await;
         assert!(accounts.iter().all(|account| !account.id.starts_with("chatgpt")));
@@ -850,8 +852,8 @@ mod tests {
                 "Claude Code adds Claude logins to Crew's shared accounts, not \"openai\".",
             ),
             (serde_json::json!({"harness": "codex", "provider": "anthropic"}), "Codex adds ChatGPT logins"),
-            (serde_json::json!({"harness": "omp"}), "Choose Claude or ChatGPT"),
-            (serde_json::json!({"harness": "omp", "provider": "google"}), "OMP adds Claude or ChatGPT logins"),
+            (serde_json::json!({"harness": "omp"}), "Choose Claude, ChatGPT or Antigravity"),
+            (serde_json::json!({"harness": "omp", "provider": "google"}), "OMP adds Claude, ChatGPT or Antigravity logins"),
         ] {
             let error = call(methods::START_AGENT_LOGIN, params.clone()).await.unwrap_err();
             assert!(error.to_string().contains(said), "{params}: {error}");

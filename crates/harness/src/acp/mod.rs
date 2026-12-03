@@ -3572,6 +3572,7 @@ impl AcpHarness {
         enable_thoughts_proxy: bool,
         access: Option<AccessMode>,
     ) -> Result<Spawned, HarnessError> {
+        crate::crew_inference::validate(self.spec.id, run_env)?;
         let (exe, args) = self.resolve_program(block_on_install).await?;
         let mut cmd = Command::new(&exe);
         cmd.args(args);

@@ -33,6 +33,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+const ANTIGRAVITY_CCPA_METHODS: &[&str] = &[
+    "loadCodeAssist",
+    "fetchAvailableModels",
+    "retrieveUserQuotaSummary",
+    "retrieveUserQuota",
+    "fetchAdminControls",
+    "fetchUserInfo",
+    "listExperiments",
+    "countTokens",
+    "writeTrajectoryAcls",
+    "onboardUser",
+    "getCodeAssistGlobalUserSetting",
+    "recordCodeAssistMetrics",
+    "recordClientEvent",
+    "listModelConfigs",
+];
+
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{Stream, StreamExt};
@@ -377,6 +394,7 @@ fn inference_binding(harness: HarnessId, selected_model: Option<&str>) -> Option
     let own_prefix = match provider {
         Provider::Anthropic => lower.starts_with("anthropic/"),
         Provider::Openai => lower.starts_with("openai/") || lower.starts_with("openai-codex/"),
+        Provider::Antigravity => lower.starts_with("antigravity/"),
     };
     if lower.contains('/') && !own_prefix {
         return None;
@@ -436,7 +454,7 @@ fn local_relay_token(provider: Provider) -> String {
     let value = format!("{}{}", new_id().replace('-', ""), new_id().replace('-', ""));
     match provider {
         Provider::Anthropic => format!("sk-ant-oat01-{value}"),
-        Provider::Openai => value,
+        Provider::Openai | Provider::Antigravity => value,
     }
 }
 
@@ -749,15 +767,23 @@ impl InferenceRelay {
                 json!({ "error": "method_not_allowed" }),
             );
         }
-        let (endpoint, expected_provider) = match path {
-            "/v1/responses" => ("responses", Provider::Openai),
-            "/v1/messages" => ("messages", Provider::Anthropic),
-            _ => return json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" })),
+        let (endpoint, expected_provider, ccpa_query) = match path {
+            "/v1/responses" => ("responses", Provider::Openai, None),
+            "/v1/messages" => ("messages", Provider::Anthropic, None),
+            "/v1internal:streamGenerateContent" => ("antigravity/streamGenerateContent", Provider::Antigravity, None),
+            "/v1internal:generateContent" => ("antigravity/generateContent", Provider::Antigravity, None),
+            _ => match path.strip_prefix("/v1internal:") {
+                Some(method) if ANTIGRAVITY_CCPA_METHODS.contains(&method) => {
+                    ("antigravity/ccpa", Provider::Antigravity, Some(format!("method={method}")))
+                }
+                _ => return json_response(StatusCode::NOT_FOUND, json!({ "error": "not_found" })),
+            },
         };
-        let query = match request.uri().query() {
-            None => None,
-            Some("beta=true") if endpoint == "messages" => Some("beta=true"),
-            Some(_) => {
+        let owned_query: Option<String> = match (request.uri().query(), endpoint, ccpa_query) {
+            (None, _, synthesized) => synthesized,
+            (Some("beta=true"), "messages", None) => Some("beta=true".to_owned()),
+            (Some("alt=sse"), "antigravity/streamGenerateContent", None) => Some("alt=sse".to_owned()),
+            _ => {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": "inference_query_invalid" }),
@@ -770,16 +796,24 @@ impl InferenceRelay {
                 json!({ "error": "inference_provider_mismatch" }),
             );
         }
-        let Some(content_length) = request
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            return json_response(
-                StatusCode::LENGTH_REQUIRED,
-                json!({ "error": "content_length_required" }),
-            );
+        let content_length = match request.headers().get(CONTENT_LENGTH) {
+            Some(value) => match value.to_str().ok().and_then(|value| value.parse::<u64>().ok()) {
+                Some(len) => len,
+                None => {
+                    return json_response(
+                        StatusCode::LENGTH_REQUIRED,
+                        json!({ "error": "content_length_required" }),
+                    );
+                }
+            },
+            None if expected_provider == Provider::Antigravity
+                && !request.headers().contains_key(hyper::header::TRANSFER_ENCODING) => 0,
+            None => {
+                return json_response(
+                    StatusCode::LENGTH_REQUIRED,
+                    json!({ "error": "content_length_required" }),
+                );
+            }
         };
         let headers = request.headers().clone();
         let request_id = headers
@@ -822,10 +856,12 @@ impl InferenceRelay {
             .client
             .proxy(AgentInferenceProxyRequest {
                 endpoint,
-                query,
+                query: owned_query.as_deref(),
                 authority: &authority.authority,
                 conversation_id: &route.request.logical_session_id,
                 requested_account_id: route.request.requested_account_id.as_deref(),
+                harness: Some(route.request.harness.as_str()),
+                antigravity_wire: (expected_provider == Provider::Antigravity).then_some("ccpa"),
                 request_id: &request_id,
                 headers: sanitize_request_headers(headers),
                 content_length,
@@ -1110,6 +1146,7 @@ fn model_catalog(request: &InferenceRouteRequest) -> Response<RelayBody> {
     let (owned_by, api) = match request.provider {
         Provider::Anthropic => ("anthropic", "anthropic-messages"),
         Provider::Openai => ("openai-codex", "openai-codex-responses"),
+        Provider::Antigravity => ("antigravity", "antigravity-ccpa"),
     };
     json_response(
         StatusCode::OK,

@@ -98,6 +98,8 @@ pub const STRIPPED: &[&str] = &[
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_LOCATION",
     "OMP_GOOGLE_CREDENTIALS",
+    "CLOUD_CODE_URL",
+    "GEMINI_HOME",
 ];
 
 /// Which wire a managed route speaks.
@@ -107,6 +109,8 @@ pub enum Provider {
     Anthropic,
     /// Responses (`/v1/responses`): Codex.
     Openai,
+    /// Cloud Code Private API (`/v1internal:*`): Antigravity.
+    Antigravity,
 }
 
 impl Provider {
@@ -114,6 +118,7 @@ impl Provider {
         match self {
             Provider::Anthropic => "anthropic",
             Provider::Openai => "openai",
+            Provider::Antigravity => "antigravity",
         }
     }
 
@@ -121,16 +126,19 @@ impl Provider {
         match value {
             "anthropic" => Some(Provider::Anthropic),
             "openai" => Some(Provider::Openai),
+            "antigravity" => Some(Provider::Antigravity),
             _ => None,
         }
     }
 
     /// The one provider `harness` reaches through Agent Auth, if it has just
-    /// one: Claude Code's and Codex's. (OMP's is its model's: [`Self::for_model`].)
+    /// one: Claude Code's, Codex's and Antigravity's. (OMP's is its model's:
+    /// [`Self::for_model`].)
     pub fn for_harness(harness: HarnessId) -> Option<Self> {
         match harness {
             HarnessId::ClaudeCode => Some(Provider::Anthropic),
             HarnessId::Codex => Some(Provider::Openai),
+            HarnessId::Antigravity => Some(Provider::Antigravity),
             _ => None,
         }
     }
@@ -214,6 +222,12 @@ impl ManagedRoute {
             Provider::Openai => {
                 set("OPENAI_BASE_URL", format!("{base}/v1"));
                 set("OPENAI_API_KEY", self.token.clone());
+            }
+            Provider::Antigravity => {
+                set("CLOUD_CODE_URL", base.clone());
+                set("AGY_ACP_CCPA_BASE_URL", base);
+                set("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0".into());
+                set("AGY_CLI_DISABLE_AUTO_UPDATE", "1".into());
             }
         }
         env
@@ -362,7 +376,7 @@ pub(crate) fn managed_probe(harness: HarnessId, cmd: &mut Command) -> Result<(),
 }
 
 fn managed_probe_if(managed: bool, harness: HarnessId, cmd: &mut Command) -> Result<(), HarnessError> {
-    if !managed {
+    if !managed || Provider::own_login_harness(harness) {
         return Ok(());
     }
     // OMP lists only the providers it holds a key for: both, as placeholders
@@ -421,7 +435,7 @@ mod tests {
 
     #[test]
     fn a_route_round_trips_through_the_environment_and_never_prints_its_token() {
-        for provider in [Provider::Anthropic, Provider::Openai] {
+        for provider in [Provider::Anthropic, Provider::Openai, Provider::Antigravity] {
             let route = route(provider);
             let env = route.env();
             assert_eq!(ManagedRoute::from_env(&env), Some(route.clone()));
@@ -436,6 +450,12 @@ mod tests {
         assert_eq!(openai["OPENAI_BASE_URL"], "http://127.0.0.1:9876/v1");
         assert_eq!(openai[TOKEN_ENV], "opaque-local-token");
         assert!(!openai.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        let antigravity = route(Provider::Antigravity).env();
+        assert_eq!(antigravity["CLOUD_CODE_URL"], "http://127.0.0.1:9876");
+        assert_eq!(antigravity["AGY_ACP_CCPA_BASE_URL"], "http://127.0.0.1:9876");
+        assert_eq!(antigravity["SSH_CONNECTION"], "127.0.0.1 0 127.0.0.1 0");
+        assert_eq!(antigravity["AGY_CLI_DISABLE_AUTO_UPDATE"], "1");
+        assert_eq!(antigravity[TOKEN_ENV], "opaque-local-token");
     }
 
     #[test]
@@ -443,7 +463,11 @@ mod tests {
         let mut env = route(Provider::Anthropic).env();
         assert!(validate(HarnessId::ClaudeCode, &env).is_ok());
         assert!(validate(HarnessId::Codex, &env).is_err());
+        assert!(validate(HarnessId::Antigravity, &env).is_err());
         assert!(validate(HarnessId::Pi, &env).is_err());
+        let agy_env = route(Provider::Antigravity).env();
+        assert!(validate(HarnessId::Antigravity, &agy_env).is_ok());
+        assert!(validate(HarnessId::ClaudeCode, &agy_env).is_err());
         for (key, value) in [
             (URL_ENV, "https://127.0.0.1:9876"),
             (URL_ENV, "http://agent-auth.example:9876"),
@@ -451,7 +475,7 @@ mod tests {
             (URL_ENV, "http://user@127.0.0.1:9876"),
             (TOKEN_ENV, ""),
             (TOKEN_ENV, "two words"),
-            (ROUTE_ENV, "antigravity"),
+            (ROUTE_ENV, "unknown"),
         ] {
             let mut bad = env.clone();
             bad.insert(key.into(), value.into());
@@ -613,7 +637,12 @@ mod tests {
     /// Unmanaged, or another agent: a probe is upstream's.
     #[test]
     fn an_unmanaged_model_probe_is_untouched() {
-        for (managed, harness) in [(false, HarnessId::ClaudeCode), (false, HarnessId::Codex), (true, HarnessId::Pi)] {
+        for (managed, harness) in [
+            (false, HarnessId::ClaudeCode),
+            (false, HarnessId::Codex),
+            (true, HarnessId::Pi),
+            (true, HarnessId::Antigravity),
+        ] {
             let mut cmd = Command::new("agent");
             cmd.env("ANTHROPIC_API_KEY", "the-users-own");
             managed_probe_if(managed, harness, &mut cmd).unwrap();
@@ -640,7 +669,12 @@ mod tests {
             .expect("crew.luau's OWN_LOGIN");
         for harness in HarnessId::ALL {
             let entry = format!("[\"{}\"] = true", harness.as_str());
-            assert_eq!(line.contains(&entry), Provider::managed_harness(harness), "{}", harness.as_str());
+            assert_eq!(
+                line.contains(&entry),
+                Provider::managed_harness(harness) && !Provider::own_login_harness(harness),
+                "{}",
+                harness.as_str()
+            );
             assert_eq!(own.contains(&entry), Provider::own_login_harness(harness), "{}", harness.as_str());
         }
     }
