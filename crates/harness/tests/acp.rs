@@ -3635,3 +3635,186 @@ for raw in sys.stdin:
     assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
 }
 
+fn collected_text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn antigravity_ask_question_elicitation_round_trips_options_and_other() {
+    for (picked, expected_content) in [
+        (
+            vec![
+                vec!["Approval card".to_owned()],
+                vec!["Outlook".to_owned(), "Fastmail".to_owned()],
+            ],
+            serde_json::json!({
+                "q1": "opt-card",
+                "q2": ["prov-outlook"],
+                "q2_other": "Fastmail",
+            }),
+        ),
+        (
+            vec![
+                vec!["Auto-ingest with cap".to_owned()],
+                vec!["Gmail".to_owned()],
+            ],
+            serde_json::json!({
+                "q1_other": "Auto-ingest with cap",
+                "q2": ["prov-gmail"],
+            }),
+        ),
+    ] {
+        let mut req = request("ask-question");
+        req.model = None;
+        let seen_questions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_ref = seen_questions.clone();
+        let (mut controls, _steer, _token) = controls();
+        controls.request_input = Box::new(move |questions| {
+            *seen_ref.lock().unwrap() = questions.clone();
+            let (tx, rx) = oneshot::channel();
+            let answers = questions
+                .iter()
+                .zip(picked.iter())
+                .map(|(q, labels)| UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: labels.clone(),
+                })
+                .collect();
+            let _ = tx.send(answers);
+            rx
+        });
+        let events = run_to_end(&antigravity_harness(), req, controls).await;
+        assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+
+        let asked = seen_questions.lock().unwrap();
+        assert_eq!(asked.len(), 2, "companion *_other fields should fold: {asked:?}");
+        assert_eq!(asked[0].header, "Question");
+        assert_eq!(asked[0].question, "Which flow?");
+        assert_eq!(asked[0].options, vec!["Auto-ingest", "Approval card"]);
+        assert!(!asked[0].multi_select);
+        assert_eq!(asked[1].question, "Which providers?");
+        assert_eq!(asked[1].options, vec!["Outlook", "Gmail"]);
+        assert!(asked[1].multi_select);
+
+        let text = collected_text(&events);
+        let raw_reply = text
+            .strip_prefix("elicit:")
+            .unwrap_or_else(|| panic!("expected elicit reply in {text:?}"));
+        let reply: serde_json::Value = serde_json::from_str(raw_reply).unwrap();
+        assert_eq!(reply["id"], "elicit-1");
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({ "action": "accept", "content": expected_content })
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_ask_question_dismissal_cancels_elicitation() {
+    let mut req = request("ask-question");
+    req.model = None;
+    let (mut controls, _steer, _token) = controls();
+    controls.request_input = Box::new(|_questions| {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Vec::new());
+        rx
+    });
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+    let text = collected_text(&events);
+    let reply: serde_json::Value =
+        serde_json::from_str(text.strip_prefix("elicit:").expect("elicit reply")).unwrap();
+    assert_eq!(reply["id"], "elicit-1");
+    assert_eq!(reply["result"], serde_json::json!({ "action": "cancel" }));
+}
+
+#[tokio::test]
+async fn antigravity_turn_stop_cancels_pending_elicitation() {
+    let mut req = request("ask-question-cancel");
+    req.model = None;
+    let (mut controls, steer, _token) = controls();
+    let turn = controls.turn.clone();
+    let (asked_tx, asked_rx) = oneshot::channel::<()>();
+    let asked_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(asked_tx)));
+    let held_senders = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let held_ref = held_senders.clone();
+    controls.request_input = Box::new(move |_questions| {
+        let (tx, rx) = oneshot::channel();
+        held_ref.lock().unwrap().push(tx);
+        if let Some(notify) = asked_tx.lock().unwrap().take() {
+            let _ = notify.send(());
+        }
+        rx
+    });
+
+    let harness = antigravity_harness();
+    let mut stream = harness.run(req, controls).await.unwrap();
+    let stop_task = tokio::spawn(async move {
+        let _ = asked_rx.await;
+        turn.stop_turn();
+    });
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            let ev = item.unwrap();
+            let is_done = matches!(ev, AgentEvent::Done { .. });
+            events.push(ev);
+            if is_done {
+                drop(steer);
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("stopped elicitation finishes");
+    stop_task.await.unwrap();
+
+    let text = collected_text(&events);
+    let reply: serde_json::Value =
+        serde_json::from_str(text.strip_prefix("elicit:").expect("elicit reply")).unwrap();
+    assert_eq!(reply["id"], "elicit-cancel");
+    assert_eq!(reply["result"], serde_json::json!({ "action": "cancel" }));
+    assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+}
+
+#[tokio::test]
+async fn antigravity_elicitation_declines_url_mode_and_cancels_foreign_session() {
+    let mut req = request("ask-question-unsupported");
+    req.model = None;
+    let (mut controls, _steer, _token) = controls();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked_ref = asked.clone();
+    controls.request_input = Box::new(move |_questions| {
+        asked_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Vec::new());
+        rx
+    });
+
+    let events = run_to_end(&antigravity_harness(), req, controls).await;
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
+
+    let text = collected_text(&events);
+    let (url_part, foreign_part) = text
+        .strip_prefix("url=")
+        .and_then(|rest| rest.split_once(" foreign="))
+        .unwrap_or_else(|| panic!("unexpected output {text:?}"));
+    let url_reply: serde_json::Value = serde_json::from_str(url_part).unwrap();
+    let foreign_reply: serde_json::Value = serde_json::from_str(foreign_part).unwrap();
+    assert_eq!(url_reply["id"], "elicit-url");
+    assert_eq!(url_reply["result"], serde_json::json!({ "action": "decline" }));
+    assert_eq!(foreign_reply["id"], "elicit-foreign");
+    assert_eq!(
+        foreign_reply["result"],
+        serde_json::json!({ "action": "cancel" })
+    );
+}
+

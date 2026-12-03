@@ -11,6 +11,7 @@
 # the option zeron picked for each.
 
 emit() { printf '%s\n' "$1"; }
+escape_json() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 rid() { printf '%s' "$1" | sed 's/.*"id":\([0-9]*\).*/\1/'; }
 has() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 
@@ -22,6 +23,10 @@ SETS=""
 PROMPT_AUTH=0
 EMPTY=0
 REJECT_MODE=0
+ELICIT_FORM=0
+CANCEL_PROMPT_ID=""
+ELICIT_REPLY=""
+GOT_CANCEL=0
 CURRENT=$OPTIONS
 # ask $1 = kind, $2 = toolCall extras: one permission request, then the
 # picked option id (or "cancelled") from zeron's answer. runs in a command
@@ -41,9 +46,30 @@ while read -r line; do
     printf 'Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/auth?client_id=fake\n' >&2
     exec sleep 30
   fi
+  if has "$line" '"method":"session/cancel"' && [ -n "$CANCEL_PROMPT_ID" ]; then
+    GOT_CANCEL=1
+    if [ -n "$ELICIT_REPLY" ]; then
+      emit "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"elicit:$(escape_json "$ELICIT_REPLY")\"}}}}"
+      emit "{\"id\":$CANCEL_PROMPT_ID,\"result\":{\"stopReason\":\"cancelled\"}}"
+      exit 0
+    fi
+    continue
+  fi
+  if has "$line" '"id":"elicit-cancel"' && [ -n "$CANCEL_PROMPT_ID" ]; then
+    ELICIT_REPLY=$line
+    if [ "$GOT_CANCEL" -eq 1 ]; then
+      emit "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"elicit:$(escape_json "$ELICIT_REPLY")\"}}}}"
+      emit "{\"id\":$CANCEL_PROMPT_ID,\"result\":{\"stopReason\":\"cancelled\"}}"
+      exit 0
+    fi
+    continue
+  fi
   has "$line" '"id":' || continue
   id=$(rid "$line")
   if has "$line" '"method":"initialize"'; then
+    if has "$line" '"elicitation":{"form":' || has "$line" '"elicitation": {"form":'; then
+      ELICIT_FORM=1
+    fi
     emit "{\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true},\"authMethods\":[{\"id\":\"oauth-personal\",\"name\":\"Log in with Google\"}]}}"
   elif has "$line" '"method":"session/new"'; then
     if [ -n "${FAKE_AGY_STALE_LOGIN:-}" ]; then
@@ -117,6 +143,35 @@ while read -r line; do
     if [ "$EMPTY" -eq 1 ]; then
       emit "{\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
       continue
+    fi
+    if has "$line" 'ask-question-cancel'; then
+      [ "$ELICIT_FORM" -eq 1 ] || exit 14
+      CANCEL_PROMPT_ID=$id
+      ELICIT_REPLY=""
+      GOT_CANCEL=0
+      emit '{"id":"elicit-cancel","method":"elicitation/create","params":{"sessionId":"agy-1","toolCallId":"tc-cancel","mode":"form","message":"The agent has a question.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Proceed?","oneOf":[{"const":"yes","title":"Yes"},{"const":"no","title":"No"}]}}}}}'
+      continue
+    fi
+    if has "$line" 'ask-question-unsupported'; then
+      [ "$ELICIT_FORM" -eq 1 ] || exit 14
+      emit '{"id":"elicit-url","method":"elicitation/create","params":{"sessionId":"agy-1","mode":"url","url":"https://example.com","elicitationId":"e1","message":"Open link"}}'
+      read -r url_ans || exit 1
+      has "$url_ans" '"id":"elicit-url"' || exit 15
+      emit '{"id":"elicit-foreign","method":"elicitation/create","params":{"sessionId":"other-session","mode":"form","message":"Foreign","requestedSchema":{"type":"object","properties":{}}}}'
+      read -r foreign_ans || exit 1
+      has "$foreign_ans" '"id":"elicit-foreign"' || exit 16
+      emit "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"url=$(escape_json "$url_ans") foreign=$(escape_json "$foreign_ans")\"}}}}"
+      emit "{\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      exit 0
+    fi
+    if has "$line" 'ask-question'; then
+      [ "$ELICIT_FORM" -eq 1 ] || exit 14
+      emit '{"id":"elicit-1","method":"elicitation/create","params":{"sessionId":"agy-1","toolCallId":"tc-1","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which flow?","oneOf":[{"const":"opt-auto","title":"Auto-ingest"},{"const":"opt-card","title":"Approval card"}]},"q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which flow?"},"q2":{"type":"array","title":"Which providers?","items":{"anyOf":[{"const":"prov-outlook","title":"Outlook"},{"const":"prov-gmail","title":"Gmail"}]}},"q2_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which providers?"}}}}}'
+      read -r elicit_ans || exit 1
+      has "$elicit_ans" '"id":"elicit-1"' || exit 17
+      emit "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"elicit:$(escape_json "$elicit_ans")\"}}}}"
+      emit "{\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      exit 0
     fi
     if has "$line" 'permissions'; then
       read_pick=$(ask read ',"title":"Read lib.rs","locations":[{"path":"/w/src/lib.rs"}]')
