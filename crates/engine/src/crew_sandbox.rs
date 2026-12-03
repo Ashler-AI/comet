@@ -118,9 +118,9 @@ pub(crate) fn inference_allowed(auth: &Auth, chat: Option<&str>, harness: Harnes
     Ok(())
 }
 
-/// `rpc.rs`'s seam: answer the attach probe, or refuse what a sandbox host
-/// doesn't serve; else the call goes on (a relayed one without the Edge's
-/// envelope, once checked).
+/// `rpc.rs`'s seam: answer the attach probe, validate `__crewAuthority` on
+/// Scaffold-enabled desktops, or refuse what a sandbox host doesn't serve;
+/// else the call goes on (a relayed one without the Edge's envelope, once checked).
 pub(crate) fn admit(
     auth: Option<&Auth>,
     own_device: &str,
@@ -130,14 +130,81 @@ pub(crate) fn admit(
     if method == SCAFFOLD_HOST_AUTHORITY {
         return ControlFlow::Break(host_authority(auth, own_device, &zeron_rpc::caller(), &params));
     }
-    let Some(auth) = auth.filter(|auth| auth.device_mode()) else {
+    let Some(auth) = auth.filter(|auth| auth.scaffold_enabled()) else {
         return ControlFlow::Continue(params);
     };
+    let caller = zeron_rpc::caller();
+    if !auth.device_mode() {
+        match guard_controller(auth, own_device, &caller, method, &mut params) {
+            Ok(()) => return ControlFlow::Continue(params),
+            Err(error) => return ControlFlow::Break(Err(error)),
+        }
+    }
     let host = Host::of(auth, own_device);
-    match guard(host.as_ref(), &zeron_rpc::caller(), method, &mut params) {
+    match guard(host.as_ref(), &caller, method, &mut params) {
         Ok(()) => ControlFlow::Continue(params),
         Err(error) => ControlFlow::Break(Err(error)),
     }
+}
+
+fn guard_controller(
+    auth: &Auth,
+    own_device: &str,
+    caller: &Caller,
+    method: &str,
+    params: &mut Value,
+) -> Result<(), RpcError> {
+    let relayed = matches!(caller, Caller::Peer { .. });
+    if !relayed && params.get("__crewAuthority").is_some() {
+        return Err(denied("Relay authority cannot be supplied over local IPC"));
+    }
+    if !relayed {
+        return Ok(());
+    }
+    let envelope = params
+        .as_object_mut()
+        .and_then(|params| params.remove("__crewAuthority"))
+        .ok_or_else(|| denied("Missing verified relay authority"))?;
+    let authority: RelayAuthority =
+        serde_json::from_value(envelope).map_err(|_| denied("Invalid verified relay authority"))?;
+    let scope = auth
+        .verified_scope()
+        .ok_or_else(|| denied("Crew sign-in required"))?;
+    let owner = auth
+        .user_id()
+        .ok_or_else(|| denied("Crew sign-in required"))?;
+    if authority.project_id != scope.project_id || authority.deployment_id != scope.deployment_id {
+        return Err(denied("Relay authority belongs to another deployment"));
+    }
+    if authority.subject != owner {
+        return Err(denied("Relay authority belongs to another account"));
+    }
+    if let Some(peer) = &authority.peer {
+        let chat_id = params.get("chatId").and_then(Value::as_str);
+        if !matches!(method, "DeliverPeerMessage" | methods::LOCAL_DEVICE)
+            || peer.target_device_id != own_device
+            || (method == "DeliverPeerMessage" && chat_id.is_none())
+        {
+            return Err(denied("Peer transport cannot dispatch general engine operations"));
+        }
+    }
+    if authority.session_id.is_some() || authority.grant_id.is_some() || authority.peer.is_some() {
+        if matches!(
+            method,
+            "crew.status"
+                | "scaffold.refresh"
+                | "scaffold.control"
+                | "scaffold.reconcile"
+                | "scaffold.outcome"
+                | "ResolveCrewSessionLink"
+        ) {
+            return Err(denied("Session-scoped relay authority cannot control desktop Crew operations"));
+        }
+        if authority.peer.is_none() {
+            return Err(denied("Scoped relay authority cannot access desktop Crew operations"));
+        }
+    }
+    Ok(())
 }
 
 fn denied(message: &str) -> RpcError {
@@ -631,5 +698,95 @@ mod tests {
         let refused = crate::Engine::build_auth(&device_config(&dir.path().join("crew-data"), &origin, REJECTED, &bootstrap)).await;
         assert!(refused.device_mode() && refused.device_grant_authority().is_none());
         assert!(bootstrap.exists(), "an unverified enrollment is never removed");
+    }
+
+    #[tokio::test]
+    async fn desktop_controller_validates_and_strips_relay_authority() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let resource = origin.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let resource = resource.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0; 8192];
+                    let Ok(size) = stream.read(&mut request).await else { return };
+                    let text = String::from_utf8_lossy(&request[..size]);
+                    let body = if text.starts_with("GET /auth/session ") {
+                        json!({"userId": "owner@example.com", "email": "owner@example.com", "projectScope": "project", "deploymentId": "deployment", "credential": "scaffold", "capabilities": ["session.read", "session.control"]})
+                    } else {
+                        json!({"ok": true, "resource": resource, "actor": {"sub": "owner@example.com", "auth": "iap"}, "scopes": zeron_sync::scaffold_auth::DEFAULT_OAUTH_SCOPES.split_whitespace().collect::<Vec<_>>()})
+                    }.to_string();
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let session = zeron_sync::scaffold_auth::ScaffoldSession {
+            access_token: "sc_rc_secret".into(),
+            identity: zeron_sync::scaffold_auth::ScaffoldIdentity {
+                user_id: "owner@example.com".into(),
+                email: "owner@example.com".into(),
+                name: None,
+                project_scope: "project".into(),
+                deployment_id: Some("deployment".into()),
+                capabilities: vec!["session.read".into(), "session.control".into()],
+            },
+            resource: origin.clone(),
+            edge_origin: origin.clone(),
+            device: None,
+        };
+        zeron_sync::scaffold_auth::save_session(&dir.path().join("scaffold-session.json"), &session).unwrap();
+        let mut scaffold = zeron_sync::scaffold_auth::ScaffoldConfig::new(&origin, &origin, "project");
+        scaffold.deployment_id = Some("deployment".into());
+        let mut cfg = crate::auth::AuthConfig::new(&origin, dir.path());
+        cfg.scaffold = Some(scaffold);
+        let auth = Auth::detect(cfg).await;
+        assert!(auth.scaffold_enabled() && !auth.device_mode() && auth.state().is_signed_in());
+
+        // Local IPC must never carry __crewAuthority.
+        let mut local_params = json!({"__crewAuthority": owner_envelope()});
+        assert_eq!(
+            guard_controller(&auth, "desktop", &local(), "crew.status", &mut local_params)
+                .unwrap_err()
+                .to_string(),
+            "Relay authority cannot be supplied over local IPC"
+        );
+
+        // Relayed owner call succeeds and strips __crewAuthority.
+        let mut relayed_params = json!({"commandId": "c1", "__crewAuthority": owner_envelope()});
+        guard_controller(&auth, "desktop", &relayed(), "scaffold.control", &mut relayed_params).unwrap();
+        assert_eq!(relayed_params, json!({"commandId": "c1"}));
+
+        // Relayed call missing __crewAuthority is refused.
+        assert_eq!(
+            guard_controller(&auth, "desktop", &relayed(), "crew.status", &mut json!({}))
+                .unwrap_err()
+                .to_string(),
+            "Missing verified relay authority"
+        );
+
+        // Wrong owner or deployment is refused.
+        let mut bad_owner = owner_envelope();
+        bad_owner["subject"] = json!("attacker@example.com");
+        assert_eq!(
+            guard_controller(&auth, "desktop", &relayed(), "crew.status", &mut json!({"__crewAuthority": bad_owner}))
+                .unwrap_err()
+                .to_string(),
+            "Relay authority belongs to another account"
+        );
+
+        // Session-scoped or peer authority cannot invoke controller RPCs.
+        let mut scoped = owner_envelope();
+        scoped["sessionId"] = json!("sess-1");
+        assert_eq!(
+            guard_controller(&auth, "desktop", &relayed(), "scaffold.control", &mut json!({"__crewAuthority": scoped}))
+                .unwrap_err()
+                .to_string(),
+            "Session-scoped relay authority cannot control desktop Crew operations"
+        );
+        server.abort();
     }
 }

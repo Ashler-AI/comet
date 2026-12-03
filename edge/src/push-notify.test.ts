@@ -86,5 +86,19 @@ describe("prefs and payload", () => {
     expect(p.aps.alert).toEqual({ title: "Fix login", body: "Waiting on your input" });
     expect(p.chatId).toBe("c1");
     expect(p.aps["thread-id"]).toBe("c1");
+    expect(p).not.toHaveProperty("userId");
+
+    const scoped = apnsPayload("c1", "Fix login", "done", {
+      userId: "owner@example.com",
+      projectScope: "ashler-staging",
+      deploymentId: "ashler-staging"
+    });
+    expect(scoped).toMatchObject({
+      chatId: "c1",
+      category: "done",
+      userId: "owner@example.com",
+      projectScope: "ashler-staging",
+      deploymentId: "ashler-staging"
+    });
   });
 });

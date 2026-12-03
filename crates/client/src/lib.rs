@@ -32,6 +32,8 @@ pub mod cloud;
 mod cloud_stage;
 pub mod config;
 pub mod connectivity;
+pub mod crew;
+pub mod crew_launch;
 mod demo;
 pub mod error;
 pub mod events;

@@ -9127,6 +9127,7 @@ dependencies = [
  "zeron-markdown",
  "zeron-orb",
  "zeron-proto",
+ "zeron-sync",
  "zeron-syntax",
  "zeron-term",
  "zeron-text",

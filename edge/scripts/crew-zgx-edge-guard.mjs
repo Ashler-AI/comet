@@ -26,6 +26,10 @@ export const LANES = {
       SCAFFOLD_PROJECT_SCOPE: "ashler-staging",
       SCAFFOLD_DEPLOYMENT_ID: "ashler-staging",
     },
+    apns: {
+      APNS_TOPIC: "ai.ashler.crew.staging",
+      APNS_TEAM_ID: "825LYXGJR6",
+    },
   },
   production: {
     config: "wrangler.crew-zgx-production.jsonc",
@@ -123,6 +127,11 @@ export function problems(config, laneName) {
   check(config.vars?.ENVIRONMENT === lane.environment, `ENVIRONMENT isn't ${lane.environment}`);
   for (const [key, value] of Object.entries(lane.authority)) {
     check(config.vars?.[key] === value, `${key} isn't ${laneName}'s (${value})`);
+  }
+  if (lane.apns) {
+    for (const [key, value] of Object.entries(lane.apns)) {
+      check(config.vars?.[key] === value, `${key} isn't ${laneName}'s (${value})`);
+    }
   }
   check(
     config.vars?.SCAFFOLD_REQUIRED_CAPABILITIES === CAPABILITIES,

@@ -59,7 +59,8 @@ import {
   notificationFor,
   parsePrefs,
   type Category,
-  type PushPrefs
+  type PushPrefs,
+  type PushScope
 } from "./push-notify";
 
 /** Full states a runner is sent at most once what it sees changed
@@ -1006,7 +1007,7 @@ export class RegistryRoom implements DurableObject {
         // advances with the room's seq.
         this.send(socket, { t: "rows", seq, rows: this.visible(rows, runner, view) });
       }
-      this.notifySessions(sessionsBefore, touched);
+      this.notifySessions(sessionsBefore, touched, authority);
     }
     return { ok: true, batch, seq, applied, rejected };
   }
@@ -1025,8 +1026,41 @@ export class RegistryRoom implements DurableObject {
   /** Session rows that changed in a batch → the desktop's notifications
    * (done / needs input / failed), sent to every registered phone after the
    * batch commits. Best effort: a failed delivery is logged, never retried. */
-  private notifySessions(before: Map<string, Row | undefined>, touched: Map<string, Row>): void {
+  private notifySessions(
+    before: Map<string, Row | undefined>,
+    touched: Map<string, Row>,
+    authority?: SocketAuthority
+  ): void {
     if (before.size === 0) return;
+    let scope: PushScope | undefined;
+    if (this.env.AUTH_MODE === "scaffold") {
+      if (
+        !authority?.userId ||
+        !authority.projectId ||
+        authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+        !authority.deploymentId ||
+        authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID
+      ) {
+        return;
+      }
+      scope = {
+        userId: authority.userId,
+        projectScope: authority.projectId,
+        deploymentId: authority.deploymentId
+      };
+    } else if (authority?.userId && authority.projectId && authority.deploymentId) {
+      if (
+        authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+        authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID
+      ) {
+        return;
+      }
+      scope = {
+        userId: authority.userId,
+        projectScope: authority.projectId,
+        deploymentId: authority.deploymentId
+      };
+    }
     const now = Date.now();
     const notes: Notification[] = [];
     for (const [chatId, prev] of before) {
@@ -1054,7 +1088,7 @@ export class RegistryRoom implements DurableObject {
         }
         sends.push(async () => {
           try {
-            const r = await sendApns(config, target.environment, target.token, apnsPayload(note.chatId, note.title, note.category), note.chatId);
+            const r = await sendApns(config, target.environment, target.token, apnsPayload(note.chatId, note.title, note.category, scope), note.chatId);
             entry.result = r.reason ? `${r.status} ${r.reason}` : String(r.status);
             if (isDeadToken(r)) {
               this.sql.exec("DELETE FROM push_targets WHERE device = ? AND token = ?", target.device, target.token);

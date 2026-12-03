@@ -34,6 +34,8 @@
 //! whole device link): Crew's `guard_scaffold_target`, on the Edge's list as
 //! this branch has it.
 
+#[path = "crew_controller.rs"]
+mod controller;
 #[path = "crew_ledger.rs"]
 mod ledger;
 #[path = "crew_scaffold.rs"]
@@ -75,6 +77,15 @@ const ATTACH_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// How often sends may wake one sandbox: its offline host answers every
 /// nudge 404 while its resume and enrollment run.
 const WAKE_GAP: Duration = Duration::from_secs(30);
+
+pub(crate) fn controller_status_reply(
+    principal_id: &str,
+    project_id: &str,
+    deployment_id: Option<&str>,
+    role: &str,
+) -> Result<RpcReply, RpcError> {
+    controller::status_reply(principal_id, project_id, deployment_id, role)
+}
 
 fn refused(sentence: impl Into<String>) -> RpcError {
     RpcError::Failed(sentence.into())
@@ -801,12 +812,8 @@ impl CrewCloud {
         self.reconcile_attach(id, controller, &environment).await
     }
 
-    /// Publish `environment`'s chat (Crew's `publish_crew_environment`, less
-    /// Start): on its host, room 2, no project, Crew's metadata naming its
-    /// sandbox and epoch, the route's OMP config on a new row or a new
-    /// route, and the host's device row if there's none. Never re-homes a
-    /// chat of another device, never binds another sandbox, never goes back
-    /// to an older epoch. Whether anything was written.
+    /// Publish `environment`'s chat with optional explicit-Start epoch advance
+    /// and native-session tombstone reset.
     fn publish(
         &self,
         controller: &Controller,
@@ -814,9 +821,21 @@ impl CrewCloud {
         route: Option<&AgentRoute>,
         attachment: Option<&Attachment>,
     ) -> Result<bool, RpcError> {
+        self.publish_with_options(controller, environment, route, attachment, false, false)
+    }
+
+    fn publish_with_options(
+        &self,
+        controller: &Controller,
+        environment: &SessionEnvironment,
+        route: Option<&AgentRoute>,
+        attachment: Option<&Attachment>,
+        explicit_start: bool,
+        reset_native: bool,
+    ) -> Result<bool, RpcError> {
         let workspace = &self.inner.workspace;
         if !workspace.registry_synced() {
-            return Err(refused("The sandbox is durable; its chat waits for the registry to sync."));
+            return Err(refused("Sandbox outcome is durable; its session reference awaits registry synchronization"));
         }
         let session = environment
             .scope
@@ -849,9 +868,9 @@ impl CrewCloud {
                 if previous_sandbox != sandbox {
                     return Err(refused("This chat is bound to another sandbox."));
                 }
-                // Never back to an older epoch, nor (without an explicit
-                // Start, which this port doesn't send) out of a stopped one.
-                if previous_epoch.is_some_and(|old| old > epoch) || (previous_lifecycle.terminal() && !lifecycle.terminal()) {
+                if previous_epoch.is_some_and(|old| old > epoch)
+                    || (!explicit_start && previous_lifecycle.terminal() && !lifecycle.terminal())
+                {
                     return Ok(false);
                 }
             }
@@ -861,7 +880,7 @@ impl CrewCloud {
             .or_else(|| environment.agent_route.clone())
             .or_else(|| previous.as_ref().and_then(|previous| previous.agent_route.clone()));
         let update_config = existing.as_ref().is_none_or(|chat| chat.config.is_none())
-            || route.as_ref() != previous.as_ref().and_then(|previous| previous.agent_route.as_ref());
+            || (!explicit_start && route.as_ref() != previous.as_ref().and_then(|previous| previous.agent_route.as_ref()));
         let mut published = environment.clone();
         // The index's owner is the verified subject (Platform's is an email);
         // activity changes by the minute and is no binding.
@@ -876,7 +895,8 @@ impl CrewCloud {
         };
         let crew = serde_json::to_value(&metadata).map_err(failed)?;
         let device_missing = !workspace.read_devices().map_err(failed)?.iter().any(|device| device.id == host);
-        if !device_missing
+        if !reset_native
+            && !device_missing
             && !update_config
             && previous_json.as_ref() == Some(&crew)
             && existing
@@ -917,6 +937,10 @@ impl CrewCloud {
             _ if whole => chat.config.take(),
             _ => None,
         };
+        if reset_native {
+            chat.harness_session_id = Some(String::new());
+            chat.harness_session_cwd = None;
+        }
         let device = device_missing.then(|| Device {
             id: host.clone(),
             name: environment.name.clone().unwrap_or_else(|| "Crew sandbox".into()),
@@ -928,7 +952,7 @@ impl CrewCloud {
             capabilities: vec![zeron_proto::CLOUD_SESSION_CAPABILITY.into()],
         });
         workspace
-            .crew_publish_chat(&chat, &crew, whole, device.as_ref())
+            .crew_publish_chat_with_reset(&chat, &crew, whole, reset_native, device.as_ref())
             .map_err(failed)?;
         Ok(true)
     }

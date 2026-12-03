@@ -50,6 +50,8 @@
   "vars": {
     "AUTH_MODE": "scaffold",
     "ENVIRONMENT": "crew-zgx-staging",
+    "APNS_TOPIC": "ai.ashler.crew.staging",
+    "APNS_TEAM_ID": "825LYXGJR6",
     // Crew Staging's authority: staging Platform, project and deployment
     // ashler-staging (scripts/crew/local-backend's `staging`).
     "SCAFFOLD_CONTROL_PLANE_URL": "https://scaffold-staging.internal.ashler.com",
