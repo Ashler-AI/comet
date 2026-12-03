@@ -214,7 +214,8 @@ impl CrewInference {
                     "token_type": "Bearer",
                     "expiry": "2099-01-01T00:00:00Z"
                 },
-                "auth_method": "consumer"
+                "auth_method": "consumer",
+                "id_token_email": "managed@scaffold.invalid"
             }),
         )?;
         Ok(home)

@@ -697,6 +697,7 @@ mod tests {
         assert!(!token_raw.contains("refresh_token"), "sandbox must never hold a Google refresh token");
         let token_json: serde_json::Value = serde_json::from_str(&token_raw).unwrap();
         assert!(token_json["token"]["access_token"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(token_json["id_token_email"], "managed@scaffold.invalid");
         assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), r#"{"auth":{"type":"oauth-personal"}}"#);
         #[cfg(unix)]
         {
