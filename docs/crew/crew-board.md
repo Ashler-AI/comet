@@ -25,8 +25,9 @@ params like number of agents, model/harness, etc." Built with the Board's own se
 
   They're rewritten as the board changes (only files whose bytes changed), and `.crew/` goes in the
   checkout's own `info/exclude` unless git ignores it already, so a lead's `git add -A` never takes them.
-- **Each agent's chat is already a Crew chat**: harness-zgx sessions publish theirs to the owner's
-  registry, so the canary lists them (141 on 2026-12-01). A task's `worker.crew.sessionId` names it once
+- **Each agent's chat is already a Crew chat**: Board sessions on the zgx Edge (`harness-zgx`
+  then; staging's `harness` pool since 2026-12-02) publish theirs to the owner's registry, so the
+  canary lists them (141 on 2026-12-01). A task's `worker.crew.sessionId` names it once
   its agent runs.
 
 ## Engine (`crates/engine/src/crew_board.rs`)

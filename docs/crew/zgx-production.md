@@ -30,7 +30,9 @@ and `scaffold-staging` `15d7fb8`.*
   - The pool runs `0.3.20-zgx.8`, published unchanged to
     `gs://ashler-comet-releases-staging/releases/0.3.20-zgx.8/`.
   - The pool syncs through `crew-zgx-edge-staging` (#19115).
-  - `harness-zgx` retires once its paused sessions stop, 7 days on.
+  - `harness-zgx` was retired on 2026-12-03, at the owner's request (Platform `c41ac5b8`): its
+    sessions were stopped and its Helm release uninstalled, and staging offers only `harness`. A
+    send in one of the canary's chats from that lane is turned away, not woken.
 
 ## The approach: production's `harness` pool, on an Edge of its own
 

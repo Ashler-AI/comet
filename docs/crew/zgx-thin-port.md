@@ -516,6 +516,12 @@ Settings → Providers.
 
 ### Scaffold sandboxes
 
+*Since 2026-12-02 staging's main `harness` pool runs this Crew through the zgx staging Edge
+(Platform #19115). `harness-zgx`, the lane this section built, was retired on 2026-12-03 at the
+owner's request (Platform `c41ac5b8`): its sessions were stopped and its Helm release
+uninstalled, and staging offers only `harness`. What follows is the lane's record. Test wakes
+and sandboxes on `harness`.*
+
 **Plan (2026-11-20, owner-approved staging deploys).** Staging Platform pins one Crew Edge
 and one engine image per harness: a request picks only a region. So the port runs its own
 staging harness region, `harness-zgx`, whose image carries this branch's engine and whose
@@ -756,7 +762,7 @@ a fake Edge only; nothing has created a sandbox on staging yet.
   `comet-scaffold-…` devices are Cloud machines, never computers to pick.
 - **Pointing a build at it**: `scripts/crew/local-backend staging-edge [canary|dev]` writes
   `crew-runtime.json` for `https://crew-zgx-edge-staging.cgoggins.workers.dev` with
-  `"sandboxRegion": "harness-zgx"`, and exits.
+  `"sandboxRegion": "harness"` (`harness-zgx` until 2026-12-02), and exits.
 - **Open**:
   - (Staging since: "Deployed: piece 4, and the exit gate", below.)
   - Platform's own launch mints a grant at the region's Edge and writes the chat row (its
@@ -1128,6 +1134,10 @@ Crew desktops keep their regions, so Crew Staging's region-less creates still go
 `harness`. So do snapshot-database sessions and anything naming a region. The flip is
 `b2e0a4fe` ("harness-zgx", 04:24:47Z, Worker-only candidate 46107320315). The revert is
 that line back to `""`.
+
+That line is `""` again. Since 2026-12-02 staging's `harness` pool runs this Crew itself, so
+Scaffold's sessions take staging's default region, `harness`. On 2026-12-03 `harness-zgx`
+was retired (Platform `c41ac5b8`), and staging offers no other region.
 
 **What Scaffold's runner needs from a host.** The Board, Slack and web UI run a task as
 a turn in the session's own chat: Platform's `crew-agent.mjs`, over crew-web's `rpc.mjs`

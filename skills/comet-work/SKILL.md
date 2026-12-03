@@ -32,7 +32,7 @@ Each is started by pushing a tag on a commit of `main`:
 | Build | Tag | What it does |
 | --- | --- | --- |
 | Desktop: Crew zgx Canary | `crew-zgx-canary-YYYYMMDD-N` | `crew-zgx-canary.yml` builds, signs and notarizes the app, then publishes it to Crew zgx's private feed. Installed canaries stage it within the hour and install it on quit. |
-| Scaffold runtime (Linux) | `crew-zgx-linux-<workspace version>-zgx.<n>` | `crew-zgx-linux.yml` builds `comet-<version>-linux-x86_64.tar.gz` and its `scaffold-manifest.json`, crew-web included from this commit's `apps/web`. The archive is the run's artifact, which staging's `harness-zgx` overlay image takes (Platform). |
+| Scaffold runtime (Linux) | `crew-zgx-linux-<workspace version>-zgx.<n>` | `crew-zgx-linux.yml` builds `comet-<version>-linux-x86_64.tar.gz` and its `scaffold-manifest.json`, crew-web included from this commit's `apps/web`. The archive is the run's artifact. Platform publishes it unchanged to a release bucket's `releases/<version>/` for Scaffold's `harness` pool (staging's and production's since 2026-12-02), and the devboxes' `zgx-canary` channel installs it (docs/crew/crew-devboxes.md). |
 | Edge | `crew-zgx-edge-staging-YYYYMMDD-N` | `crew-zgx-edge-staging.yml` deploys the zgx staging Edge, `crew-zgx-edge-staging`, its own Worker. |
 
 Canary tags must sort newer than every earlier one (`N` increases within a day). Check the run,
@@ -41,9 +41,11 @@ Edge's health.
 
 ## Production
 
-Nothing on `main` builds for production yet. Production Scaffold sandboxes (colleagues' daily
-sessions), Crew's production and staging Edges, and the iOS client still run Crew 0.2 from
-`release/0.2`. [docs/crew/zgx-production.md](../../docs/crew/zgx-production.md) is the path
-there, step by step. Every production step needs the owner's explicit approval; the production
-zgx Edge deploys only from a `crew-zgx-edge-production-*` tag, after `comet-production`'s
-reviewers approve the run.
+[docs/crew/zgx-production.md](../../docs/crew/zgx-production.md) is the path, step by step, with
+its run record. Since 2026-12-02 production Scaffold's `harness` pool runs a zgx archive through
+`crew-zgx-edge-production`, which deploys from `main`. The pool is opt-in until production's
+default region moves to it (step Z7). Colleagues' daily sessions (E2B, production's default
+region) and Crew 0.2's Edges still run Crew 0.2 from `release/0.2`, as do the iOS app's 0.2
+builds; `main`'s `crew-zgx-ios.yml` builds the 0.3 Crew Staging archive (#265). Every production
+step needs the owner's explicit approval. The production zgx Edge deploys only from a
+`crew-zgx-edge-production-*` tag on `main`, after `comet-production`'s reviewers approve the run.
