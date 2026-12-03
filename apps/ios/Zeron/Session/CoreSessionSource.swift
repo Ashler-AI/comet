@@ -325,7 +325,7 @@ final class CoreSessionSource: SessionSource {
         let note: String? = canSwitchProvider ? nil
             : turnRunning ? "You can switch provider when this turn ends."
             : hostSwitchesProviders ? nil
-            : "This computer needs a newer Zeron to switch provider."
+            : "This computer needs a newer Crew to switch provider."
         let host = row.isCloud ? (name: "Cloud", symbol: "cloud") : (name: app?.deviceName(hostDevice) ?? "This computer", symbol: "desktopcomputer")
         // No model of its own: it runs the default, so that's the one ticked.
         let current = row.model ?? defaultModel(for: row)?.id
@@ -380,14 +380,12 @@ final class CoreSessionSource: SessionSource {
         return defaultModels[key]
     }
 
-    /// The providers a chat on this host can move to: Cloud runs Claude
-    /// Code and Codex; a computer, the agents it offers.
+    /// The providers a chat on this host can move to. Crew does not expose
+    /// provider changes for legacy Cloud chats.
     private func providers(cloud: Bool) -> [HarnessInfo] {
         // A computer offers what it reports; until it has, only the current
         // provider (a built-in guess could offer one it doesn't have).
-        cloud
-            ? fallbackHarnesses().filter { AppModel.cloudHarnesses.contains($0.id) }
-            : hostHarnesses.filter(\.offered)
+        cloud ? [] : hostHarnesses.filter(\.offered)
     }
 
     private func setConfig(_ change: (inout ChatConfig) -> Void) {

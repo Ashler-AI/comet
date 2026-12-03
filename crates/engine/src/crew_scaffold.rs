@@ -31,7 +31,6 @@ use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeron_harness::CancellationToken;
-use zeron_proto::HarnessId;
 use zeron_rpc::{TokenError, TokenSource};
 
 use crate::auth::{DeviceGrantAuthority, ScaffoldScope};
@@ -99,50 +98,16 @@ pub(crate) fn host_capabilities() -> Vec<String> {
     .to_vec()
 }
 
-// -- wire types (Crew's `zeron_proto` collaboration types, which upstream's
-// proto doesn't have) ---------------------------------------------------------
+pub(crate) use zeron_proto::crew::{
+    AgentProvider, AgentRoute, CollaborationScope,
+    ScaffoldControlGrant as ControlGrant, ScaffoldDatabaseEnvironment as DatabaseEnvironment,
+    ScaffoldLifecycle as Lifecycle, UnknownFields,
+};
 
-/// A sandbox's lifecycle, as Platform reports it. No catch-all: a status this
-/// build doesn't know fails decoding rather than reading as a safe one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Lifecycle {
-    Creating,
-    RestoringSnapshot,
-    Starting,
-    Ready,
-    AgentRunning,
-    Paused,
-    Resuming,
-    Stopped,
-    Failed,
-}
+// -- wire types (aligned with zeron_proto::crew) -------------------------------
 
-impl Lifecycle {
-    /// A host can be started, or found, in it.
-    fn attachable(self) -> bool {
-        matches!(
-            self,
-            Self::Creating | Self::RestoringSnapshot | Self::Starting | Self::Resuming | Self::Ready | Self::AgentRunning
-        )
-    }
-
-    pub(crate) fn terminal(self) -> bool {
-        matches!(self, Self::Stopped | Self::Failed)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DatabaseEnvironment {
-    #[default]
-    Local,
-    StagingSnapshot,
-    ProductionSnapshot,
-}
-
-/// Where a session runs (Crew's `SessionEnvironmentSource`). Its fields keep
-/// Crew's snake_case inside the camelCase tag: the Edge reads them so
+/// Where a session runs (`zeron_proto::crew::SessionEnvironmentSource`). Its fields
+/// keep Crew's snake_case inside the camelCase tag: the Edge reads them so
 /// (`edge/src/crew/registry-scope.ts`, `bindingMatches`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -160,7 +125,7 @@ pub(crate) enum EnvironmentSource {
     },
 }
 
-/// A session's sandbox, verified (Crew's `SessionEnvironment`).
+/// A session's sandbox, verified (`zeron_proto::crew::SessionEnvironment`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionEnvironment {
@@ -180,6 +145,8 @@ pub(crate) struct SessionEnvironment {
     /// Crew keeps it among the environment's unknown fields, on the same key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_route: Option<AgentRoute>,
+    #[serde(flatten, default)]
+    pub unknown: UnknownFields,
     /// Why its last start or resume failed, in Platform's words
     /// (`lifecycleError`), for its chat to say. Shown only: never published
     /// with the chat nor kept in the ledger, so no part of the binding.
@@ -212,151 +179,51 @@ impl SessionEnvironment {
             EnvironmentSource::Local => None,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum AgentProvider {
-    OpenAi,
-    Anthropic,
-    Antigravity,
-}
-
-impl AgentProvider {
-    /// The provider prefix of this port's OMP model ids.
-    fn omp_prefix(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Antigravity => "google-antigravity",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum AgentRoutingMode {
-    Automatic,
-    Pinned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AgentRouteFallback {
-    Disabled,
-}
-
-/// Credential-free inference intent (Crew's `AgentRoute`). `account_id` is an
-/// opaque Agent Auth account, never a credential.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AgentRoute {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<HarnessId>,
-    pub provider: AgentProvider,
-    pub model: String,
-    pub fallback: AgentRouteFallback,
-    pub routing_mode: AgentRoutingMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-}
-
-impl AgentRoute {
-    pub(crate) fn automatic(provider: AgentProvider, model: impl Into<String>) -> Self {
-        Self {
-            harness: None,
-            provider,
-            model: model.into(),
-            fallback: AgentRouteFallback::Disabled,
-            routing_mode: AgentRoutingMode::Automatic,
-            account_id: None,
-        }
-    }
-
-    /// The route for a chat's agent and model: OMP's own provider-qualified
-    /// ids (`anthropic/…`, `openai/…`, `openai-codex/…`), hosted on OMP, or a
-    /// Claude Code or Codex model, run on that harness in the sandbox (Crew
-    /// main #204). `account` pins one shared account (the chat's
-    /// `crewAccountId`).
-    pub(crate) fn for_chat(harness: &HarnessId, model: &str, account: Option<&str>) -> Option<Self> {
-        let model = model.trim();
-        let lower = model.to_ascii_lowercase();
-        let (provider, model) = match harness {
-            HarnessId::Omp => {
-                let (prefix, model) = model.split_once('/')?;
-                let provider = match prefix.to_ascii_lowercase().as_str() {
-                    "anthropic" => AgentProvider::Anthropic,
-                    "openai" | "openai-codex" => AgentProvider::OpenAi,
-                    _ => return None,
-                };
-                (provider, model)
-            }
-            HarnessId::ClaudeCode if lower.starts_with("claude-") => (AgentProvider::Anthropic, model),
-            HarnessId::Codex if lower.starts_with("gpt-") => (AgentProvider::OpenAi, model),
-            _ => return None,
+    pub(crate) fn to_proto(&self) -> zeron_proto::crew::SessionEnvironment {
+        let source = match &self.source {
+            EnvironmentSource::Local => zeron_proto::crew::SessionEnvironmentSource::Local,
+            EnvironmentSource::Scaffold {
+                sandbox_id,
+                region,
+                lifecycle,
+                lifecycle_epoch,
+                links,
+            } => zeron_proto::crew::SessionEnvironmentSource::Scaffold {
+                sandbox_id: sandbox_id.clone(),
+                region: region.clone(),
+                lifecycle: *lifecycle,
+                lifecycle_epoch: *lifecycle_epoch,
+                links: Box::new(
+                    serde_json::from_value(Value::Object(links.clone())).unwrap_or_default(),
+                ),
+            },
         };
-        if model.is_empty() || model.contains('/') {
-            return None;
-        }
-        let mut route = Self::automatic(provider, model);
-        if matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex) {
-            route.harness = Some(harness.clone());
-        }
-        if let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) {
-            route.routing_mode = AgentRoutingMode::Pinned;
-            route.account_id = Some(account.to_owned());
-        }
-        route.validate().ok()?;
-        Some(route)
-    }
-
-    /// The harness a sandbox runs it on: OMP, unless the route names Claude
-    /// Code or Codex.
-    pub(crate) fn harness(&self) -> HarnessId {
-        self.harness.clone().unwrap_or(HarnessId::Omp)
-    }
-
-    /// The model as that harness names it: OMP's provider-qualified id.
-    pub(crate) fn execution_model(&self) -> String {
-        match self.harness() {
-            HarnessId::Omp => format!("{}/{}", self.provider.omp_prefix(), self.model),
-            _ => self.model.clone(),
-        }
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let valid_harness = matches!(
-            (&self.harness, self.provider),
-            (None, _)
-                | (Some(HarnessId::Omp), AgentProvider::Antigravity)
-                | (Some(HarnessId::ClaudeCode), AgentProvider::Anthropic)
-                | (Some(HarnessId::Codex), AgentProvider::OpenAi)
-        );
-        if !valid_harness {
-            return Err("agent route harness does not match provider");
-        }
-        if self.model.trim().is_empty() {
-            return Err("agent route model is required");
-        }
-        if self.harness() != HarnessId::Omp && self.model.contains('/') {
-            return Err("native agent route model must not be provider-qualified");
-        }
-        match (self.routing_mode, self.account_id.as_deref()) {
-            (AgentRoutingMode::Automatic, None) => Ok(()),
-            (AgentRoutingMode::Automatic, Some(_)) => Err("automatic agent route cannot select an account"),
-            (AgentRoutingMode::Pinned, Some(account)) if !account.trim().is_empty() => Ok(()),
-            (AgentRoutingMode::Pinned, _) => Err("pinned agent route requires an account id"),
+        zeron_proto::crew::SessionEnvironment {
+            source,
+            name: self.name.clone(),
+            owner_principal: self.owner_principal.clone(),
+            scope: CollaborationScope::new(
+                self.scope.project_id.clone(),
+                self.scope.deployment_id.clone(),
+                self.scope.session_id.clone(),
+            ),
+            source_ref: self.source_ref.clone(),
+            last_activity_at: self.last_activity_at,
+            database_environment: self.database_environment,
+            agent_route: self.agent_route.clone(),
+            unknown: self.unknown.clone(),
+            failure: self.failure.clone(),
         }
     }
 }
 
-/// A host's confirmed grant (Crew's `ScaffoldControlGrant`): never its secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ControlGrant {
-    pub id: String,
-    pub expires_at: i64,
-    pub capabilities: Vec<String>,
+pub(crate) fn scope_from_proto(scope: &CollaborationScope) -> ScaffoldScope {
+    ScaffoldScope {
+        project_id: scope.project_id.clone(),
+        deployment_id: scope.deployment_id.clone(),
+        session_id: scope.session_id.clone(),
+    }
 }
 
 /// An attached host: its device, the supervised run that started it (none
@@ -810,6 +677,7 @@ impl Sandbox {
             last_activity_at,
             database_environment: Some(self.database_environment),
             agent_route: self.agent_route,
+            unknown: Default::default(),
             failure,
             crew_edge_origin: self.crew_edge_origin,
         })
@@ -991,10 +859,121 @@ impl ScaffoldClient {
     /// time and answers another ask while one runs with that one
     /// (`resumeDeduplicated`), so a send that asks again never resumes twice.
     pub(crate) async fn resume(&self, sandbox_id: &str, scope: &ScaffoldScope, cancellation: &CancellationToken) -> Result<SessionEnvironment, ScaffoldError> {
+        self.lifecycle(sandbox_id, "resume", scope, cancellation).await
+    }
+
+    pub(crate) async fn pause(&self, sandbox_id: &str, scope: &ScaffoldScope, cancellation: &CancellationToken) -> Result<SessionEnvironment, ScaffoldError> {
+        self.lifecycle(sandbox_id, "pause", scope, cancellation).await
+    }
+
+    pub(crate) async fn stop(&self, sandbox_id: &str, scope: &ScaffoldScope, cancellation: &CancellationToken) -> Result<SessionEnvironment, ScaffoldError> {
+        self.lifecycle(sandbox_id, "stop", scope, cancellation).await
+    }
+
+    pub(crate) async fn start(
+        &self,
+        sandbox_id: &str,
+        scope: &ScaffoldScope,
+        expected_lifecycle_epoch: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionEnvironment, ScaffoldError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StartEnvelope {
+            sandbox: Sandbox,
+            lifecycle_transition: StartTransition,
+        }
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StartTransition {
+            action: String,
+            previous_lifecycle_epoch: u64,
+            current_lifecycle_epoch: u64,
+            logical_session_id: String,
+            sandbox_id: String,
+            project_id: String,
+            deployment_id: String,
+            owner_subject: String,
+        }
         self.validate_scope(scope)?;
-        let url = self.sandbox_url(sandbox_id, Some("resume"))?;
+        let url = self.sandbox_url(sandbox_id, Some("start"))?;
+        let response: StartEnvelope = self
+            .request_within(
+                Method::POST,
+                url,
+                Some(&serde_json::json!({ "expectedLifecycleEpoch": expected_lifecycle_epoch })),
+                cancellation,
+                Some(LIFECYCLE_REQUEST_TIMEOUT),
+            )
+            .await?;
+        let transition = response.lifecycle_transition;
+        let mut environment = response.sandbox.into_environment(scope)?;
+        let (env_sandbox, _, env_epoch) = environment.sandbox()?;
+        if transition.action != "start"
+            || transition.previous_lifecycle_epoch != expected_lifecycle_epoch
+            || expected_lifecycle_epoch.checked_add(1) != Some(transition.current_lifecycle_epoch)
+            || env_epoch != Some(transition.current_lifecycle_epoch)
+            || transition.sandbox_id != sandbox_id
+            || env_sandbox != sandbox_id
+            || Some(transition.logical_session_id.as_str()) != scope.session_id.as_deref()
+            || transition.project_id != scope.project_id
+            || Some(transition.deployment_id.as_str()) != scope.deployment_id.as_deref()
+            || transition.owner_subject.is_empty()
+        {
+            return Err(ScaffoldError::InvalidResponse(
+                "Start response lacks the exact authoritative lifecycle transition".into(),
+            ));
+        }
+        environment.unknown.insert(
+            "startTransition".into(),
+            serde_json::to_value(transition)
+                .map_err(|_| ScaffoldError::InvalidResponse("Invalid Start transition".into()))?,
+        );
+        Ok(environment)
+    }
+
+    pub(crate) async fn update_agent_route(
+        &self,
+        sandbox_id: &str,
+        scope: &ScaffoldScope,
+        agent_route: &AgentRoute,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionEnvironment, ScaffoldError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Body<'a> {
+            agent_route: &'a AgentRoute,
+        }
+        self.validate_scope(scope)?;
+        agent_route.validate().map_err(|why| ScaffoldError::InvalidScope(why.into()))?;
         let answer: SandboxEnvelope = self
-            .request_within(Method::POST, url, Some(&serde_json::json!({})), cancellation, Some(LIFECYCLE_REQUEST_TIMEOUT))
+            .request(
+                Method::POST,
+                self.sandbox_url(sandbox_id, Some("agent-route"))?,
+                Some(&Body { agent_route }),
+                cancellation,
+            )
+            .await?;
+        answer.sandbox.into_environment(scope)
+    }
+
+    async fn lifecycle(
+        &self,
+        sandbox_id: &str,
+        action: &str,
+        scope: &ScaffoldScope,
+        cancellation: &CancellationToken,
+    ) -> Result<SessionEnvironment, ScaffoldError> {
+        self.validate_scope(scope)?;
+        let url = self.sandbox_url(sandbox_id, Some(action))?;
+        let answer: SandboxEnvelope = self
+            .request_within(
+                Method::POST,
+                url,
+                Some(&serde_json::json!({})),
+                cancellation,
+                Some(LIFECYCLE_REQUEST_TIMEOUT),
+            )
             .await?;
         answer.sandbox.into_environment(scope)
     }

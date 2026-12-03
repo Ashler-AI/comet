@@ -18,8 +18,21 @@ impl WorkspaceHost {
     /// Publish a sandbox session's chat (whole when new) with its Crew
     /// metadata, and its host's device row when there's none: one batch.
     pub fn crew_publish_chat(&self, chat: &Chat, crew: &Value, whole: bool, device: Option<&Device>) -> Result<(), EngineError> {
+        self.crew_publish_chat_with_reset(chat, crew, whole, false, device)
+    }
+
+    /// Publish a sandbox session's chat and optionally tombstone its prior
+    /// native session association in the same batch.
+    pub fn crew_publish_chat_with_reset(
+        &self,
+        chat: &Chat,
+        crew: &Value,
+        whole: bool,
+        reset_native: bool,
+        device: Option<&Device>,
+    ) -> Result<(), EngineError> {
         Ok(self.mutate(|doc| {
-            doc.crew_publish_chat(chat, crew, whole)?;
+            doc.crew_publish_chat_with_reset(chat, crew, whole, reset_native)?;
             if let Some(device) = device {
                 doc.upsert_device(device)?;
             }

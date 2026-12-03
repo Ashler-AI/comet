@@ -104,6 +104,14 @@ impl Ledger {
         let rows = statement.query_map(params![after, limit.clamp(1, 64) as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+
+    /// Every claimed command `(command_id, request, outcome)` in id order.
+    pub(crate) fn all(&self) -> Result<Vec<(String, Vec<u8>, Option<Vec<u8>>)>, LedgerError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT command_id,request,outcome FROM crew_commands ORDER BY command_id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 #[cfg(test)]

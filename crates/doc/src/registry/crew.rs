@@ -23,6 +23,18 @@ impl RegistryDoc {
     /// existing row's host, room, folder and (when given) config; and its
     /// Crew metadata, in the same batch.
     pub fn crew_publish_chat(&mut self, chat: &Chat, crew: &Value, whole: bool) -> Result<(), DocError> {
+        self.crew_publish_chat_with_reset(chat, crew, whole, false)
+    }
+
+    /// Publish a sandbox session's chat and optionally tombstone its prior
+    /// native session association (used on an explicit `Start` new epoch).
+    pub fn crew_publish_chat_with_reset(
+        &mut self,
+        chat: &Chat,
+        crew: &Value,
+        whole: bool,
+        reset_native: bool,
+    ) -> Result<(), DocError> {
         if whole {
             self.upsert_chat(chat)?;
             self.write(KIND_CHATS, &chat.id, OpKind::Update, fields([("crew", crew.clone())]));
@@ -38,6 +50,10 @@ impl RegistryDoc {
         }
         if let Some(config) = &chat.config {
             set.insert("config".into(), serde_json::to_value(config)?);
+        }
+        if reset_native {
+            set.insert("harnessSessionId".into(), json!(""));
+            set.insert("harnessSessionCwd".into(), Value::Null);
         }
         self.write(KIND_CHATS, &chat.id, OpKind::Update, set);
         Ok(())

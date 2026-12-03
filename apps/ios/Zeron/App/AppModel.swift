@@ -1,6 +1,10 @@
+import CryptoKit
 import Network
 import Security
 import UIKit
+#if DEBUG && targetEnvironment(simulator)
+import Darwin
+#endif
 
 /// App-wide state owner: holds the Rust `CoreClient`, maps its snapshots
 /// into view models, and fans change notifications out to screens. All
@@ -88,7 +92,8 @@ final class AppModel {
     @MainActor lazy var voice = RemoteVoiceController(app: self)
     /// Every chat's terminals (shells on their hosts).
     @MainActor lazy var terminals = TerminalStore(app: self)
-    /// Cloud for this account (status, GitHub, agent logins, billing).
+    /// Retained for the shared upstream ABI. Crew does not expose Cloud,
+    /// billing, or WorkOS product surfaces.
     @MainActor lazy var cloud = CloudStore(app: self)
     private(set) var client: CoreClient?
     private(set) var frontPage = FrontPage()
@@ -109,23 +114,42 @@ final class AppModel {
     /// The network path's shape last seen (interfaces in order), so only a
     /// real change re-pairs direct connections.
     private var pathShape: String?
+    private var profileKey: String?
+    private(set) var restoreError: String?
+    private var restoreInFlight = false
+    private var authGeneration: UInt64 = 0
+    private var restoreSuppressed = false
+    var crewStorageKey: String? { profileKey }
 
     var onSignedIn: (() -> Void)?
     var onSignOut: (() -> Void)?
     /// The new-session page's options (project, host, branch, model,
     /// effort), kept across launches.
     var lastDraft: NewSessionDraft = {
-        var d = !AppModel.persistsNewSession ? NewSessionDraft() : UserDefaults.standard.data(forKey: "newSessionDraft").flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
+        var d = NewSessionDraft()
         // `-harness mock`: live-stack tests must never start a real agent.
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "-harness"), i + 1 < args.count { d.harness = args[i + 1] }
         return d
     }() {
         didSet {
-            guard Self.persistsNewSession else { return }
-            UserDefaults.standard.set(try? JSONEncoder().encode(lastDraft), forKey: "newSessionDraft")
+            guard Self.persistsNewSession, let profileKey else { return }
+            UserDefaults.standard.set(try? JSONEncoder().encode(lastDraft), forKey: "newSessionDraft.\(profileKey)")
         }
     }
+
+    /// The new session starting in a Scaffold sandbox, if any (one at a
+    /// time; see ScaffoldLaunch.swift).
+    var scaffoldLaunch: ScaffoldLaunch? {
+        didSet { if scaffoldLaunch != oldValue { observers.values.forEach { $0() } } }
+    }
+    /// The desktop controller sandboxes start through, as last resolved.
+    var scaffoldController: (id: String, at: Date)?
+    /// Shows a finished launch's outcome; without one, a toast does.
+    weak var scaffoldLaunchPresenter: ScaffoldLaunchPresenter?
+    /// Why the last launch failed, kept for the new-session page when it
+    /// finished while that page was closed.
+    var scaffoldFailure: String?
 
     /// The demo (and the UI tests on it) keep the new-session page in memory
     /// only: one run's leftovers must not seed the next.
@@ -173,6 +197,12 @@ final class AppModel {
                     self.client?.networkPathChanged()
                 }
                 self.pathShape = shape
+                if p.status == .satisfied {
+                    self.restoreSavedAccount()
+                    if self.isSignedIn, !self.isDemo {
+                        PushNotifications.shared.signedIn()
+                    }
+                }
             }
         }
         path.start(queue: DispatchQueue(label: "sh.zeron.path"))
@@ -203,8 +233,8 @@ final class AppModel {
         }
         if args.contains("-demo") || args.contains("-route") && Credentials.stored() == nil {
             start(.demo(options: Self.demoOptions()))
-        } else if let stored = Credentials.stored() {
-            start(stored)
+        } else {
+            Task { @MainActor in restoreSavedAccount() }
         }
     }
 
@@ -221,31 +251,26 @@ final class AppModel {
 
     // MARK: Lifecycle
 
-    private static var coreDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core", isDirectory: true)
-    }
-
-    /// Local docs belong to one identity: another account/org starts from an
-    /// empty store (it must never see — or sync — the last one's cache).
-    private static func claimCoreDir(for credentials: Credentials) {
-        let owner: String
-        switch credentials {
-        case let .workOs(userId, orgId, _), let .dev(userId, orgId): owner = "\(userId)/\(orgId)"
-        case .demo: return
-        }
-        let marker = coreDir.appendingPathComponent(".owner")
-        if (try? String(contentsOf: marker, encoding: .utf8)) != owner {
-            try? FileManager.default.removeItem(at: coreDir)
-        }
-        try? FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
-        try? owner.write(to: marker, atomically: true, encoding: .utf8)
+    static var profilesDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("profiles/scaffold", isDirectory: true)
     }
 
     @discardableResult
     private func start(_ credentials: Credentials) -> Bool {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
-        if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
+        let dir: URL
+        if credentials.isDemo {
+            dir = support.appendingPathComponent("demo", isDirectory: true)
+        } else if let profileKey {
+            dir = Self.profilesDir.appendingPathComponent(profileKey, isDirectory: true)
+        } else if case let .dev(userId, orgId) = credentials {
+            let identity = SHA256.hash(data: Data("\(Self.edgeURL)/\(userId)/\(orgId)".utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            dir = Self.profilesDir.appendingPathComponent(identity, isDirectory: true)
+        } else {
+            return false
+        }
         // `-fresh-demo`: the demo from its fixtures alone, none of an earlier
         // run's writes (sleeps, archives) carried over.
         if credentials.isDemo, ProcessInfo.processInfo.arguments.contains("-fresh-demo") {
@@ -259,82 +284,145 @@ final class AppModel {
             deviceName: UIDevice.current.name,
             platform: "ios",
             appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0",
-            relayLayer: Self.runsRelayLayer
+            relayLayer: false
         )
         do {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
             // Only real accounts persist; dev bearers come from launch args
             // (and would be rejected by the production edge next launch).
-            if case .workOs = credentials { Credentials.store(credentials) }
+            if case .scaffold = credentials, !Credentials.store(credentials) {
+                throw CoreError.Storage(message: "Could not save Crew credentials to Keychain.")
+            }
             refreshWorkspace()
             client?.preloadSessions()
-            backfillProfile()
+            Drafts.profile = profileKey ?? (credentials.isDemo ? "demo" : dir.lastPathComponent)
+            if let profileKey {
+                lastDraft = UserDefaults.standard.data(forKey: "newSessionDraft.\(profileKey)")
+                    .flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
+            }
             clock?.invalidate()
             // Relative times ("4m") and 45s staleness age without events.
             clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
             return true
         } catch {
             NSLog("core start failed: \(error)")
+            client?.shutdown()
             client = nil
             return false
         }
     }
 
-    /// Whether this build follows relayed chats (docs/design/relay-mobile.md). The
-    /// room's answer decides the rest, so an edge with the flag off changes nothing.
-    /// `-no-relay-layer` behaves as a shipped build does, for testing an old phone in
-    /// an account of new devices.
-    static var runsRelayLayer: Bool {
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-no-relay-layer") { return false }
-        #endif
-        return true
-    }
-
-    /// `-edge <url>` points at a local `wrangler dev` edge; otherwise production.
+    /// `-edge <url>` points at a local development edge; otherwise Crew Staging.
     static var edgeURL: String {
         #if DEBUG
-        if let edge = Endpoints.debugOverride("-edge", key: "debugEdgeURL") { return edge }
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-edge"), i + 1 < args.count { return args[i + 1] }
         #endif
-        return Endpoints.edgeURL.absoluteString
+        return Endpoints.edgeURL?.absoluteString ?? ""
     }
 
     static var deviceId: String {
-        if let id = UserDefaults.standard.string(forKey: "deviceId") { return id }
+        if let id = UserDefaults.standard.string(forKey: "deviceId"), !id.isEmpty { return id }
         let id = "ios-" + UUID().uuidString.lowercased().prefix(8)
         UserDefaults.standard.set(id, forKey: "deviceId")
         return id
     }
 
-    /// WorkOS code → tokens → org (the first, or the only one) → client.
-    func signIn(code: String, chooseOrg: @escaping ([AuthOrg]) async -> AuthOrg?) async throws {
-        let edge = Self.edgeURL
-        let exchange = try await authExchangeCode(edgeUrl: edge, code: code)
-        let orgs = try await authListOrgs(edgeUrl: edge, accessToken: exchange.tokens.accessToken)
-        guard !orgs.isEmpty else { throw CoreError.Auth(message: "This account isn't in an organization yet.") }
-        guard let org = orgs.count == 1 ? orgs[0] : await chooseOrg(orgs) else { return }
-        let tokens = try await authRefresh(edgeUrl: edge, refreshToken: exchange.tokens.refreshToken, organizationId: org.organizationId)
-        let user = exchange.user
-        let name = [user.firstName, user.lastName].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
-        AccountProfile(name: name.nonEmpty, email: user.email, orgName: org.name).save()
-        let started = await MainActor.run { start(.workOs(userId: exchange.user.id, orgId: org.organizationId, tokens: tokens)) }
-        guard started else { throw CoreError.Auth(message: "Couldn't open your workspace. Try signing in again.") }
-        await MainActor.run { onSignedIn?() }
+    @MainActor func cancelPendingRestore() {
+        authGeneration &+= 1
+        restoreSuppressed = true
     }
 
-    /// The user signing out: this device forgets the account's local docs.
+    @MainActor private func restoreSavedAccount() {
+        guard client == nil, !restoreInFlight, !restoreSuppressed else { return }
+        var sessionJson: String?
+        if case let .scaffold(_, _, _, saved)? = Credentials.stored() { sessionJson = saved }
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-import-staging-session") {
+            // Consume once; path changes must not retry or fall back to another account.
+            restoreSuppressed = true
+            do {
+                sessionJson = try Self.consumeSimulatorSession(at: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("crew-scaffold-session.json"))
+            } catch {
+                restoreError = error.localizedDescription
+                observers.values.forEach { $0() }
+                return
+            }
+        }
+        #endif
+        guard let sessionJson else { return }
+        let discardRejectedCredential = !restoreSuppressed
+        restoreInFlight = true
+        let generation = authGeneration
+        Task { @MainActor in
+            defer { restoreInFlight = false }
+            do {
+                let account = try await Endpoints.login().restore(sessionJson: sessionJson)
+                guard generation == authGeneration, client == nil else { return }
+                try await signIn(account: account)
+            } catch {
+                guard generation == authGeneration else { return }
+                restoreError = error.localizedDescription
+                // Rejecting an import must not discard a previously saved account.
+                if case CoreError.Auth = error, discardRejectedCredential { Credentials.clearStored() }
+                observers.values.forEach { $0() }
+            }
+        }
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    static func consumeSimulatorSession(at url: URL) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw CoreError.Storage(message: "Cannot open the private simulator session file.") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            throw CoreError.Storage(message: "Simulator session import requires a regular file.")
+        }
+        // Remove the transfer file before parsing, network access or Keychain storage.
+        guard unlink(url.path) == 0 else { throw CoreError.Storage(message: "Cannot remove the simulator session transfer file.") }
+        guard info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o777 == 0o600,
+              info.st_size > 0, info.st_size <= 65_536 else {
+            throw CoreError.Storage(message: "Simulator session file must be private (0600), owned, unlinked and at most 64 KB.")
+        }
+        guard let data = try file.read(upToCount: 65_537), data.count == info.st_size,
+              let session = String(data: data, encoding: .utf8) else {
+            throw CoreError.Storage(message: "Simulator session file is incomplete or not UTF-8.")
+        }
+        return session
+    }
+    #endif
+
+    @MainActor func signIn(account: CrewAccount) async throws {
+        if let client { PushNotifications.shared.signingOut(client: client) }
+        client?.shutdown()
+        client = nil
+        // The legacy app's `CometDocs` cache stays untouched and is not
+        // imported: this rollout is fresh-only, and the importer holds the
+        // whole cache in memory, so phones updated in place were killed at
+        // their memory limit right after sign-in. Sessions re-sync from their
+        // hosts.
+        profileKey = account.profileKey
+        AccountProfile(name: account.name, email: account.email, orgName: account.projectScope).save()
+        guard start(account.credentials) else {
+            throw CoreError.Storage(message: "Could not open this Crew profile. Its local data was retained.")
+        }
+        authGeneration &+= 1
+        restoreError = nil
+        onSignedIn?()
+    }
+
+    /// Signing out forgets credentials, never cached-only history or an outbox.
     @MainActor func signOut() {
         voice.stop()
-        forgetOnSignOut = true
         onSignOut?()
     }
 
-    /// Set only by a sign-out the user asked for. An expired session keeps its
-    /// store (the outbox may hold unsent messages); the `.owner` marker still
-    /// keeps a different account out of it.
-    private var forgetOnSignOut = false
-
     @MainActor func signOutLocally() {
+        PushNotifications.shared.signingOut(client: client)
+        authGeneration &+= 1
         voice.stop()
         terminals.signOut()
         endDeliveryBackgroundTask()
@@ -344,9 +432,9 @@ final class AppModel {
         Credentials.clearStored()
         AccountProfile.clear()
         clock?.invalidate()
-        if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
+        profileKey = nil
+        Drafts.profile = "signed-out"
         cloud.reset()
-        forgetOnSignOut = false
         // Nothing of the account stays in memory.
         frontPage = FrontPage()
         archived = []
@@ -359,6 +447,9 @@ final class AppModel {
         lastDraft = NewSessionDraft()
         newSessionText = ""
         newSessionImages = []
+        scaffoldLaunch = nil
+        scaffoldController = nil
+        scaffoldFailure = nil
     }
 
     private var lastDeliveryActivity = Date.distantPast
@@ -395,6 +486,7 @@ final class AppModel {
         endDeliveryBackgroundTask()
         client?.onForeground()
         refreshWorkspace()
+        Task { @MainActor in restoreSavedAccount() }
     }
 
     /// Pull to refresh: redial the registry and rooms and re-probe health (the
@@ -817,23 +909,7 @@ final class AppModel {
     var accountDetail: String {
         if isDemo { return "Offline demo workspace" }
         let p = AccountProfile.load()
-        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Zeron account"
-    }
-
-    /// Logins from before profiles were saved: recover the org name (the
-    /// user's name comes back at the next sign-in).
-    private func backfillProfile() {
-        guard case let .workOs(_, orgId, tokens)? = Credentials.stored(), AccountProfile.load().orgName == nil else { return }
-        let edge = Self.edgeURL
-        Task { @MainActor [weak self] in
-            guard let orgs = try? await authListOrgs(edgeUrl: edge, accessToken: tokens.accessToken),
-                  let org = orgs.first(where: { $0.organizationId == orgId })
-            else { return }
-            var p = AccountProfile.load()
-            p.orgName = org.name
-            p.save()
-            self?.observers.values.forEach { $0() }
-        }
+        return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Crew account"
     }
 
     @MainActor var projectOptions: [ProjectOption] {
@@ -1011,14 +1087,18 @@ extension Credentials {
         return false
     }
 
-    private static let service = "sh.zeron.ios"
-    private static let account = "credentials"
+    private static let service = "ai.ashler.crew.staging"
+    private static var account: String { "credentials.\(Endpoints.storageScope)" }
 
     static func stored() -> Credentials? {
         guard let data = Keychain.load(service: service, account: account),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String]
         else { return nil }
         switch dict["kind"] {
+        case "scaffold":
+            guard let u = dict["userId"], let o = dict["orgId"],
+                  let origin = dict["controlOrigin"], let session = dict["session"] else { return nil }
+            return .scaffold(userId: u, orgId: o, controlOrigin: origin, sessionJson: session)
         case "workos":
             guard let u = dict["userId"], let o = dict["orgId"], let a = dict["access"], let r = dict["refresh"] else { return nil }
             return .workOs(userId: u, orgId: o, tokens: AuthTokens(accessToken: a, refreshToken: r))
@@ -1030,23 +1110,25 @@ extension Credentials {
         }
     }
 
-    static func store(_ c: Credentials) {
+    @discardableResult static func store(_ c: Credentials) -> Bool {
         var dict: [String: String] = [:]
         switch c {
+        case let .scaffold(userId, orgId, controlOrigin, sessionJson):
+            dict = ["kind": "scaffold", "userId": userId, "orgId": orgId,
+                    "controlOrigin": controlOrigin, "session": sessionJson]
         case let .workOs(userId, orgId, tokens):
             dict = ["kind": "workos", "userId": userId, "orgId": orgId, "access": tokens.accessToken, "refresh": tokens.refreshToken]
         case let .dev(userId, orgId):
             dict = ["kind": "dev", "userId": userId, "orgId": orgId]
         case .demo:
-            return
+            return true
         }
-        if let data = try? JSONSerialization.data(withJSONObject: dict) {
-            Keychain.save(data, service: service, account: account)
-        }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return false }
+        return Keychain.save(data, service: service, account: account)
     }
 
     static func updateTokens(_ tokens: AuthTokens) {
-        guard case let .workOs(userId, orgId, _) = stored() else { return }
+        guard case let .workOs(userId, orgId, _)? = stored() else { return }
         store(.workOs(userId: userId, orgId: orgId, tokens: tokens))
     }
 
@@ -1056,16 +1138,21 @@ extension Credentials {
 }
 
 enum Keychain {
-    static func save(_ data: Data, service: String, account: String) {
-        delete(service: service, account: account)
-        let q: [String: Any] = [
+    @discardableResult static func save(_ data: Data, service: String, account: String) -> Bool {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-        SecItemAdd(q as CFDictionary, nil)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let result = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if result == errSecSuccess { return true }
+        guard result == errSecItemNotFound else { return false }
+        query.merge(attributes) { _, value in value }
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
     static func load(service: String, account: String) -> Data? {
@@ -1097,8 +1184,8 @@ struct AccountProfile: Codable {
     var email: String?
     var orgName: String?
 
-    private static let service = "sh.zeron.ios"
-    private static let account = "profile"
+    private static let service = "ai.ashler.crew.staging"
+    private static var account: String { "profile.\(Endpoints.storageScope)" }
 
     static func load() -> AccountProfile {
         Keychain.load(service: service, account: account).flatMap { try? JSONDecoder().decode(AccountProfile.self, from: $0) } ?? AccountProfile()

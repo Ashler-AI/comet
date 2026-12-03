@@ -14,6 +14,7 @@
 # build; outside the synchronized folders, so Xcode compiles nothing from it).
 # CI fails if any of them drifts.
 set -euo pipefail
+export ASHLER_INCREMENTAL_TSC_CHECKS=false
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PLATFORM="${1:-${PLATFORM_NAME:-iphonesimulator}}"
@@ -43,8 +44,10 @@ fi
 # (proc macros, build.rs) must not see them, so cargo runs in a clean env.
 # Keep whichever cargo the caller's PATH finds, and rustup's homes: rustup
 # isn't always in ~/.cargo/bin (a CI runner image moved it).
-CARGO_DIRS="$HOME/.cargo/bin"
-if FOUND="$(command -v cargo)"; then CARGO_DIRS="$(dirname "$FOUND"):$CARGO_DIRS"; fi
+CARGO_DIRS="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin"
+if FOUND="$(command -v cargo || true)"; then
+  if [[ -n "$FOUND" ]]; then CARGO_DIRS="$(dirname "$FOUND"):$CARGO_DIRS"; fi
+fi
 KEEP=()
 for name in CARGO_HOME RUSTUP_HOME; do
   if [[ -n "${!name:-}" ]]; then KEEP+=("$name=${!name}"); fi
@@ -53,6 +56,7 @@ run_cargo() {
   env -i HOME="$HOME" USER="${USER:-}" TERM="${TERM:-dumb}" \
     ${KEEP[@]+"${KEEP[@]}"} \
     PATH="$CARGO_DIRS:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    ASHLER_INCREMENTAL_TSC_CHECKS=false \
     IPHONEOS_DEPLOYMENT_TARGET=26.0 \
     CARGO_TARGET_DIR="$ROOT/target" \
     ${CORE_ENV:-} \

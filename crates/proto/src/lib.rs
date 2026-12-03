@@ -9,6 +9,7 @@ pub mod attachment_mentions;
 pub mod chat_mentions;
 pub mod change_request_assessment;
 pub mod cloud;
+pub mod crew;
 pub mod device_paths;
 // Crew: a devbox's immutable identity (docs/crew/crew-devboxes.md).
 pub mod devbox;

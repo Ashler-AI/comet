@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use zeron_doc::{RegistryDoc, WorkspaceState};
 use zeron_proto::{CheckoutChangeRequestStatus, SidebarPreferences};
 
-pub(crate) use view::{DeriveContext, device_online};
+pub(crate) use view::{DeriveContext, device_online, is_cloud_device};
 pub use view::{
     DeviceView, FrontPage, PROJECT_COLOR_COUNT, ProjectRef, ProjectView, PullRequestGroups,
     SearchField, SearchHit, SectionView, SessionRow, WorkspaceSnapshot, project_color_index,
@@ -99,6 +99,14 @@ impl WorkspaceStore {
             .iter()
             .find(|c| c.id == chat_id)
             .cloned()
+    }
+
+    pub(crate) fn crew_chat_metadata(
+        &self,
+        chat_id: &str,
+    ) -> Option<zeron_proto::crew::CrewChatMetadata> {
+        let value = lock(&self.doc).crew_chat_metadata(chat_id)?;
+        serde_json::from_value(value).ok()
     }
 
     pub(crate) fn set_presence(&self, device_id: &str, at_ms: i64) {

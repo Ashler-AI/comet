@@ -3034,6 +3034,13 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MCP_SERVERS
             | methods::WATCH_MCP_SERVERS
             | methods::REFRESH_MCP_SERVERS
+            // Crew desktop-controller RPCs (crew_controller.rs).
+            | "crew.status"
+            | "scaffold.refresh"
+            | "scaffold.control"
+            | "scaffold.outcome"
+            | "scaffold.reconcile"
+            | "ResolveCrewSessionLink"
     )
 }
 
@@ -3823,11 +3830,45 @@ impl RpcService for EngineRpc {
             ))
             .await;
         }
-        // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs).
-        if let Some(crew) = &self.crew_cloud
-            && let Some(reply) = Box::pin(crew.cloud_rpc(method, &params)).await
+        // Crew: sandbox hosts answer `crew.status` as `scaffold_host` so
+        // controller discovery skips them; desktops dispatch controller & Cloud RPCs.
+        if method == "crew.status"
+            && let Ok(auth) = self.auth()
+            && auth.device_mode()
         {
-            return reply;
+            let principal = auth
+                .user_id()
+                .ok_or_else(|| RpcError::Capability("Crew sign-in required".into()))?;
+            let scope = auth
+                .verified_scope()
+                .ok_or_else(|| RpcError::Capability("Crew sign-in required".into()))?;
+            return crate::crew_cloud::controller_status_reply(
+                &principal,
+                &scope.project_id,
+                scope.deployment_id.as_deref(),
+                "scaffold_host",
+            );
+        }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs) and
+        // desktop controller RPCs (crew_controller.rs).
+        if let Some(crew) = &self.crew_cloud {
+            if let Some(reply) = Box::pin(crew.controller_rpc(method, &params)).await {
+                return reply;
+            }
+            if let Some(reply) = Box::pin(crew.cloud_rpc(method, &params)).await {
+                return reply;
+            }
+        }
+        if matches!(
+            method,
+            "crew.status"
+                | "scaffold.refresh"
+                | "scaffold.control"
+                | "scaffold.outcome"
+                | "scaffold.reconcile"
+                | "ResolveCrewSessionLink"
+        ) {
+            return Err(RpcError::Capability("Crew sign-in required".into()));
         }
         if crate::cloud_client::handles(method) {
             // The person wakes a chat's machine (a size picked, a fresh one):

@@ -28,6 +28,9 @@ describe("crew-zgx staging deploy guard", () => {
     ["a service binding", (c: any) => { c.services = [{ binding: "VAULT", service: "zeron-vault" }]; }],
     ["a cron", (c: any) => { c.triggers.crons = ["0 * * * *"]; }],
     ["dev auth", (c: any) => { c.vars.AUTH_MODE = "dev"; }],
+    ["wrong APNs topic", (c: any) => { c.vars.APNS_TOPIC = "sh.zeron.ios"; }],
+    ["missing APNs topic", (c: any) => { delete c.vars.APNS_TOPIC; }],
+    ["wrong APNs team", (c: any) => { c.vars.APNS_TEAM_ID = "5XY3M483YQ"; }],
   ])("refuses %s", (_name, change) => {
     const c = config();
     change(c);
