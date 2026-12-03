@@ -45,6 +45,7 @@ pub(crate) mod agent_auth;
 mod relay;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
@@ -119,6 +120,8 @@ pub struct CrewInference {
     /// A Scaffold sandbox host's authority: its runs are its own session's
     /// alone, on its device token (crew_sandbox.rs).
     host: Option<crate::Auth>,
+    /// Data root where per-session synthetic `GEMINI_HOME` dirs live in sandboxes.
+    data_dir: Option<PathBuf>,
 }
 
 impl CrewInference {
@@ -145,6 +148,7 @@ impl CrewInference {
         match Self::start(&scaffold.control_origin, tokens) {
             Ok(mut crew) => {
                 crew.host = auth.device_mode().then(|| auth.clone());
+                crew.data_dir = Some(config.data_dir.clone());
                 Some(Arc::new(crew))
             }
             Err(error) => {
@@ -179,7 +183,42 @@ impl CrewInference {
             registry: OnceLock::new(),
             defaults: Mutex::new(HashMap::new()),
             host: None,
+            data_dir: None,
         }
+    }
+
+    fn write_antigravity_home(&self, session: &str, token: &str) -> Result<PathBuf, String> {
+        let mut hasher = Sha256::new();
+        hasher.update(session.as_bytes());
+        let digest = hasher.finalize();
+        let slug: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let base = self
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("zeron-crew-managed"));
+        let home = base.join("managed-antigravity").join(slug);
+        let acp_dir = home.join("antigravity-acp");
+        std::fs::create_dir_all(&acp_dir)
+            .map_err(|error| format!("Could not prepare managed Antigravity directory: {error}"))?;
+        set_private_dir_mode(&home)?;
+        set_private_dir_mode(&acp_dir)?;
+        write_private_json_file(
+            &acp_dir.join("settings.json"),
+            &serde_json::json!({ "auth": { "type": "oauth-personal" } }),
+        )?;
+        write_private_json_file(
+            &acp_dir.join("antigravity-oauth-token"),
+            &serde_json::json!({
+                "token": {
+                    "access_token": token,
+                    "token_type": "Bearer",
+                    "expiry": "2099-01-01T00:00:00Z"
+                },
+                "auth_method": "consumer",
+                "id_token_email": "managed@scaffold.invalid"
+            }),
+        )?;
+        Ok(home)
     }
 
     /// Where a chat's configuration is read (the workspace's chat rows).
@@ -226,6 +265,11 @@ impl CrewInference {
     /// does ([`Provider::own_login_harness`]): never on a sandbox host.
     pub(crate) fn own_login(&self, harness: HarnessId) -> bool {
         Provider::own_login_harness(harness) && self.host.is_none()
+    }
+
+    /// Whether `harness` runs here on a managed sandbox host without a local login.
+    pub(crate) fn sandbox_managed(&self, harness: HarnessId) -> bool {
+        self.host.is_some() && !self.own_login(harness)
     }
 
     /// The agents [`Self::own_login`] runs.
@@ -294,7 +338,13 @@ impl CrewInference {
         // asked of the harness directly, as the registry's discovery would.)
         let registry = self.registry.get().and_then(Weak::upgrade).ok_or_else(|| NOT_CONFIGURED.to_owned())?;
         let harness_impl = registry.resolve(harness).map_err(|error| error.to_string())?;
-        let mut models = harness_impl.models().await.map_err(|error| error.to_string())?;
+        let mut models = match harness_impl.models().await {
+            Ok(models) => models,
+            Err(_) if self.sandbox_managed(harness) && harness == HarnessId::Antigravity => {
+                harness_impl.fallback_models()
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         models.retain(|model| relay::routable(harness, &model.id));
         Box::pin(self.mark_default(harness, &mut models)).await;
         self.keep_default(harness, &models);
@@ -377,12 +427,16 @@ impl RunEnvironment for CrewInference {
             base_url: route.base_url,
             token: route.token,
         };
+        if route.provider == Provider::Antigravity {
+            let home = self.write_antigravity_home(&session, &route.token)?;
+            request.env.insert("GEMINI_HOME".into(), home.to_string_lossy().into_owned());
+        }
         request.env.extend(route.env());
         Ok(())
     }
 
     async fn credential(&self, harness: HarnessId, chat_id: Option<&str>) -> Option<String> {
-        if !Provider::managed_harness(harness) {
+        if !Provider::managed_harness(harness) || self.own_login(harness) {
             return None;
         }
         let relay = self.relay.as_ref()?;
@@ -413,6 +467,43 @@ fn account_choice(options: &serde_json::Map<String, serde_json::Value>) -> Optio
 
 /// An opaque credential: the account chosen and the route serving it. Never
 /// the token.
+fn set_private_dir_mode(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure managed Antigravity directory: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn write_private_json_file(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| format!("Could not serialize managed Antigravity config: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options
+            .open(path)
+            .map_err(|error| format!("Could not write managed Antigravity file: {error}"))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("Could not write managed Antigravity file: {error}"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("Could not set permissions on managed Antigravity file: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .map_err(|error| format!("Could not write managed Antigravity file: {error}"))?;
+    }
+    Ok(())
+}
 fn fingerprint(harness: HarnessId, account: Option<&str>, serial: Option<u64>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(harness.as_str().as_bytes());

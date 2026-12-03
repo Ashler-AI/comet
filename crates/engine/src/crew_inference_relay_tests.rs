@@ -240,6 +240,8 @@ pub(super) mod tests {
         pub request_id: String,
         pub account_id: Option<String>,
         pub scope: Option<String>,
+        pub harness: Option<String>,
+        pub wire: Option<String>,
         pub body: Value,
     }
 
@@ -292,8 +294,13 @@ pub(super) mod tests {
                             // scan) must neither break nor reach the fixture.
                             let known = matches!(
                                 path.as_str(),
-                                "/api/agent-accounts" | "/api/agent-auth/v2/authority"
-                                    | "/api/agent-auth/v2/responses" | "/api/agent-auth/v2/messages"
+                                "/api/agent-accounts"
+                                    | "/api/agent-auth/v2/authority"
+                                    | "/api/agent-auth/v2/responses"
+                                    | "/api/agent-auth/v2/messages"
+                                    | "/api/agent-auth/v2/antigravity/generateContent"
+                                    | "/api/agent-auth/v2/antigravity/streamGenerateContent"
+                                    | "/api/agent-auth/v2/antigravity/ccpa"
                             ) || path.starts_with("/api/agent-accounts/");
                             if !known && (method == Method::HEAD || !headers.contains_key(AUTHORIZATION)) {
                                 return Ok::<_, Infallible>(Response::builder()
@@ -379,10 +386,19 @@ pub(super) mod tests {
                                         "expiresAt": lock(&fixture.expires_at).to_rfc3339(),
                                     })
                                 }
-                                "/api/agent-auth/v2/responses" | "/api/agent-auth/v2/messages" => {
+                                "/api/agent-auth/v2/responses"
+                                | "/api/agent-auth/v2/messages"
+                                | "/api/agent-auth/v2/antigravity/generateContent"
+                                | "/api/agent-auth/v2/antigravity/streamGenerateContent"
+                                | "/api/agent-auth/v2/antigravity/ccpa" => {
                                     fixture.forwarded.fetch_add(1, Ordering::SeqCst);
                                     let header = |name: &str| {
                                         headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+                                    };
+                                    let parsed_body = if bytes.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        serde_json::from_slice(&bytes).unwrap()
                                     };
                                     captured
                                         .send(CapturedRequest {
@@ -393,7 +409,9 @@ pub(super) mod tests {
                                             request_id: header("x-agent-auth-request-id").unwrap(),
                                             account_id: header("x-agent-auth-account-id"),
                                             scope: header("x-agent-auth-authority-scope"),
-                                            body: serde_json::from_slice(&bytes).unwrap(),
+                                            harness: header("x-agent-auth-harness"),
+                                            wire: header("x-agent-auth-antigravity-wire"),
+                                            body: parsed_body,
                                         })
                                         .unwrap();
                                     let rejection = lock(&fixture.rejection).clone();
@@ -544,6 +562,8 @@ pub(super) mod tests {
                                         conversation_id: headers["x-agent-auth-conversation-id"].to_str().unwrap().to_string(),
                                         request_id: headers["x-agent-auth-request-id"].to_str().unwrap().to_string(),
                                         account_id: None,
+                                        harness: None,
+                                        wire: None,
                                         scope: None,
                                         body: serde_json::from_slice(&bytes).unwrap(),
                                     })
@@ -1264,6 +1284,73 @@ pub(super) mod tests {
         assert_eq!(captured.body["model"], "claude-opus-5");
     }
 
+    #[tokio::test]
+    async fn relays_antigravity_ccpa_control_and_stream_requests() {
+        let (captured_tx, mut captured_rx) = mpsc::unbounded_channel();
+        let origin = test_control_plane(captured_tx).await;
+        let relay = start_relay(&origin, static_token());
+        let route = relay
+            .prepare("session-agy", HarnessId::Antigravity, Some("gemini-pro-orchestrator-neon"), None)
+            .await
+            .unwrap();
+        assert!(!route.token.starts_with("sk-ant-oat01-"));
+
+        let stream_resp = reqwest::Client::new()
+            .post(format!("{}/v1internal:streamGenerateContent?alt=sse", route.base_url))
+            .bearer_auth(&route.token)
+            .json(&json!({ "model": "gemini-pro-orchestrator-neon-high", "request": { "contents": [] } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+        let stream_cap = captured_rx.recv().await.unwrap();
+        assert_eq!(stream_cap.path, "/api/agent-auth/v2/antigravity/streamGenerateContent?alt=sse");
+        assert_eq!(stream_cap.harness.as_deref(), Some("antigravity"));
+        assert_eq!(stream_cap.wire.as_deref(), Some("ccpa"));
+        assert_eq!(stream_cap.conversation_id, agent_auth_logical_session_id("session-agy"));
+
+        let gen_resp = reqwest::Client::new()
+            .post(format!("{}/v1internal:generateContent", route.base_url))
+            .bearer_auth(&route.token)
+            .json(&json!({ "model": "gemini-pro-orchestrator-neon", "request": { "contents": [] } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), reqwest::StatusCode::OK);
+        let gen_cap = captured_rx.recv().await.unwrap();
+        assert_eq!(gen_cap.path, "/api/agent-auth/v2/antigravity/generateContent");
+        assert_eq!(gen_cap.harness.as_deref(), Some("antigravity"));
+        assert_eq!(gen_cap.wire.as_deref(), Some("ccpa"));
+
+        // Send POST /v1internal:loadCodeAssist over raw TCP with no Content-Length and empty body.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let addr = route.base_url.strip_prefix("http://").unwrap().to_owned();
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let req_raw = format!(
+            "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            route.token
+        );
+        sock.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        sock.read_to_string(&mut raw_resp).await.unwrap();
+        assert!(raw_resp.starts_with("HTTP/1.1 200"), "{raw_resp}");
+        let ccpa_cap = captured_rx.recv().await.unwrap();
+        assert_eq!(ccpa_cap.path, "/api/agent-auth/v2/antigravity/ccpa?method=loadCodeAssist");
+        assert_eq!(ccpa_cap.harness.as_deref(), Some("antigravity"));
+        assert_eq!(ccpa_cap.wire.as_deref(), Some("ccpa"));
+        assert_eq!(ccpa_cap.body, Value::Null);
+
+        let rejected = reqwest::Client::new()
+            .post(format!("{}/v1internal:deleteInstance", route.base_url))
+            .bearer_auth(&route.token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(captured_rx.try_recv().is_err());
+    }
+
     #[test]
     fn accepts_scoped_and_legacy_unscoped_v2_principal_authorities() {
         let authority = AgentInferenceAuthority {
@@ -1327,7 +1414,16 @@ pub(super) mod tests {
             Some((Provider::Openai, "gpt-5.6-sol".into()))
         );
         assert_eq!(inference_binding(HarnessId::Codex, Some("prime-inference/x-ai/grok-4.20")), None);
-        for harness in [HarnessId::Pi, HarnessId::Hermes, HarnessId::Cursor, HarnessId::Antigravity, HarnessId::Muse, HarnessId::Mock] {
+        assert_eq!(
+            inference_binding(HarnessId::Antigravity, Some("gemini-pro-orchestrator-neon")),
+            Some((Provider::Antigravity, "gemini-pro-orchestrator-neon".into()))
+        );
+        assert_eq!(
+            inference_binding(HarnessId::Antigravity, Some("antigravity/gemini-pro-orchestrator-neon")),
+            Some((Provider::Antigravity, "gemini-pro-orchestrator-neon".into()))
+        );
+        assert_eq!(inference_binding(HarnessId::Antigravity, Some("anthropic/claude-opus-5")), None);
+        for harness in [HarnessId::Pi, HarnessId::Hermes, HarnessId::Cursor, HarnessId::Muse, HarnessId::Mock] {
             assert_eq!(inference_binding(harness, Some("anthropic/claude-opus-5")), None, "{harness:?}");
         }
     }

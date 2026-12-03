@@ -165,6 +165,12 @@ impl AgentAccounts {
                     .await?;
                 (start, None)
             }
+            Provider::Antigravity => {
+                let start = self
+                    .start_capture_login(HarnessId::Antigravity, None, keep_in(captured.clone()))
+                    .await?;
+                (start, None)
+            }
         };
         lock(&shared.logins).insert(
             start.login_id.clone(),
@@ -194,6 +200,13 @@ impl AgentAccounts {
         let login = shared.get(login_id).ok_or_else(expired)?;
         if lock(&login.captured).is_none() {
             let Some((verifier, expected_state)) = &login.paste else {
+                if login.provider == Provider::Antigravity {
+                    self.complete_login(login_id, code).await?;
+                    return self
+                        .import_shared(shared, agent_auth, login_id, &login)
+                        .await
+                        .map_err(|failure| EngineError::Other(failure.completed()));
+                }
                 return Err(EngineError::Other(
                     "This sign-in finishes in the browser, not with a code.".into(),
                 ));
@@ -382,6 +395,36 @@ fn shared_import(provider: Provider, captured: &Value) -> Result<AgentAccountImp
                 credential: AgentAccountCredential {
                     access_token,
                     refresh_token: required(str_field(tokens, "refresh_token"))?,
+                    expires_at: expires_at.to_rfc3339(),
+                    scopes: Vec::new(),
+                },
+            })
+        }
+        Provider::Antigravity => {
+            let blob = captured
+                .get("material")
+                .and_then(|material| material.get("antigravityToken"))
+                .ok_or_else(incomplete)?;
+            let profile = captured.get("profile").ok_or_else(incomplete)?;
+            let access_token = required(super::antigravity_access_token(blob))?;
+            let refresh_token = required(
+                blob.get("token")
+                    .and_then(|token| str_field(token, "refresh_token"))
+                    .or_else(|| str_field(blob, "refresh_token")),
+            )?;
+            let expires_at = super::antigravity_token_expiry(blob)
+                .unwrap_or_else(|| Utc::now() + chrono::TimeDelta::seconds(300));
+            Ok(AgentAccountImport {
+                provider: Provider::Antigravity.as_str().into(),
+                provider_account_id: required(str_field(profile, "sub"))?,
+                email: str_field(profile, "email"),
+                display_name: str_field(profile, "name"),
+                organization: None,
+                plan: None,
+                capabilities: vec!["*".into()],
+                credential: AgentAccountCredential {
+                    access_token,
+                    refresh_token,
                     expires_at: expires_at.to_rfc3339(),
                     scopes: Vec::new(),
                 },
@@ -731,5 +774,40 @@ pub(crate) mod tests {
             "access_token": "opaque", "refresh_token": "r"
         }});
         assert!(shared_import(Provider::Openai, &no_expiry).is_err());
+
+        let unified_agy = serde_json::json!({
+            "material": {
+                "antigravityToken": {
+                    "token": {
+                        "access_token": "ya29.access",
+                        "refresh_token": "1//refresh",
+                        "token_type": "Bearer",
+                        "expiry": "2035-01-01T00:00:00Z"
+                    }
+                }
+            },
+            "profile": {
+                "sub": "google-sub-1",
+                "email": "ultra@example.com",
+                "name": "Ultra User"
+            }
+        });
+        let agy_import = shared_import(Provider::Antigravity, &unified_agy).unwrap();
+        assert_eq!(agy_import.provider, "antigravity");
+        assert_eq!(agy_import.provider_account_id, "google-sub-1");
+        assert_eq!(agy_import.email.as_deref(), Some("ultra@example.com"));
+        assert_eq!(agy_import.display_name.as_deref(), Some("Ultra User"));
+        assert_eq!(agy_import.capabilities, ["*"]);
+        assert_eq!(agy_import.credential.refresh_token, "1//refresh");
+        assert!(
+            shared_import(
+                Provider::Antigravity,
+                &serde_json::json!({
+                    "material": { "antigravityToken": { "token": { "access_token": "ya29.access", "refresh_token": "1//refresh" } } },
+                    "profile": { "email": "ultra@example.com" }
+                })
+            )
+            .is_err()
+        );
     }
 }

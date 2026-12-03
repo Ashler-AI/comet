@@ -397,13 +397,10 @@ impl AgentRoute {
         }
     }
 
-    /// The route for a desktop Cloud chat (Claude Code, Codex, and non-Google OMP).
+    /// The route for a Cloud or sandbox chat (Claude Code, Codex, Antigravity, and non-Google OMP).
     pub fn for_chat(harness: &HarnessId, model: &str, account: Option<&str>) -> Option<Self> {
-        if matches!(harness, HarnessId::Antigravity) {
-            return None;
-        }
         let mut route = Self::from_harness_model(harness, model)?;
-        if route.provider == AgentProvider::Antigravity {
+        if matches!(harness, HarnessId::Omp) && route.provider == AgentProvider::Antigravity {
             return None;
         }
         if let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) {
@@ -419,6 +416,7 @@ impl AgentRoute {
             (&self.harness, self.provider),
             (None, _)
                 | (Some(HarnessId::Omp), AgentProvider::Antigravity)
+                | (Some(HarnessId::Antigravity), AgentProvider::Antigravity)
                 | (Some(HarnessId::ClaudeCode), AgentProvider::Anthropic)
                 | (Some(HarnessId::Codex), AgentProvider::OpenAi)
         );
@@ -792,7 +790,9 @@ mod tests {
         assert_eq!(omp_codex.harness(), HarnessId::Omp);
         assert_eq!(omp_codex.execution_model(), "openai/gpt-6.2-sol");
 
-        assert!(AgentRoute::for_chat(&HarnessId::Antigravity, "gemini-3-pro", None).is_none());
+        let antigravity_chat = AgentRoute::for_chat(&HarnessId::Antigravity, "gemini-pro-orchestrator-neon", None).unwrap();
+        assert_eq!(antigravity_chat.harness(), HarnessId::Antigravity);
+        assert_eq!(antigravity_chat.execution_model(), "gemini-pro-orchestrator-neon");
         assert!(AgentRoute::for_chat(&HarnessId::Omp, "google-antigravity/gemini-3-pro", None).is_none());
         assert!(AgentRoute::from_harness_model(&HarnessId::Cursor, "claude-opus-5").is_none());
     }
