@@ -9,8 +9,8 @@
 #     staging        Crew Staging's authority (scaffold-staging, ashler-staging),
 #                    with this branch's Edge served here
 #     staging-edge   the same authority on this branch's deployed staging Edge
-#                    (crew-zgx-edge-staging), whose sandbox region is
-#                    harness-zgx: Scaffold sandboxes from the Cloud row
+#                    (crew-zgx-edge-staging), with Scaffold sandboxes from the
+#                    Cloud row in staging's harness pool
 #     canary         the packaged app's data dir (~/.crew-zgx-canary); dev is
 #                    scripts/crew/dev-zgx's (~/.crew-zgx-dev)
 #
@@ -42,8 +42,8 @@ case "$authority" in
     deployment="ashler-staging"
     edge="https://crew-zgx-edge-staging.cgoggins.workers.dev"
     # The staging region the engine creates its sandboxes in: Scaffold's main
-    # harness pool, whose Crew Edge is this one since 2026-12-02 (#19115; the
-    # one-pod harness-zgx lane retires).
+    # harness pool, whose Crew Edge is this one since 2026-12-02 (#19115). The
+    # one-pod harness-zgx lane before it was retired on 2026-12-03.
     region="harness"
     ;;
   *) die "unknown authority '$authority' (staging or staging-edge)" ;;
