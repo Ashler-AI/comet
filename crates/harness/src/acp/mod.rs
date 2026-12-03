@@ -21,8 +21,8 @@
 //! - Permission requests auto-accept with the agent's preferred allow option
 //!   in full access; an agent that honors other access modes (Antigravity)
 //!   is kept in its asking session mode and each permission is decided per
-//!   [`permission`]. Question-shaped requests block on the engine's input
-//!   bridge.
+//!   [`permission`]. Question-shaped permission requests and form
+//!   elicitations (`elicitation/create`) block on the engine's input bridge.
 //! - Steering: agents advertising `_session/steering` get mid-turn injection;
 //!   others queue steers and deliver them as the next `session/prompt` at the
 //!   turn boundary. The session stays parked between turns while the
@@ -36,6 +36,7 @@ mod antigravity_eligibility;
 mod antigravity_paths;
 mod ccpa_thoughts;
 mod devin_models;
+mod elicitation;
 mod hermes_names;
 /// How long Hermes's model names may take to read before the list goes
 /// out with ids.
@@ -4763,7 +4764,10 @@ fn initialize_params(harness: HarnessId) -> Value {
     })
 }
 
-/// `initialize` params for a run under `access`. Grok in Auto is told its
+/// `initialize` params for a run under `access`. Live runs advertise form
+/// elicitation (`clientCapabilities.elicitation.form`) so agents such as
+/// Antigravity route `ask_question` through Crew's input card rather than
+/// falling back to plain chat text. Grok in Auto is also told its
 /// client is an `extension`: a client type that can show a prompt is what
 /// turns the actions its classifier blocks into `session/request_permission`
 /// (carrying `_meta.autoReview` with the verdict and why) instead of a
@@ -4773,6 +4777,7 @@ fn initialize_params(harness: HarnessId) -> Value {
 /// action"), never a request.
 fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
     let mut params = initialize_params(harness);
+    params["clientCapabilities"]["elicitation"] = json!({ "form": {} });
     if harness == HarnessId::Grok && access == AccessMode::Auto {
         params["_meta"] = json!({ "clientType": "extension" });
     }
@@ -5378,9 +5383,9 @@ impl PromptInput {
 /// Answer a server→client request with full access. Permission requests are
 /// auto-accepted with the agent's preferred allow option — parity with the
 /// claude harness's bypassPermissions and the codex harness's approvalPolicy
-/// "never". Everything else (fs, terminal, elicitation) was declined at
-/// initialize, so a stray request gets method-not-found rather than wedging
-/// the agent.
+/// "never". Everything else (fs, terminal, unexpected elicitation) was not
+/// enabled for unattended calls, so a stray request gets method-not-found
+/// rather than wedging the agent.
 fn handle_server_request(
     client: &RpcClient,
     id: Value,
@@ -5433,14 +5438,30 @@ fn is_user_question(options: &[Value]) -> bool {
     })
 }
 
-/// Question-shaped permission requests still waiting on the user. ACP
-/// requires the client to answer every pending permission request
-/// `cancelled` once it cancels the prompt, so a stop or interrupt answers
+#[derive(Clone, Copy)]
+enum PendingKind {
+    Permission,
+    Elicitation,
+}
+
+impl PendingKind {
+    fn cancelled_response(self) -> Value {
+        match self {
+            Self::Permission => json!({ "outcome": { "outcome": "cancelled" } }),
+            Self::Elicitation => elicitation::cancel(),
+        }
+    }
+}
+
+/// Question-shaped permission requests and form elicitations still waiting on
+/// the user. ACP requires the client to answer every pending request
+/// cancelled (`outcome: cancelled` for permissions, `action: cancel` for
+/// elicitations) once it cancels the prompt, so a stop or interrupt answers
 /// them here instead of leaving the agent waiting on a dialog nobody sees.
 #[derive(Default)]
 struct PendingQuestions {
     /// Ids not yet answered; whoever removes an id answers it, exactly once.
-    unanswered: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    unanswered: std::sync::Arc<std::sync::Mutex<Vec<(Value, PendingKind)>>>,
     tasks: tokio::task::JoinSet<()>,
 }
 
@@ -5449,28 +5470,29 @@ impl PendingQuestions {
         &mut self,
         client: RpcClient,
         id: Value,
+        kind: PendingKind,
         answer: impl std::future::Future<Output = Value> + Send + 'static,
     ) {
         while self.tasks.try_join_next().is_some() {}
-        self.lock().push(id.clone());
+        self.lock().push((id.clone(), kind));
         let unanswered = std::sync::Arc::clone(&self.unanswered);
         self.tasks.spawn(async move {
             let result = answer.await;
             let mut unanswered = unanswered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = unanswered.iter().position(|pending| *pending == id) {
+            if let Some(index) = unanswered.iter().position(|(pending, _)| *pending == id) {
                 unanswered.remove(index);
                 client.respond(&id, result);
             }
         });
     }
 
-    /// Answer every waiting question `cancelled` and drop its dialog.
+    /// Answer every waiting question or elicitation cancelled and drop its dialog.
     fn cancel_all(&mut self, client: &RpcClient) {
         self.tasks.abort_all();
-        for id in std::mem::take(&mut *self.lock()) {
-            client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+        for (id, kind) in std::mem::take(&mut *self.lock()) {
+            client.respond(&id, kind.cancelled_response());
         }
     }
 
@@ -5479,7 +5501,7 @@ impl PendingQuestions {
         self.lock().is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Value, PendingKind)>> {
         self.unanswered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5488,7 +5510,8 @@ impl PendingQuestions {
 
 /// [`handle_server_request`] where no one can be asked (setup, a control
 /// call). A run that is not in full access is allowed only what its mode
-/// covers; any other permission is refused, never allowed silently.
+/// covers; any other permission is refused, never allowed silently, and any
+/// stray elicitation is declined.
 fn handle_server_request_unattended(
     client: &RpcClient,
     id: Value,
@@ -5496,6 +5519,10 @@ fn handle_server_request_unattended(
     params: &Value,
     access: AccessMode,
 ) -> Vec<AgentEvent> {
+    if method == "elicitation/create" {
+        client.respond(&id, elicitation::decline());
+        return Vec::new();
+    }
     if method != "session/request_permission" || access.is_full_access() {
         return handle_server_request(client, id, method, params);
     }
@@ -5516,10 +5543,11 @@ fn permission_options(params: &Value) -> Vec<Value> {
 /// The live-run request handler: in full access tool permissions
 /// auto-accept like [`handle_server_request`]; otherwise what the run's
 /// mode does not cover is asked of the person (see [`permission`]).
-/// Question-shaped requests block on the engine's input bridge, answered
-/// with the option whose name matches the chosen label. Either waits in a
-/// subtask so the message loop keeps flowing, and a dropped resolver
-/// degrades to a refusal or `cancelled` — never a silent allow.
+/// Question-shaped permission requests and form elicitations
+/// (`elicitation/create`, mapped by [`elicitation`]) block on the engine's
+/// input bridge. Either waits in a subtask so the message loop keeps
+/// flowing, and a dropped resolver degrades to a refusal or cancel — never
+/// a silent allow.
 #[allow(clippy::too_many_arguments)]
 fn handle_server_request_live(
     client: &RpcClient,
@@ -5542,7 +5570,32 @@ fn handle_server_request_live(
         .and_then(Value::as_str)
         .is_some_and(|id| id != session_id)
     {
-        client.respond(&id, json!({"outcome": {"outcome": "cancelled"}}));
+        let reply = if method == "elicitation/create" {
+            elicitation::cancel()
+        } else {
+            json!({"outcome": {"outcome": "cancelled"}})
+        };
+        client.respond(&id, reply);
+        return Vec::new();
+    }
+    if method == "elicitation/create" {
+        let Some(form) = elicitation::form(params) else {
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+            tracing::debug!(
+                target: "zeron_harness::acp",
+                mode,
+                "declining an ACP elicitation Zeron can't ask"
+            );
+            client.respond(&id, elicitation::decline());
+            return Vec::new();
+        };
+        let request_input = std::sync::Arc::clone(request_input);
+        questions.spawn(client.clone(), id, PendingKind::Elicitation, async move {
+            let answers = (request_input)(form.questions.clone())
+                .await
+                .unwrap_or_default();
+            form.response(&answers)
+        });
         return Vec::new();
     }
     if method != "session/request_permission" {
@@ -5559,7 +5612,7 @@ fn handle_server_request_live(
         }
         let question = permission::question(agent_name, params);
         let request_input = std::sync::Arc::clone(request_input);
-        questions.spawn(client.clone(), id, async move {
+        questions.spawn(client.clone(), id, PendingKind::Permission, async move {
             let answers = (request_input)(vec![question.clone()])
                 .await
                 .unwrap_or_default();
@@ -5592,7 +5645,7 @@ fn handle_server_request_live(
         multi_select: false,
     };
     let request_input = std::sync::Arc::clone(request_input);
-    questions.spawn(client.clone(), id, async move {
+    questions.spawn(client.clone(), id, PendingKind::Permission, async move {
         let answers = (request_input)(vec![question.clone()])
             .await
             .unwrap_or_default();
@@ -7409,12 +7462,13 @@ async fn run_session(session: Session) {
                             None
                         };
                     }
-                    // A waiting steer preempts once no tool is open and the
-                    // agent is generating again.
+                    // A waiting steer preempts once no tool or pending question is open
+                    // and the agent is generating again.
                     if preempt_pending
                         && !preempt_sent
                         && turn.is_some()
                         && open_tools.is_empty()
+                        && questions.is_empty()
                     {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                         preempt_sent = true;
@@ -7941,6 +7995,7 @@ async fn run_session(session: Session) {
                         if preempt_pending
                             && !preempt_sent
                             && open_tools.is_empty()
+                            && questions.is_empty()
                         {
                             client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                             preempt_sent = true;
@@ -9061,15 +9116,43 @@ mod tests {
         let auto = run_initialize_params(HarnessId::Grok, AccessMode::Auto);
         assert_eq!(auto["_meta"], json!({ "clientType": "extension" }));
         for access in [AccessMode::FullAccess, AccessMode::Supervised] {
-            assert_eq!(
-                run_initialize_params(HarnessId::Grok, access),
-                initialize_params(HarnessId::Grok)
+            assert!(
+                run_initialize_params(HarnessId::Grok, access)
+                    .get("_meta")
+                    .is_none()
             );
         }
-        for harness in [HarnessId::Hermes, HarnessId::Devin, HarnessId::Cursor] {
+        for harness in [
+            HarnessId::Hermes,
+            HarnessId::Devin,
+            HarnessId::Cursor,
+            HarnessId::Antigravity,
+        ] {
+            assert!(
+                run_initialize_params(harness, AccessMode::Auto)
+                    .get("_meta")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn run_initialize_params_advertises_form_elicitation() {
+        for harness in [
+            HarnessId::Antigravity,
+            HarnessId::Grok,
+            HarnessId::Devin,
+            HarnessId::Hermes,
+        ] {
+            assert!(
+                initialize_params(harness)["clientCapabilities"]
+                    .get("elicitation")
+                    .is_none()
+            );
+            let run_init = run_initialize_params(harness, AccessMode::FullAccess);
             assert_eq!(
-                run_initialize_params(harness, AccessMode::Auto),
-                initialize_params(harness)
+                run_init["clientCapabilities"]["elicitation"],
+                json!({ "form": {} })
             );
         }
     }
