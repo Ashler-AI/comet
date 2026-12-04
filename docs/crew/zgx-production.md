@@ -8,8 +8,9 @@ and `scaffold-staging` `15d7fb8`.*
 
 ## Where production is
 
-- **Desktop: only the owner.** The owner runs Crew zgx Canary. Production's Crew.app is still
-  Crew 0.2 (0.2.160), which main's production flavour replaces ("The desktop app", below).
+- **Desktop: only the owner.** The owner runs Crew zgx Canary and, since 2026-12-04, production's
+  zgx Crew.app ("The desktop app", below). Crew 0.2 stays installed beside it, as
+  `Crew 0.2.app`, for production Scaffold's `comet://` links.
 - **Scaffold: colleagues, daily.**
   - Production sandboxes are E2B, running Crew 0.2.152 from the `chat2` template.
   - The template is built from three GitHub variables in Platform's `staging` environment:
@@ -170,15 +171,38 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
   and refuses a commit no canary shipped. Its publish job waits for `comet-production`'s
   reviewers. Installed apps find the release on `crew-zgx-edge-production`'s `/api/releases`
   within the hour and install it on quit.
-- **Installing.** Crew 0.2's app is also `/Applications/Crew.app` (`ai.ashler.comet`, `~/.crew`,
+- **Installing.** Crew 0.2's app was also `/Applications/Crew.app` (`ai.ashler.comet`, `~/.crew`,
   port 27958). Move it aside first, because `ditto` would merge the two bundles. Nothing reads
   `~/.crew`. Importing its chats once, as the canary did from Crew Staging, is the owner's call.
+  Open the app from Finder or the Dock. `open` in a shell hands the app that shell's environment,
+  and an agent's shell has another Crew's `HOME` and data dir, which the app refuses: it starts
+  no engine.
 - **Links.** Production Scaffold's "Continue in Crew" links are `comet://scaffold/…`
   (`SCAFFOLD_CREW_LINK_SCHEME`). Only Crew 0.2 opens them: the zgx app routes no `scaffold/` links
-  yet (upgrade plan, E).
+  yet (upgrade plan, E). So Crew 0.2 stays installed, as `/Applications/Crew 0.2.app`.
 - **Cache header.** Production's manifest is served uncached once `crew-zgx-edge-production` is
   redeployed from a commit with `src/crew/release-feed.ts`'s production name. Until then it is
   marked `private, immutable`, which the updater's client ignores.
+
+### First release (2026-12-04)
+
+The owner chose "Release it" and "Replace 0.2", and approved the publish gate.
+
+- **Build.** `crew-zgx-production-20261204-1` on `main` `473b78b77` (#272), which canary
+  `crew-zgx-canary-20261204-2` (run 47429707674) shipped first. Run 47435155829 built, signed and
+  notarized `Crew.app`: `ai.ashler.crew.zgx-production`, `crew://`, `CrewSourceCommit` 473b78b77.
+- **Publish.** `0.3.20-zgx.20261204.1` went to `crew-zgx-production-releases` at 22:54Z, then
+  production's manifest, after `comet-production`'s gate was approved on the owner's instruction.
+  `comet-production`'s Cloudflare token can write that bucket.
+- **The owner's Mac.** Crew 0.2 was idle. It quit and moved to `/Applications/Crew 0.2.app`, and
+  production's `Crew.app` took its place. Its engine serves 27962 from `~/.crew-zgx-production`,
+  and `zeron status` names production's Edge and Scaffold (project `ashler-production`). It is
+  signed out until the owner signs in. No chats were imported.
+- **Computer use.** cua-driver's MCP server (`cua-driver mcp`) took the place of Crew 0.2's
+  `Crew Engine mcp --computer-use` in the canary's MCP list and in the owner's Claude Code, Codex
+  and Antigravity configs (each backed up beside it). Production's own list takes it once the
+  owner has signed in: a signed-out engine keeps its servers in its local profile, which signing
+  in leaves behind.
 
 ## Retiring Crew 0.2
 
@@ -191,10 +215,10 @@ runs what it builds:
 
 | # | What still runs Crew 0.2 | Retired by | Gate |
 | --- | --- | --- | --- |
-| R1 | Production's Crew.app 0.2.160 on the owner's Mac. The canary's agents also start its `Crew Engine mcp --computer-use`, a local MCP server the owner added. | Production's zgx Crew.app ("The desktop app"). Computer use moves first: ported to zgx, or dropped. | Owner approval for the release and the install |
-| R2 | Crew Staging.app (0.2.160) and Crew Canary.app (0.2.138) on the Mac, and the devboxes' Crew Staging engines (`crew-devbox-staging.service`) | Their chats are in the canary since 2026-12-02. Remove the apps, and stop and disable the devbox units while idle. Keep `~/.crew-staging`: the canary's imported chats work in its worktrees. | Owner approval |
+| R1 | Production's Crew.app 0.2.160 on the owner's Mac. The canary's agents also started its `Crew Engine mcp --computer-use`, a local MCP server the owner added. | Production's zgx Crew.app ("The desktop app"), and cua-driver's MCP server for computer use | Done 2026-12-04 ("First release"). 0.2 stays installed for `comet://` links ("Links"). |
+| R2 | Crew Staging.app (0.2.160) and Crew Canary.app (0.2.138) on the Mac, and the devboxes' Crew Staging engines (`crew-devbox-staging.service`) | Their chats are in the canary since 2026-12-02. Remove the apps, and stop and disable the devbox units while idle. Keep `~/.crew-staging`: the canary's imported chats work in its worktrees. | Done 2026-12-04: the apps and their older 0.1 and 0.2 copies are in the Trash (named `… (retired 2026-12-04)`), and both devboxes' units are stopped and disabled. |
 | R3 | Colleagues' production sessions on E2B (Crew 0.2.152 from `chat2`), the default region until Z7 | Z7 moved new sessions to `harness` on 2026-12-04. E2B's sessions stop 7 days after their last pause; then Z8. | Owner approval for Z8 |
-| R4 | iOS (Crew Staging mobile) on Crew 0.2's staging Edge | `main`'s `crew-zgx-ios.yml` archive, once zgx serves its controller RPCs (upgrade plan, D), or no iOS app | Owner decision |
+| R4 | iOS: TestFlight's Crew Staging mobile builds are 0.2's, on Crew 0.2's staging Edge | `main`'s port (#265, on zgx's staging Edge), which `crew-zgx-ios.yml` archives but doesn't upload; or no iOS app | Owner decision |
 | R5 | Crew 0.2's Edges: `comet-staging.internal.ashler.com`, `crew.internal.ashler.com` and the legacy `comet.internal.ashler.com`, which still serves the native Edge's release reads | Delete each Worker after its last client goes (R1–R4). Platform drops the E2B template's Crew inputs. | Owner approval |
 | R6 | `release/0.2` and `main`'s refusing workflows | Tag the branch's head, delete the branch and the three workflows, drop the docs that are only 0.2's, and close the 0.2-era PRs still open (#1, #110, #114, #125, #143, #150) | After R1–R5 |
 
@@ -212,6 +236,6 @@ runs what it builds:
 
 ## Not in this plan
 
-- **iOS** talks to Crew 0.2's Edges and needs Crew's controller RPCs on zgx (upgrade plan, D)
-  before it can follow. Until then it stays on `release/0.2`.
+- **iOS in production.** `main`'s app (#265) is on zgx's staging Edge, archived and not
+  uploaded. TestFlight's builds stay 0.2's, from `release/0.2`, until R4 is decided.
 - **Crew's production Edge in place** (upgrade plan, C). An Edge per region doesn't need it.
