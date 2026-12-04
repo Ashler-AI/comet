@@ -26,7 +26,9 @@
 //!   { "edgeUrl": "http://127.0.0.1:8787", "scaffoldUrl": "…",
 //!     "projectScope": "…", "deploymentId": "…" }
 //! Only `edgeUrl` (the account's edge, said in the log) and `projectScope`
-//! (the project worked in, before the engine says which) are used.
+//! (the project worked in, before the engine says which) are used. Without
+//! the file, the authority this build comes with, as the engine reads it
+//! (`zeron_cli::crew::AUTHORITY`: production's app's is production Scaffold's).
 
 use std::{
     path::{Path, PathBuf},
@@ -113,15 +115,15 @@ pub fn endpoint_at(data_dir: Option<&Path>) -> Endpoint {
     }
 }
 
-/// Crew's release feed for this app (crates/update `crew`, src/about.rs):
-/// each request borrows the engine's sign-in on a connection of its own
-/// (`UpdateAccessToken`, which the engine lends for `edge` alone). None
-/// without an engine to ask.
+/// Crew's release feed for this app, its flavour's (crates/update `crew`,
+/// src/about.rs): each request borrows the engine's sign-in on a connection
+/// of its own (`UpdateAccessToken`, which the engine lends for `edge` alone).
+/// None without an engine to ask.
 pub fn release_feed(edge: &str) -> Option<zeron_update::crew::Feed> {
     let engine = crate::engine::get();
     let config = engine.config()?;
     let (port, data_dir, edge) = (config.port, config.data_dir.clone(), edge.to_owned());
-    Some(zeron_update::crew::Feed::canary(zeron_update::crew::blocking_token(move || {
+    Some(zeron_update::crew::Feed::this_build(zeron_update::crew::blocking_token(move || {
         let token = crate::engine::rpc::call_blocking(
             port,
             &data_dir,
@@ -186,8 +188,9 @@ pub fn provider() -> Value {
     if MODE { Value::from(PROVIDER) } else { Value::Nil }
 }
 
-/// What this app reads of the engine's runtime configuration. Missing or
-/// unreadable, nothing is known: the loopback Edge, no project yet.
+/// What this app reads of the engine's runtime configuration. Missing, this
+/// build's own authority's, if it comes with one; unreadable, nothing is
+/// known: the loopback Edge, no project yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Runtime {
     pub edge_url: Option<String>,
@@ -196,11 +199,21 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn read(data_dir: &Path) -> Self {
-        std::fs::read(data_dir.join(RUNTIME))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
-            .map(|json| Self::of(&json))
-            .unwrap_or_default()
+        Self::read_with(data_dir, zeron_cli::crew::AUTHORITY)
+    }
+
+    /// [`Runtime::read`], for a build that comes with `built_in`.
+    pub fn read_with(data_dir: &Path, built_in: Option<zeron_cli::crew::Authority>) -> Self {
+        match std::fs::read(data_dir.join(RUNTIME)) {
+            Ok(bytes) => serde_json::from_slice::<Json>(&bytes).map(|json| Self::of(&json)).unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => built_in
+                .map(|authority| Self {
+                    edge_url: Some(authority.edge_url.into()),
+                    project_scope: Some(authority.project_scope.into()),
+                })
+                .unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
     }
 
     fn of(json: &Json) -> Self {

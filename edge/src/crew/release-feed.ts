@@ -3,8 +3,10 @@ export type ReleaseFeedEnv = {
   GCP_RELEASE_SERVICE_ACCOUNT_EMAIL?: string;
   GCP_RELEASE_SERVICE_ACCOUNT_PRIVATE_KEY?: string;
   /** Crew zgx's own feed (docs/crew/zgx-thin-port.md, "Updates"): bound only
-   * on its Edges (wrangler.crew-zgx-staging.jsonc), where it replaces Crew's
-   * GCS bucket. Its objects are `releases/<file>`, as in the GCS bucket. */
+   * on its Edges (wrangler.crew-zgx-staging.jsonc for the canary's,
+   * wrangler.crew-zgx-production.jsonc for production's Crew.app's), where it
+   * replaces Crew's GCS bucket. Its objects are `releases/<file>`, as in the
+   * GCS bucket. */
   RELEASES?: R2Bucket;
 };
 
@@ -13,7 +15,7 @@ type AccessTokenSource = (env: ReleaseFeedEnv) => Promise<string>;
 const encoder = new TextEncoder();
 const TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 const STORAGE_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only";
-const LATEST_ALIAS_RE = /^(?:(?:desktop(?:-staging|-zgx-canary)?|scaffold)-(?:manifest\.json|SHA256SUMS|latest\.txt)|manifest\.json|SHA256SUMS|install\.sh|latest\.txt)$/;
+const LATEST_ALIAS_RE = /^(?:(?:desktop(?:-staging|-zgx-canary|-zgx-production)?|scaffold)-(?:manifest\.json|SHA256SUMS|latest\.txt)|manifest\.json|SHA256SUMS|install\.sh|latest\.txt)$/;
 
 const base64Url = (bytes: Uint8Array): string => {
   let binary = "";
