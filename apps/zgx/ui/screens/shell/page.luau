@@ -33,6 +33,7 @@ local DropOverlay = require("@ds/drop_overlay")
 local Dock = require("@app/screens/chat/dock")
 local control = require("@ds/control")
 local Glass = require("@ds/glass")
+local crew_agent_board_banner = require("@app/screens/shell/crew_agent_board_banner")
 
 export type Props = {
 	files: State<boolean>,
@@ -360,9 +361,12 @@ return function(props: Props): Node
 			return if on_plugin() then 0 else 1
 		end,
 		-- (In a split, the panes show the chats: the chat page isn't made.)
+		crew_agent_board_banner(function(): boolean
+			return not grouped() and not on_plugin()
+		end),
 		ui.show(function(): boolean
 			return not grouped()
-		end, view),
+		end, ui.column { grow = 1, min_h = 0, w_full = true, view }),
 	})
 	-- (In a split, the chat page isn't made: the window still watches the
 	-- focused chat, for the composer and the focused pane's transcript.)

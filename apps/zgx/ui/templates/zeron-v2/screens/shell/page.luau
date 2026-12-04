@@ -22,6 +22,7 @@ local sessions = require("@account/sessions")
 local appearance = require("@app/screens/shell/appearance")
 local art = require("@app/screens/shell/art")
 local boundary = require("@app/screens/shell/boundary")
+local crew_agent_board_banner = require("@app/screens/shell/crew_agent_board_banner")
 
 export type Props = {
 	files: State<boolean>,
@@ -217,7 +218,10 @@ return function(props: Props): Node
 		opacity = function(): number
 			return if on_plugin() then 0 else 1
 		end,
-		view,
+		crew_agent_board_banner(function(): boolean
+			return not on_plugin()
+		end),
+		ui.column { grow = 1, min_h = 0, w_full = true, view },
 	})
 	-- The one composer, over whatever shows (it hides itself on settings).
 	local chat_screen = boundary.load("@app/screens/chat")

@@ -267,6 +267,8 @@ pub struct HarnessRegistry {
     /// Crew: managed inference, the only run environment once set
     /// ([`crate::crew_inference`]).
     pub(crate) crew: std::sync::OnceLock<Arc<crate::crew_inference::CrewInference>>,
+    /// Crew: native Ashler Agent Board env suppression & context ([`crate::crew_agent_board`]).
+    crew_agent_board: std::sync::OnceLock<Arc<crate::crew_agent_board::CrewAgentBoard>>,
     /// Told of every run's prepared environment (Cloud runner only): it
     /// keeps the account's model catalogs current on the edge.
     catalog_publisher: std::sync::OnceLock<Arc<dyn CatalogPublisher>>,
@@ -398,6 +400,7 @@ impl HarnessRegistry {
             account_environment: Mutex::new(None),
             commit_credit: std::sync::OnceLock::new(),
             crew: std::sync::OnceLock::new(),
+            crew_agent_board: std::sync::OnceLock::new(),
             catalog_publisher: std::sync::OnceLock::new(),
             cloud_choices: std::sync::OnceLock::new(),
         }
@@ -444,6 +447,10 @@ impl HarnessRegistry {
         let _ = self.commit_credit.set(credit);
     }
 
+    pub fn set_crew_agent_board(&self, board: Arc<crate::crew_agent_board::CrewAgentBoard>) {
+        let _ = self.crew_agent_board.set(board);
+    }
+
     pub fn commit_credit(&self) -> Option<&Arc<crate::commit_credit::CommitCredit>> {
         self.commit_credit.get()
     }
@@ -468,6 +475,9 @@ impl HarnessRegistry {
         }
         if let Some(credit) = self.commit_credit.get() {
             credit.apply(&mut request.env);
+        }
+        if let Some(board) = self.crew_agent_board.get() {
+            board.apply_run_env(&mut request.env);
         }
         if let Some(publisher) = self.catalog_publisher.get() {
             publisher.prepared(harness, &request.env);
