@@ -1,5 +1,7 @@
-//! Crew's release feed (docs/crew/zgx-thin-port.md, "Updates"): what the Crew
-//! zgx Canary app updates itself from, in place of Zeron's public feed.
+//! Crew's release feeds (docs/crew/zgx-thin-port.md, "Updates"): what the Crew
+//! zgx Canary app, and production's Crew.app (docs/crew/zgx-production.md,
+//! "The desktop app"), update themselves from, in place of Zeron's public
+//! feed. Each flavour has its own, on its own Edge: [`Feed::this_build`].
 //!
 //! - Private: every request carries the Crew sign-in of the engine on this
 //!   computer, to `{edge}/api/releases/<file>` (the Edge's authenticated
@@ -11,7 +13,7 @@
 //!   staged app runs (its `--version`) or replaces anything, it must be this
 //!   app's bundle (identifier, executable), and both it and its engine must
 //!   be signed with a Developer ID of the team this build was signed by
-//!   (`CREW_ZGX_SIGNING_TEAM`, the canary workflow's) and notarized
+//!   (`CREW_ZGX_SIGNING_TEAM`, the release workflow's) and notarized
 //!   (Gatekeeper). A build without the pin, such as a local one, stages
 //!   nothing.
 //!
@@ -29,12 +31,22 @@ use futures::future::BoxFuture;
 
 use crate::{Channel, Manifest, parse_version};
 
-/// The Crew zgx Canary's names in the feed, as the packager
-/// (scripts/crew/package-zgx-app) and the canary workflow write them.
+/// The Crew zgx Canary's names in its feed, as the packager
+/// (scripts/crew/package-zgx-app) and the release workflow write them.
 pub const CANARY_MANIFEST: &str = "desktop-zgx-canary-manifest.json";
 pub const CANARY_ARTIFACT_PREFIX: &str = "crew-zgx-canary";
 pub const CANARY_BUNDLE: &str = "Crew zgx Canary.app";
 pub const CANARY_BUNDLE_ID: &str = "ai.ashler.crew.zgx-canary";
+
+/// Production's Crew.app's names in its feed (the production Edge's own
+/// bucket), as the packager and the release workflow write them.
+pub const PRODUCTION_MANIFEST: &str = "desktop-zgx-production-manifest.json";
+pub const PRODUCTION_ARTIFACT_PREFIX: &str = "crew-zgx-production";
+pub const PRODUCTION_BUNDLE: &str = "Crew.app";
+pub const PRODUCTION_BUNDLE_ID: &str = "ai.ashler.crew.zgx-production";
+
+/// The flavour this build was built as (`zeron_cli::crew::FLAVOR`'s source).
+const FLAVOR: Option<&str> = option_env!("CREW_FLAVOR");
 
 /// The Developer ID team this build was signed by, pinned when it was built.
 const SIGNING_TEAM: Option<&str> = option_env!("CREW_ZGX_SIGNING_TEAM");
@@ -67,6 +79,33 @@ impl Feed {
             bundle_id: CANARY_BUNDLE_ID,
             token,
         }
+    }
+
+    /// Production's Crew.app's.
+    pub fn production(token: AccessTokenProvider) -> Self {
+        Self {
+            manifest: PRODUCTION_MANIFEST,
+            artifact_prefix: PRODUCTION_ARTIFACT_PREFIX,
+            bundle: PRODUCTION_BUNDLE,
+            bundle_id: PRODUCTION_BUNDLE_ID,
+            token,
+        }
+    }
+
+    /// A build of `flavor`'s (`CREW_FLAVOR`): production's own, else the
+    /// canary's (a development build follows it, and installs nothing: it
+    /// has no signing team).
+    pub fn of_flavor(flavor: Option<&str>, token: AccessTokenProvider) -> Self {
+        match flavor {
+            Some("zgx-production") => Self::production(token),
+            _ => Self::canary(token),
+        }
+    }
+
+    /// This build's: the app's and its engine's are the same, as both are
+    /// built as one flavour (scripts/crew/package-zgx-app).
+    pub fn this_build(token: AccessTokenProvider) -> Self {
+        Self::of_flavor(FLAVOR, token)
     }
 }
 
@@ -414,6 +453,38 @@ mod tests {
         let (origin, _server) = serve(vec![(401, String::new())]).await;
         let error = fetch_latest(&feed_with(Some("t")), &origin).await.unwrap_err();
         assert!(format!("{error:#}").contains("401"), "{error:#}");
+    }
+
+    /// Each flavour's feed is the packager's for it, and production's is
+    /// apart from the canary's (another Edge, another bucket, another app).
+    #[test]
+    fn each_flavour_follows_its_own_feed() {
+        let token: AccessTokenProvider = Arc::new(|| Box::pin(async { anyhow::Ok(String::new()) }));
+        let production = Feed::of_flavor(Some("zgx-production"), token.clone());
+        assert_eq!(
+            (production.manifest, production.artifact_prefix, production.bundle, production.bundle_id),
+            (PRODUCTION_MANIFEST, PRODUCTION_ARTIFACT_PREFIX, PRODUCTION_BUNDLE, PRODUCTION_BUNDLE_ID)
+        );
+        for flavor in [Some("zgx-canary"), Some("zgx-dev"), None] {
+            assert_eq!(Feed::of_flavor(flavor, token.clone()).manifest, CANARY_MANIFEST, "{flavor:?}");
+        }
+        // The packager writes the same names for each.
+        let script = include_str!("../../../scripts/crew/package-zgx-app");
+        for (manifest, prefix, bundle, id) in [
+            (CANARY_MANIFEST, CANARY_ARTIFACT_PREFIX, CANARY_BUNDLE, CANARY_BUNDLE_ID),
+            (PRODUCTION_MANIFEST, PRODUCTION_ARTIFACT_PREFIX, PRODUCTION_BUNDLE, PRODUCTION_BUNDLE_ID),
+        ] {
+            assert!(script.contains(&format!("FEED_MANIFEST=\"{manifest}\"")), "{manifest}");
+            assert!(script.contains(&format!("FEED_PREFIX=\"{prefix}\"")), "{prefix}");
+            assert!(script.contains(&format!("APP_NAME=\"{}\"", bundle.trim_end_matches(".app"))), "{bundle}");
+            assert!(script.contains(&format!("BUNDLE_ID=\"{id}\"")), "{id}");
+        }
+        // And the Edge's feed treats each manifest as the one that moves.
+        let edge = include_str!("../../../edge/src/crew/release-feed.ts");
+        for manifest in [CANARY_MANIFEST, PRODUCTION_MANIFEST] {
+            let flavour = manifest.trim_start_matches("desktop").trim_end_matches("-manifest.json");
+            assert!(edge.contains(flavour), "{manifest}");
+        }
     }
 
     #[test]

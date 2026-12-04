@@ -8,8 +8,8 @@ and `scaffold-staging` `15d7fb8`.*
 
 ## Where production is
 
-- **Desktop: only the owner.** The owner runs Crew zgx Canary, and production Crew.app 0.2.148
-  sits idle. Nothing here needs a production desktop build.
+- **Desktop: only the owner.** The owner runs Crew zgx Canary. Production's Crew.app is still
+  Crew 0.2 (0.2.160), which main's production flavour replaces ("The desktop app", below).
 - **Scaffold: colleagues, daily.**
   - Production sandboxes are E2B, running Crew 0.2.152 from the `chat2` template.
   - The template is built from three GitHub variables in Platform's `staging` environment:
@@ -56,8 +56,9 @@ For zgx:
   - A session's region never changes, so a region→Edge map is enough, as long as a region's
     runtime never changes under live sessions.
 - **When new sessions move.** That happens when production's default region becomes `harness`.
-  The step is pending for its own reason: Lizard's running-sandbox limit for the shared project
-  is about 5, and boots got 429s on 12-02.
+  It waited on Lizard's running-sandbox limit for the shared project (about 5; boots got 429s
+  on 12-02). The limit rose to 220 running vCPU on 12-04, and Platform #20900 made `harness`
+  production's default that day (Z7).
 - **Rollback.** The default region goes back to `default`. zgx sessions keep their Edge through
   their region until they end.
 
@@ -72,7 +73,7 @@ For zgx:
 | Z4 | A region→Edge map on `master`. Generalize scaffold-staging's map: drop its staging-only gate and its native-only, preference and default-region limits, so `harness` can be the default and a saved preference. #19115's fetcher binds every origin `CREW_ZGX_EDGE` serves. | Platform (sharp-onyx, test-first) | Worker code; production keeps `default` on `crew.internal.ashler.com` | Platform PR to master; owner approval to deploy |
 | Z5 | Production's `harness` pool onto zgx: a values PR to `scaffold-runner-pool.yaml` (`crewRunner.edgeUrl` is the Z1 Edge, plus its allowlist; the session image from Z2 and Z3), after draining the pool's few test sessions | Platform | The opt-in pool | Platform PR to master; owner approval |
 | Z6 | Owner-only soak on `harness`, which is still opt-in | Owner, Crew | The owner's sessions only | The checks below |
-| Z7 | New sessions default to `harness`. Board, Slack and web first, through a production-enabled `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, then `SCAFFOLD_REMOTE_CODE_DEFAULT_REGION=harness`. Held on Lizard raising the running-sandbox limit, with or without zgx. | Platform | Colleagues' new sessions | Owner approval; roll back by setting the default to `default` |
+| Z7 | New sessions default to `harness`. Board, Slack and web first, through a production-enabled `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, then `SCAFFOLD_REMOTE_CODE_DEFAULT_REGION=harness`. It waited on Lizard's running-sandbox limit. | Platform | Colleagues' new sessions | Done 2026-12-04 (Platform #20900, owner-approved deploy); roll back by setting the default to `default` |
 | Z8 | Retire Crew 0.2's production Edge. E2B's 0.2 sessions stop 7 days after their last pause, so it idles about a week after Z7. Decide iOS (below). | Crew | 0.2's Worker | Owner approval |
 
 ## Run record (2026-12-02)
@@ -144,6 +145,59 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
   - **Desktop.** Canary `crew-zgx-canary-20261204-1` (run 47375124401) is in the feed as
     `0.3.20-zgx.20261204.1`.
 
+## The desktop app
+
+*Added 2026-12-04, at the owner's request: main's zgx app as production's Crew.app, on
+production Scaffold.*
+
+It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`):
+
+| | Crew zgx Canary | Crew (production) |
+| --- | --- | --- |
+| Bundle | `Crew zgx Canary.app`, `ai.ashler.crew.zgx-canary` | `Crew.app`, `ai.ashler.crew.zgx-production` |
+| Data dir, IPC port | `~/.crew-zgx-canary`, 27959 | `~/.crew-zgx-production`, 27962 |
+| Links | `crew-zgx-canary://` | `crew://` |
+| Authority | its `crew-runtime.json` (staging's) | production Scaffold's, built in |
+| Feed | `crew-zgx-staging-releases`, through `comet-staging` | `crew-zgx-production-releases`, through `comet-production` |
+
+- **Authority.** Production's is `scaffold.internal.ashler.com`, project and deployment
+  `ashler-production`, Edge `crew-zgx-edge-production`, sandboxes in `harness`. It needs no
+  `crew-runtime.json`: without one, the engine and the app use the built-in authority, which is
+  never written to disk. A file in the data dir still wins, checked as before. Production and the
+  other flavours refuse each other's data dirs and ports.
+- **Releasing.** Tag `crew-zgx-production-YYYYMMDD-N`, newer than production's last, on a commit
+  that a `crew-zgx-canary-*` tag already names. `crew-zgx-canary.yml` builds it as production's
+  and refuses a commit no canary shipped. Its publish job waits for `comet-production`'s
+  reviewers. Installed apps find the release on `crew-zgx-edge-production`'s `/api/releases`
+  within the hour and install it on quit.
+- **Installing.** Crew 0.2's app is also `/Applications/Crew.app` (`ai.ashler.comet`, `~/.crew`,
+  port 27958). Move it aside first, because `ditto` would merge the two bundles. Nothing reads
+  `~/.crew`. Importing its chats once, as the canary did from Crew Staging, is the owner's call.
+- **Links.** Production Scaffold's "Continue in Crew" links are `comet://scaffold/…`
+  (`SCAFFOLD_CREW_LINK_SCHEME`). Only Crew 0.2 opens them: the zgx app routes no `scaffold/` links
+  yet (upgrade plan, E).
+- **Cache header.** Production's manifest is served uncached once `crew-zgx-edge-production` is
+  redeployed from a commit with `src/crew/release-feed.ts`'s production name. Until then it is
+  marked `private, immutable`, which the updater's client ignores.
+
+## Retiring Crew 0.2
+
+*Added 2026-12-04, at the owner's request to get rid of the code that isn't zgx.*
+
+`main` has none of Crew 0.2's code. It lives on `release/0.2`. `main` keeps only refusing copies
+of 0.2's three workflows (`release.yml`, `deploy.yml`, `testflight.yml`), which GitHub needs on
+the default branch to dispatch them with `--ref release/0.2`. The branch can go once nothing
+runs what it builds:
+
+| # | What still runs Crew 0.2 | Retired by | Gate |
+| --- | --- | --- | --- |
+| R1 | Production's Crew.app 0.2.160 on the owner's Mac. The canary's agents also start its `Crew Engine mcp --computer-use`, a local MCP server the owner added. | Production's zgx Crew.app ("The desktop app"). Computer use moves first: ported to zgx, or dropped. | Owner approval for the release and the install |
+| R2 | Crew Staging.app (0.2.160) and Crew Canary.app (0.2.138) on the Mac, and the devboxes' Crew Staging engines (`crew-devbox-staging.service`) | Their chats are in the canary since 2026-12-02. Remove the apps, and stop and disable the devbox units while idle. Keep `~/.crew-staging`: the canary's imported chats work in its worktrees. | Owner approval |
+| R3 | Colleagues' production sessions on E2B (Crew 0.2.152 from `chat2`), the default region until Z7 | Z7 moved new sessions to `harness` on 2026-12-04. E2B's sessions stop 7 days after their last pause; then Z8. | Owner approval for Z8 |
+| R4 | iOS (Crew Staging mobile) on Crew 0.2's staging Edge | `main`'s `crew-zgx-ios.yml` archive, once zgx serves its controller RPCs (upgrade plan, D), or no iOS app | Owner decision |
+| R5 | Crew 0.2's Edges: `comet-staging.internal.ashler.com`, `crew.internal.ashler.com` and the legacy `comet.internal.ashler.com`, which still serves the native Edge's release reads | Delete each Worker after its last client goes (R1–R4). Platform drops the E2B template's Crew inputs. | Owner approval |
+| R6 | `release/0.2` and `main`'s refusing workflows | Tag the branch's head, delete the branch and the three workflows, drop the docs that are only 0.2's, and close the 0.2-era PRs still open (#1, #110, #114, #125, #143, #150) | After R1–R5 |
+
 ## The checks at Z6, on production
 
 - Create a session from the web UI, from Slack and from Board. Each becomes ready and answers,
@@ -160,5 +214,4 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
 
 - **iOS** talks to Crew 0.2's Edges and needs Crew's controller RPCs on zgx (upgrade plan, D)
   before it can follow. Until then it stays on `release/0.2`.
-- **A production desktop build.** The only desktop user runs the canary.
 - **Crew's production Edge in place** (upgrade plan, C). An Edge per region doesn't need it.

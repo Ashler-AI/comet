@@ -18,9 +18,13 @@
 //! this engine at that Crew's backend. Fields Crew also writes (`ipcPort`, …)
 //! aren't read: the data dir and port stay `zeron_cli::crew`'s.
 //!
-//! Without the file the engine is as it was: signed out and local, no Edge.
-//! A file that can't be used stops the engine (as another install's data dir
-//! does) rather than leave it running without the authority it names.
+//! Without the file, the authority this build comes with
+//! (`zeron_cli::crew::AUTHORITY`): a production build's is production
+//! Scaffold's, read as if the file named it, so production's app signs in
+//! there as installed. Other builds come with none, so the engine is as it
+//! was: signed out and local, no Edge. A file that can't be used stops the
+//! engine (as another install's data dir does) rather than leave it running
+//! without the authority it names.
 //!
 //! Nor may it name another Crew's Edge, whatever else it says (isolation
 //! rule 5): an engine of this build syncing there would be a second writer
@@ -53,17 +57,44 @@ pub struct CrewRuntime {
     pub scaffold: ScaffoldConfig,
 }
 
-/// `data_dir`'s Crew runtime, if it has one.
+/// `data_dir`'s Crew runtime, if it has one: its file's, else this build's
+/// own.
 pub fn load(data_dir: &Path) -> Result<Option<CrewRuntime>, String> {
+    load_with(data_dir, zeron_cli::crew::AUTHORITY)
+}
+
+/// [`load`], for a build that comes with `built_in`.
+fn load_with(data_dir: &Path, built_in: Option<zeron_cli::crew::Authority>) -> Result<Option<CrewRuntime>, String> {
     let path = data_dir.join(FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let (value, source) = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let value = serde_json::from_slice(&bytes)
+                .map_err(|_| format!("{} is invalid: not JSON", path.display()))?;
+            (value, path.display().to_string())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match built_in {
+            Some(authority) => (built_in_json(&authority), "this build's own authority".to_string()),
+            None => return Ok(None),
+        },
         Err(error) => return Err(format!("can't read {}: {error}", path.display())),
     };
-    let invalid = |why: &str| format!("{} is invalid: {why}", path.display());
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("not JSON"))?;
+    parse(&value, &source).map(Some)
+}
+
+/// A built-in authority as its file would say it.
+fn built_in_json(authority: &zeron_cli::crew::Authority) -> serde_json::Value {
+    serde_json::json!({
+        "edgeUrl": authority.edge_url,
+        "scaffoldUrl": authority.scaffold_url,
+        "projectScope": authority.project_scope,
+        "deploymentId": authority.deployment_id,
+        "sandboxRegion": authority.sandbox_region,
+    })
+}
+
+/// The runtime `value` names, checked as a file's is (`source` names it).
+fn parse(value: &serde_json::Value, source: &str) -> Result<CrewRuntime, String> {
+    let invalid = |why: &str| format!("{source} is invalid: {why}");
     let fields = value.as_object().ok_or_else(|| invalid("not a JSON object"))?;
     let text = |name: &str| -> Result<Option<String>, String> {
         match fields.get(name) {
@@ -98,7 +129,7 @@ pub fn load(data_dir: &Path) -> Result<Option<CrewRuntime>, String> {
     }) {
         return Err(invalid("sandboxRegion must be a Scaffold region name"));
     }
-    Ok(Some(CrewRuntime { edge_url, scaffold }))
+    Ok(CrewRuntime { edge_url, scaffold })
 }
 
 /// Put `config`'s data dir's Crew runtime, if it has one, in charge: Scaffold
@@ -236,6 +267,37 @@ mod tests {
         assert!(resolved.scaffold.is_none());
         assert_eq!(resolved.edge_url, "https://comet-staging.internal.example");
         assert_eq!(resolved.workos_client_id.as_deref(), Some("client_inherited"));
+    }
+
+    /// A production build without the file signs in with production
+    /// Scaffold, through the zgx production Edge, its sandboxes in
+    /// `harness`; a file still names what it names.
+    #[test]
+    fn a_production_build_comes_with_production_scaffold() {
+        let dir = tempfile::tempdir().unwrap();
+        let production = Some(zeron_cli::crew::PRODUCTION_AUTHORITY);
+        let runtime = load_with(dir.path(), production).unwrap().expect("production's own");
+        assert_eq!(runtime.edge_url, "https://crew-zgx-edge-production.cgoggins.workers.dev");
+        let scaffold = &runtime.scaffold;
+        assert_eq!(
+            (scaffold.control_origin.as_str(), scaffold.edge_origin.as_str(), scaffold.project_scope.as_str()),
+            ("https://scaffold.internal.ashler.com", runtime.edge_url.as_str(), "ashler-production")
+        );
+        assert_eq!(scaffold.deployment_id.as_deref(), Some("ashler-production"));
+        assert_eq!(scaffold.sandbox_region.as_deref(), Some("harness"));
+        assert!(!dir.path().join(FILE).exists(), "nothing is written");
+        // Never the authority of another Crew (0.2's production Edge).
+        assert!(!OTHER_EDGES.contains(&runtime.edge_url.as_str()));
+        write(
+            dir.path(),
+            r#"{"edgeUrl":"http://127.0.0.1:8787","scaffoldUrl":"https://scaffold.example","projectScope":"ours"}"#,
+        );
+        let file = load_with(dir.path(), production).unwrap().unwrap();
+        assert_eq!((file.edge_url.as_str(), file.scaffold.project_scope.as_str()), ("http://127.0.0.1:8787", "ours"));
+        write(dir.path(), "{");
+        assert!(load_with(dir.path(), production).is_err(), "a file it can't use still stops it");
+        // A development build (these tests') comes with none.
+        assert!(load(tempfile::tempdir().unwrap().path()).unwrap().is_none());
     }
 
     #[test]

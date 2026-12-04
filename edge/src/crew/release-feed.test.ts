@@ -146,8 +146,9 @@ describe("authenticated private GCS release feed", () => {
   });
 });
 
-// Crew zgx's own feed (wrangler.crew-zgx-staging.jsonc binds RELEASES): the
-// same files and headers, from its R2 bucket, never from Google.
+// Crew zgx's own feeds (wrangler.crew-zgx-staging.jsonc and
+// wrangler.crew-zgx-production.jsonc bind RELEASES): the same files and
+// headers, from its R2 bucket, never from Google.
 describe("Crew zgx's R2 release feed", () => {
   const uploaded = new Date("2026-11-30T12:00:00Z");
   const bucket = (objects: Record<string, string>) => {
@@ -183,6 +184,22 @@ describe("Crew zgx's R2 release feed", () => {
     expect(releases.get).toHaveBeenCalledWith(`releases/${tarball}`);
     expect(upstream).not.toHaveBeenCalled();
     expect(token).not.toHaveBeenCalled();
+  });
+
+  // Production's Crew.app's feed (wrangler.crew-zgx-production.jsonc binds
+  // its own bucket): its manifest moves with each release too.
+  it("serves production's manifest uncached and its app as immutable", async () => {
+    const production = "crew-zgx-production-0.3.20-zgx.20261205.1-macos-arm64-app.tar.gz";
+    const releases = bucket({
+      "releases/desktop-zgx-production-manifest.json": manifest,
+      [`releases/${production}`]: "app bytes"
+    });
+    const feed = { RELEASES: releases as unknown as R2Bucket };
+    const listed = await fetchReleaseObject(feed, "desktop-zgx-production-manifest.json", "GET");
+    expect(listed.status).toBe(200);
+    expect(listed.headers.get("cache-control")).toBe("private, no-store");
+    const app = await fetchReleaseObject(feed, production, "GET");
+    expect(app.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
   });
 
   it("answers HEAD from metadata alone, and 404 for what isn't there", async () => {

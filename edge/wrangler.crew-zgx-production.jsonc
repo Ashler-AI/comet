@@ -43,8 +43,10 @@
       "new_sqlite_classes": ["AuthGrant", "DeviceRoom", "PreviewRoom", "RegistryRoom", "ChatRoom"]
     }
   ],
-  // RELEASES: a production zgx desktop's private release feed, if one is
-  // ever published (src/crew/release-feed.ts); empty until then.
+  // RELEASES: production's Crew.app's private release feed
+  // (src/crew/release-feed.ts), which .github/workflows/crew-zgx-canary.yml
+  // publishes to from crew-zgx-production-* tags (docs/crew/zgx-production.md,
+  // "The desktop app").
   "r2_buckets": [
     { "binding": "BLOBS", "bucket_name": "crew-zgx-production-blobs" },
     { "binding": "RELEASES", "bucket_name": "crew-zgx-production-releases" }

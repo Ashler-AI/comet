@@ -115,6 +115,28 @@ fn a_development_build_is_crew_s() {
     assert_eq!((provider(), TITLE), (Value::from(PROVIDER), "Crew (zgx dev)"));
 }
 
+/// Production's app reads the authority it comes with when its engine's
+/// data dir has no file, as its engine does (apps/zeron crew_runtime.rs);
+/// a file still names what it names, and a development build (these
+/// tests') comes with none.
+#[test]
+fn production_s_app_knows_its_own_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let production = Some(zeron_cli::crew::PRODUCTION_AUTHORITY);
+    assert_eq!(
+        Runtime::read_with(dir.path(), production),
+        Runtime {
+            edge_url: Some("https://crew-zgx-edge-production.cgoggins.workers.dev".into()),
+            project_scope: Some("ashler-production".into()),
+        }
+    );
+    assert_eq!(Runtime::read(dir.path()), Runtime::default());
+    std::fs::write(dir.path().join(RUNTIME), r#"{"edgeUrl":"https://edge.example","projectScope":"p"}"#).unwrap();
+    assert_eq!(Runtime::read_with(dir.path(), production).project_scope.as_deref(), Some("p"));
+    std::fs::write(dir.path().join(RUNTIME), "{").unwrap();
+    assert_eq!(Runtime::read_with(dir.path(), production), Runtime::default(), "unreadable: nothing known");
+}
+
 /// No WorkOS client, the engine's own callback (port 0), and the Edge the
 /// engine's runtime configuration names, else the loopback nothing serves.
 #[test]

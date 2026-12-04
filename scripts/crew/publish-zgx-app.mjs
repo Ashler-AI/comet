@@ -1,17 +1,22 @@
 #!/usr/bin/env node
-// Publish a Crew zgx Canary release to its private feed (docs/crew/zgx-thin-port.md,
-// "Updates"): the app tarball, then the manifest that names it, into crew-zgx's own
-// R2 bucket, which only crew-zgx-edge-staging serves (to the signed in, as
-// /api/releases/<file>), and which the installed app updates itself from
-// (crates/update `crew`).
+// Publish a Crew zgx app's release to its flavour's private feed
+// (docs/crew/zgx-thin-port.md, "Updates"): the app tarball, then the manifest
+// that names it, into that feed's own R2 bucket, which only its Edge serves (to
+// the signed in, as /api/releases/<file>), and which the installed app updates
+// itself from (crates/update `crew`):
 //
-// Run by .github/workflows/crew-zgx-canary.yml's publish job with the comet-staging
-// environment's Cloudflare token, which can write any bucket in Crew's account. So
-// this script names its one bucket itself, publishes only what the packager wrote
-// (the manifest and the one tarball it names, checksum and version matching), and
-// refuses a release that isn't newer than the one already published.
+//   canary      Crew zgx Canary.app: crew-zgx-edge-staging's bucket
+//   production  production's Crew.app: crew-zgx-edge-production's bucket
 //
-//   node scripts/crew/publish-zgx-canary.mjs <feed dir> <version> <wrangler>
+// Run by .github/workflows/crew-zgx-canary.yml's publish job with its
+// environment's Cloudflare token (comet-staging's for the canary, comet-
+// production's for production), which can write other buckets in Crew's
+// account. So this script names each feed's one bucket itself, publishes only
+// what the packager wrote (the manifest and the one tarball it names, checksum
+// and version matching), and refuses a release that isn't newer than the one
+// already published.
+//
+//   node scripts/crew/publish-zgx-app.mjs <canary|production> <feed dir> <version> <wrangler>
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -19,9 +24,27 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-export const BUCKET = "crew-zgx-staging-releases";
-export const MANIFEST = "desktop-zgx-canary-manifest.json";
+/** Each flavour's feed: its bucket (its Edge's `RELEASES`), and the names the
+ * packager (scripts/crew/package-zgx-app) and the updater use in it. */
+export const FEEDS = Object.freeze({
+  canary: Object.freeze({
+    bucket: "crew-zgx-staging-releases",
+    manifest: "desktop-zgx-canary-manifest.json",
+    prefix: "crew-zgx-canary",
+  }),
+  production: Object.freeze({
+    bucket: "crew-zgx-production-releases",
+    manifest: "desktop-zgx-production-manifest.json",
+    prefix: "crew-zgx-production",
+  }),
+});
 const RELEASE_RE = /^\d+\.\d+\.\d+-zgx(\.[1-9]\d*)+$/;
+
+/** `flavor`'s feed; throws for anything else. */
+export function feedOf(flavor) {
+  if (!Object.hasOwn(FEEDS, flavor)) throw new Error(`no feed for ${JSON.stringify(flavor)}: canary or production`);
+  return FEEDS[flavor];
+}
 
 /** A version as crates/update reads it: dotted numbers, then semver's
  * prerelease identifiers (`0.3.20-zgx.20261130.1`). Null when it isn't one. */
@@ -59,18 +82,18 @@ export function compareVersions(a, b) {
   return compareLists(x.pre, y.pre, compareIds);
 }
 
-/** The release in `dir`, checked: the manifest and exactly the tarball it
- * names, its SHA-256 and version the packager's. */
-export function checkRelease(dir, version) {
-  if (!RELEASE_RE.test(version)) throw new Error(`${version} isn't a canary's version (<workspace>-zgx.<date>.<n>)`);
-  const manifestText = readFileSync(path.join(dir, MANIFEST), "utf8");
+/** The release of `feed` in `dir`, checked: the manifest and exactly the
+ * tarball it names, its SHA-256 and version the packager's. */
+export function checkRelease(feed, dir, version) {
+  if (!RELEASE_RE.test(version)) throw new Error(`${version} isn't a release's version (<workspace>-zgx.<date>.<n>)`);
+  const manifestText = readFileSync(path.join(dir, feed.manifest), "utf8");
   const manifest = JSON.parse(manifestText);
-  const tarball = `crew-zgx-canary-${version}-macos-arm64-app.tar.gz`;
+  const tarball = `${feed.prefix}-${version}-macos-arm64-app.tar.gz`;
   if (manifest.version !== version) throw new Error(`the manifest says ${manifest.version}, not ${version}`);
   const files = Object.keys(manifest.files ?? {});
   if (files.length !== 1 || files[0] !== tarball) throw new Error(`the manifest lists ${JSON.stringify(files)}, not ${tarball}`);
   const present = readdirSync(dir).sort();
-  if (JSON.stringify(present) !== JSON.stringify([tarball, MANIFEST].sort())) {
+  if (JSON.stringify(present) !== JSON.stringify([tarball, feed.manifest].sort())) {
     throw new Error(`the feed directory holds ${JSON.stringify(present)}`);
   }
   const sha256 = createHash("sha256").update(readFileSync(path.join(dir, tarball))).digest("hex");
@@ -83,50 +106,50 @@ function wrangler(bin, args) {
   return { ok: run.status === 0, output: `${run.stdout ?? ""}${run.stderr ?? ""}` };
 }
 
-/** The published manifest, or null before the first release. */
-function published(bin, scratch) {
+/** `feed`'s published manifest, or null before its first release. */
+function published(feed, bin, scratch) {
   const file = path.join(scratch, "published.json");
-  const got = wrangler(bin, ["get", `${BUCKET}/releases/${MANIFEST}`, "--file", file]);
+  const got = wrangler(bin, ["get", `${feed.bucket}/releases/${feed.manifest}`, "--file", file]);
   if (got.ok) return readFileSync(file, "utf8");
   if (/does not exist|not found|NoSuchKey|10007/i.test(got.output)) return null;
   throw new Error(`reading the published manifest failed:\n${got.output}`);
 }
 
-function put(bin, file, key, contentType) {
-  const done = wrangler(bin, ["put", `${BUCKET}/releases/${key}`, "--file", file, "--content-type", contentType]);
+function put(feed, bin, file, key, contentType) {
+  const done = wrangler(bin, ["put", `${feed.bucket}/releases/${key}`, "--file", file, "--content-type", contentType]);
   if (!done.ok) throw new Error(`uploading ${key} failed:\n${done.output}`);
 }
 
-export function publish(dir, version, bin) {
-  const { manifest, tarball } = checkRelease(dir, version);
+export function publish(feed, dir, version, bin) {
+  const { manifest, tarball } = checkRelease(feed, dir, version);
   const scratch = mkdtempSync(path.join(tmpdir(), "crew-zgx-feed-"));
   try {
-    const current = published(bin, scratch);
+    const current = published(feed, bin, scratch);
     if (current !== null) {
       const was = JSON.parse(current).version;
       if (compareVersions(version, was) <= 0) throw new Error(`${version} isn't newer than the published ${was}`);
       console.log(`replacing ${was}`);
     }
     // The app first: the manifest names only what is already there.
-    put(bin, path.join(dir, tarball), tarball, "application/octet-stream");
-    put(bin, path.join(dir, MANIFEST), MANIFEST, "application/json");
-    if (published(bin, scratch) !== manifest) throw new Error("the published manifest doesn't read back as written");
-    console.log(`published ${version}: ${BUCKET}/releases/${tarball}, then ${MANIFEST}`);
+    put(feed, bin, path.join(dir, tarball), tarball, "application/octet-stream");
+    put(feed, bin, path.join(dir, feed.manifest), feed.manifest, "application/json");
+    if (published(feed, bin, scratch) !== manifest) throw new Error("the published manifest doesn't read back as written");
+    console.log(`published ${version}: ${feed.bucket}/releases/${tarball}, then ${feed.manifest}`);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const [dir, version, bin] = process.argv.slice(2);
-  if (!dir || !version || !bin) {
-    console.error("usage: node scripts/crew/publish-zgx-canary.mjs <feed dir> <version> <wrangler>");
+  const [flavor, dir, version, bin] = process.argv.slice(2);
+  if (!flavor || !dir || !version || !bin) {
+    console.error("usage: node scripts/crew/publish-zgx-app.mjs <canary|production> <feed dir> <version> <wrangler>");
     process.exit(2);
   }
   try {
-    publish(dir, version, bin);
+    publish(feedOf(flavor), dir, version, bin);
   } catch (error) {
-    console.error(`publish-zgx-canary: ${error.message}`);
+    console.error(`publish-zgx-app: ${error.message}`);
     process.exit(1);
   }
 }

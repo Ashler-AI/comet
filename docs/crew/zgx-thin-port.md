@@ -1248,15 +1248,17 @@ first gap to close after "Use zgx beside Staging".
       numeric.
   - A build without a tag keeps the workspace's version, which is never offered over a
     release.
-- **Publishing:** `.github/workflows/crew-zgx-canary.yml`.
+- **Publishing:** `.github/workflows/crew-zgx-canary.yml`, for the canary's tags and for
+  production's Crew.app (zgx-production.md, "The desktop app"), each into its own feed.
   - The macOS job also writes the feed's files: `scripts/crew/package-zgx-app` with
-    `CREW_ZGX_VERSION`. The tarball is the stapled app, without AppleDouble files or
-    extended attributes.
+    `CREW_ZGX_VERSION` and `CREW_ZGX_FLAVOR`. The tarball is the stapled app, without
+    AppleDouble files or extended attributes.
   - It checks the release's versions, then unpacks the tarball and runs the same
     signature, Gatekeeper and staple checks the updater makes.
-  - The `publish` job (environment `comet-staging`) runs
-    `scripts/crew/publish-zgx-canary.mjs`, which:
-    - writes only to `crew-zgx-staging-releases`;
+  - The `publish` job (environment `comet-staging`, or `comet-production` for production)
+    runs `scripts/crew/publish-zgx-app.mjs`, which:
+    - writes only to its flavour's bucket: `crew-zgx-staging-releases` or
+      `crew-zgx-production-releases`;
     - publishes only the packager's files, with matching checksum, name and version;
     - publishes only a version newer than the one already published;
     - uploads the tarball first and the manifest last, then reads the manifest back.

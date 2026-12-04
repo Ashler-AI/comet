@@ -175,10 +175,11 @@ impl Auth {
             .map_err(|error| RpcError::Failed(error.to_string()))
     }
 
-    /// The release feed this engine's updater follows: a signed-in Crew
-    /// zgx Canary app's engine reads Crew's private feed with its own sign-in
-    /// (crates/update `crew`), so its report is true and nothing asks Zeron's
-    /// public paths. None for a sandbox host or a build outside the app.
+    /// The release feed this engine's updater follows: a signed-in Crew zgx
+    /// app's engine reads its flavour's private feed (the canary's, or
+    /// production's) with its own sign-in (crates/update `crew`), so its
+    /// report is true and nothing asks Zeron's public paths. None for a
+    /// sandbox host or a build outside the app.
     pub fn crew_release_feed(&self) -> Option<zeron_update::crew::Feed> {
         if !cfg!(target_os = "macos")
             || !self.scaffold_enabled()
@@ -188,7 +189,7 @@ impl Auth {
             return None;
         }
         let auth = self.clone();
-        Some(zeron_update::crew::Feed::canary(Arc::new(move || {
+        Some(zeron_update::crew::Feed::this_build(Arc::new(move || {
             let auth = auth.clone();
             Box::pin(async move { auth.access_token().await.map_err(anyhow::Error::from) })
         })))
