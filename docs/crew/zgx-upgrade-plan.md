@@ -272,8 +272,9 @@ Base: the port's Edge (upstream 0.3.20 rooms plus Crew's auth front). Add:
 | Import/backup | `Import/ExportCrewBackup`, `ImportNativeProfile`, `Verify/PublishImportedCrewSession` | `comet import-backup` and the remaining import tools |
 
 Also needed:
-- **Antigravity:** managed Antigravity through Agent Auth, its shared accounts, and the
-  computer-use MCP.
+- **Antigravity:** managed Antigravity through Agent Auth and its shared accounts. Computer use
+  isn't ported: since 2026-12-04 it is cua-driver's MCP server (`cua-driver mcp`), at the
+  owner's direction (zgx-production.md, "First release").
 - **OMP:** OMP as the default for Scaffold destinations and `COMET_HARNESS`, its supervisor and
   fork, the Google provider, and the Zeron MCP tools.
 - **Auth:** the rejection fence (an Edge 401 sends the engine back to Scaffold sign-in).
