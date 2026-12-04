@@ -27,8 +27,9 @@ and `scaffold-staging` `15d7fb8`.*
 - **iOS** (Crew Staging mobile) and Crew's Edges are Crew 0.2, built from `release/0.2`.
 - **Staging, for comparison.** On 2026-12-02 sharp-onyx moved staging's main `harness` pool onto
   zgx, rather than promoting the one-pod `harness-zgx` lane.
-  - The pool runs `0.3.20-zgx.8`, published unchanged to
-    `gs://ashler-comet-releases-staging/releases/0.3.20-zgx.8/`.
+  - The pool first ran `0.3.20-zgx.8`, published unchanged to
+    `gs://ashler-comet-releases-staging/releases/0.3.20-zgx.8/`. It takes each later Crew before
+    production does ("Crew updates since", below).
   - The pool syncs through `crew-zgx-edge-staging` (#19115).
   - `harness-zgx` was retired on 2026-12-03, at the owner's request (Platform `c41ac5b8`): its
     sessions were stopped and its Helm release uninstalled, and staging offers only `harness`. A
@@ -105,6 +106,43 @@ The owner chose "Start production now" and confirmed each step as it ran.
   - Colleagues' sessions stay on E2B with Crew 0.2 until then.
   - The staging canary's Edge check (#263) refuses production sandboxes, as it should: their
     `crewEdgeOrigin` is the production Edge.
+
+## Crew updates since
+
+An update repeats Z2, Z3 and Z5 with the new archive:
+1. Publish it unchanged to the production bucket.
+2. Build a `scaffold-session` image from a `master` commit with that Crew
+   (`session_comet_version`).
+3. Change only `imageRef`.
+
+Staging's `harness` pool takes the same archive first. The Edges are redeployed only when
+`edge/` changed.
+
+- **`0.3.20-zgx.12`**: Platform #20385, merged 2026-12-04 00:50Z by the Antigravity chat a99a1918.
+  - The image is `1432a668`, built from master `a7c2ce89`.
+  - That commit installs Antigravity 1.5.22 (Platform #20073), so sandboxes can run Antigravity
+    on Agent Auth (#267).
+- **2026-12-04: `0.3.20-zgx.13`**, main `87dcd58ee`. It adds #268's Antigravity input forms and
+  #269's Agent Board enrollment.
+  - **Archive.** `releases/0.3.20-zgx.13/` was published to both buckets at 16:03–16:04Z.
+  - **Edge.** `crew-zgx-edge-production-20261204-1` on `87dcd58ee` (run 47369088085). The
+    `comet-production` gate was approved on the owner's instruction. `edge/` hasn't changed since
+    staging's last Edge deploy (`crew-zgx-edge-staging-20261202-1`), so staging's Edge needed none.
+  - **Staging.** The pool has run it since 17:03Z (scaffold-staging `15c1860b`, image
+    `d31df047…`, archive `608f8888…`).
+    - It replaced an unowned perf-test image, without Antigravity, that had held staging since
+      00:55Z.
+    - A Claude Code sandbox answered two turns, and the Antigravity sandbox E2E passed.
+  - **Production.** Image `91649612` (run 47371920926) is built from the same `a7c2ce89` as
+    zgx.12, so only Crew's labels differ.
+    - Platform #20752 merged at 17:14Z. Both pods were Ready on the image at 17:46Z, with no
+      restarts and no errors logged.
+    - The roll began four minutes after the merge, when the root app (`ashler-apps-platform`, on
+      `master`) pinned `scaffold` to a newer commit.
+    - Each pod pulls the image and builds its session base before it's Ready: 16 minutes for the
+      first pod, 10 for the second.
+  - **Desktop.** Canary `crew-zgx-canary-20261204-1` (run 47375124401) is in the feed as
+    `0.3.20-zgx.20261204.1`.
 
 ## The checks at Z6, on production
 
