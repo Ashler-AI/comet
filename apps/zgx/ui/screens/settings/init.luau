@@ -76,6 +76,9 @@ add(shortcuts, "keyboard", "Personal")
 add(appshots, "gallery", "Personal")
 -- (Crew: its own account page in Profile's place, without the edits.)
 add(if crew.on then require("@app/screens/settings/crew_account") else profile, "user-rounded", "Personal")
+if crew.on then
+	add(require("@app/screens/settings/crew_agent_board"), "users-group-rounded", "Personal")
+end
 -- The panel's browser, under a heading of its own (room for what it grows:
 -- site data, permissions, downloads).
 add(browser, "global", "Browser")

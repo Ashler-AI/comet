@@ -8,6 +8,7 @@
 pub mod allocator;
 pub mod auth_cli;
 pub mod background;
+pub mod crew_agent_board_cli;
 pub mod crew_cli;
 pub mod crew_runtime;
 pub mod engine_commands;

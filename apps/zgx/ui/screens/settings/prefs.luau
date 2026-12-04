@@ -20,6 +20,7 @@
 --                                   (not terminals); the gallery's 13 by default
 --   prefs.conversation_width:get()  the transcript's and composer's widest, in points
 --                                   (560–1200; the gallery's 660 by default)
+--   prefs.agent_board_nudge_dismissed:get()  user dismissed the chat Agent Board groups banner
 --   prefs.sound(kind):get()         whether a session's chime plays ("done",
 --                                   "request", "attention"; and `sounds`, all of them)
 --
@@ -50,6 +51,8 @@ end)
 M.open_links = ui.persist("settings_open_links", "zeron")
 -- (The design system's own, so every PrivateText follows it.)
 M.hide_emails = PrivateText.hidden
+-- Whether the Crew Agent Board product-groups nudge banner was dismissed.
+M.agent_board_nudge_dismissed = ui.persist("settings_agent_board_nudge_dismissed", false)
 
 -- Files (crates/ui settings.rs `files_*`, the same defaults): autosave off,
 -- after 900 ms; no wrapping; dotfiles and ignored files left out.

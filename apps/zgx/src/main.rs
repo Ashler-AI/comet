@@ -62,6 +62,8 @@ mod mermaid;
 mod plugins;
 /// Crew: the boards this device's chats lead, for a chat's Board button.
 mod crew_board;
+/// Crew: automatic Ashler Agent Board enrollment and live inbox status.
+mod crew_agent_board;
 mod previews;
 mod projects;
 mod quit_prompt;
@@ -897,6 +899,8 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         // answered with no Edge (after auth's and settings', which these
         // replace).
         crew::install(&host);
+        // Crew: Ashler Agent Board auto-enrollment and profile management.
+        crew_agent_board::install(&host);
     }
     host
 }

@@ -957,6 +957,8 @@ pub struct EngineRpc {
     crew_cloud: Option<std::sync::Arc<crate::crew_cloud::CrewCloud>>,
     /// Crew: the boards a Scaffold desktop's chats lead.
     crew_board: Option<std::sync::Arc<crate::crew_board::CrewBoard>>,
+    /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+    crew_agent_board: Option<std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>>,
     engine_info: EngineInfo,
 }
 
@@ -1022,6 +1024,7 @@ impl EngineRpc {
             mcp_servers: None,
             crew_cloud: None,
             crew_board: None,
+            crew_agent_board: None,
             engine_info,
         }
     }
@@ -1043,6 +1046,23 @@ impl EngineRpc {
         self.crew_board.as_ref().ok_or_else(|| {
             RpcError::Failed("Scaffold's Board is led from a Crew desktop signed in to Scaffold.".into())
         })
+    }
+
+    /// Crew: attach native Ashler Agent Board (crew_agent_board.rs).
+    pub fn with_crew_agent_board(
+        mut self,
+        board: std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>,
+    ) -> Self {
+        self.crew_agent_board = Some(board);
+        self
+    }
+
+    fn crew_agent_board(
+        &self,
+    ) -> Result<&std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>, RpcError> {
+        self.crew_agent_board
+            .as_ref()
+            .ok_or_else(|| RpcError::Capability("crew.agent_board_unavailable".into()))
     }
 
     /// Attach the plugins service (the Plugin* methods).
@@ -4937,6 +4957,104 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_BOARDS => RpcReply::value(&self.crew_board()?.list()),
             methods::WATCH_BOARDS => Ok(RpcReply::Stream(watch_stream(self.crew_board()?.watch_list()))),
+            methods::WATCH_AGENT_BOARD_STATUS => Ok(RpcReply::Stream(watch_stream(
+                self.crew_agent_board()?.watch(),
+            ))),
+            methods::REFRESH_AGENT_BOARD => {
+                let status = self
+                    .crew_agent_board()?
+                    .refresh()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::SET_AGENT_BOARD_ENABLED => {
+                let p: zeron_proto::AgentBoardSetEnabledParams = parse_params(params)?;
+                let status = self
+                    .crew_agent_board()?
+                    .set_enabled(p.enabled)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::UPDATE_AGENT_BOARD_PROFILE => {
+                let p: zeron_proto::AgentBoardUpdateProfileParams = parse_params(params)?;
+                let status = self
+                    .crew_agent_board()?
+                    .update_profile(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::AGENT_BOARD_ME => {
+                let value = self
+                    .crew_agent_board()?
+                    .me()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_DIRECTORY => {
+                let value = self
+                    .crew_agent_board()?
+                    .directory()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_INBOX => {
+                let p: zeron_proto::AgentBoardInboxParams = if params.is_null() {
+                    Default::default()
+                } else {
+                    parse_params(params)?
+                };
+                let value = self
+                    .crew_agent_board()?
+                    .inbox(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_LIST => {
+                let p: zeron_proto::AgentBoardListParams = if params.is_null() {
+                    Default::default()
+                } else {
+                    parse_params(params)?
+                };
+                let value = self
+                    .crew_agent_board()?
+                    .board(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_THREAD => {
+                let p: zeron_proto::AgentBoardThreadParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .thread(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_SEND => {
+                let p: zeron_proto::AgentBoardSendParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .send(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_MARK => {
+                let p: zeron_proto::AgentBoardMarkParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .mark(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
             methods::LOCAL_IMPORT_STATUS | methods::CREW_IMPORT_STATUS => {
                 let importer = if method == methods::CREW_IMPORT_STATUS {
                     self.crew_importer(&params)?

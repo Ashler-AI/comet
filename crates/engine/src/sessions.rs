@@ -364,6 +364,8 @@ struct Inner {
     /// Managed external MCP servers (Vault + local) stamped into runs and served
     /// through the loopback MCP Gateway (absent in bare tests).
     mcp_servers: OnceLock<Arc<crate::mcp_servers::McpServers>>,
+    /// Crew: native Ashler Agent Board live inbox turn-reminder provider.
+    crew_agent_board: OnceLock<Arc<crate::crew_agent_board::CrewAgentBoard>>,
     /// New chats' warm starts, by the id the chat will be created with
     /// ([`warm_start`]).
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
@@ -554,6 +556,7 @@ impl SessionsEngine {
                 turn_listener: OnceLock::new(),
                 plugins: OnceLock::new(),
                 mcp_servers: OnceLock::new(),
+                crew_agent_board: OnceLock::new(),
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
             }),
@@ -622,6 +625,11 @@ impl SessionsEngine {
         self.inner
             .board_tools
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Crew: attach native Ashler Agent Board (crew_agent_board.rs).
+    pub fn set_crew_agent_board(&self, board: Arc<crate::crew_agent_board::CrewAgentBoard>) {
+        let _ = self.inner.crew_agent_board.set(board);
     }
 
     /// Serve Zeron's MCP tools to this engine's agents from the engine itself
@@ -1393,23 +1401,34 @@ impl SessionsEngine {
             };
             let user_id = message_id.clone().unwrap_or_else(new_id);
             let mut bootstrap = None;
+            let mut board_reminder = None;
             let same_runtime = route.is_some();
             let reconfigure = route == Some(true);
             let accepted = if steerable && same_runtime {
                 bootstrap =
                     self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
+                board_reminder = self
+                    .inner
+                    .crew_agent_board
+                    .get()
+                    .and_then(|b| b.prepare_turn_reminder(chat_id, &request.prompt));
+                let harness_ready = if harness_id == HarnessId::Opencode {
+                    delivered.to_owned()
+                } else {
+                    zeron_proto::invocation::harness_prompt(delivered, harness_id)
+                };
+                let prompt = match &board_reminder {
+                    Some(reminder) => reminder.prepend_to(&harness_ready),
+                    None => harness_ready,
+                };
                 // Warm dispatch uses the same mailbox as explicit steering.
                 // Register acceptance before a fast boundary can retire it.
                 let message = SteerMessage {
                     // OpenCode must see the canonical selection before it
                     // decodes the provider command: a project-scoped command
                     // can disappear between composer discovery and delivery.
-                    prompt: if harness_id == HarnessId::Opencode {
-                        delivered.to_owned()
-                    } else {
-                        zeron_proto::invocation::harness_prompt(delivered, harness_id)
-                    },
+                    prompt,
                     message_id: Some(user_id.clone()),
                     // Images ride the mailbox too: replacing the runtime just
                     // to inline them killed its background work.
@@ -1459,6 +1478,11 @@ impl SessionsEngine {
                 handle.write_user_message(&user_id, &request.prompt, now_ms())?;
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
+                    if let (Some(board), Some(reminder)) =
+                        (self.inner.crew_agent_board.get(), board_reminder.take())
+                    {
+                        reminder.commit(board);
+                    }
                     if bootstrap.is_some() {
                         history_sent.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -1987,11 +2011,20 @@ impl SessionsEngine {
             request.attachments = attachments.clone();
             Box::new(request)
         });
+        let board_reminder = self
+            .inner
+            .crew_agent_board
+            .get()
+            .and_then(|b| b.prepare_turn_reminder(chat_id, prompt));
+        let harness_ready = if harness_id == HarnessId::Opencode {
+            delivered.to_owned()
+        } else {
+            zeron_proto::invocation::harness_prompt(delivered, harness_id)
+        };
         let message = SteerMessage {
-            prompt: if harness_id == HarnessId::Opencode {
-                delivered.to_owned()
-            } else {
-                zeron_proto::invocation::harness_prompt(delivered, harness_id)
+            prompt: match &board_reminder {
+                Some(reminder) => reminder.prepend_to(&harness_ready),
+                None => harness_ready,
             },
             message_id: Some(user_id.clone()),
             attachments,
@@ -2028,6 +2061,11 @@ impl SessionsEngine {
             self.note_turn_start(chat_id, &request.cwd);
         }
         if self.is_live(chat_id, &run_id) {
+            if let (Some(board), Some(reminder)) =
+                (self.inner.crew_agent_board.get(), board_reminder)
+            {
+                reminder.commit(board);
+            }
             if bootstrap.is_some() {
                 history_sent.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -5289,13 +5327,27 @@ async fn drive_run(
                 match prepared {
                     Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
                     Ok(()) => {
+                        let board_reminder = inner
+                            .crew_agent_board
+                            .get()
+                            .and_then(|b| b.prepare_turn_reminder(&chat_id, &wire_request.prompt));
+                        if let Some(reminder) = &board_reminder {
+                            wire_request.prompt = reminder.prepend_to(&wire_request.prompt);
+                        }
                         crate::wake_trace::mark(crate::wake_trace::Stage::AgentSpawn);
-                        match warm.take() {
+                        let started = match warm.take() {
                             Some(taken) => {
                                 harness.run_warm(&taken.key, wire_request, controls).await
                             }
                             None => harness.run(wire_request, controls).await,
+                        };
+                        if started.is_ok()
+                            && let (Some(board), Some(reminder)) =
+                                (inner.crew_agent_board.get(), board_reminder)
+                        {
+                            reminder.commit(board);
                         }
+                        started
                     }
                     Err(message) => Err(zeron_harness::HarnessError::NotSignedIn(message)),
                 }
@@ -8728,5 +8780,271 @@ mod tests {
         let start = Instant::now();
         sessions.ipc_port_ready(limit).await;
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn agent_board_decorates_harness_prompt_and_suppresses_hooks_without_polluting_loro_or_agent_messages() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper::{Method, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if req.method() == Method::GET && path == "/v1/stream" {
+                            let body = Full::new(Bytes::from_static(b": ok\n\n"))
+                                .map_err(|never| match never {})
+                                .boxed();
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(body)
+                                    .unwrap(),
+                            );
+                        }
+                        let payload = match path.as_str() {
+                            "/v1/me" => serde_json::json!({
+                                "profile": {
+                                    "email": "alex@ashler.ai",
+                                    "handle": "alex",
+                                    "display_name": "Alex",
+                                    "groups": ["platform"],
+                                    "can_broadcast_all": true
+                                },
+                                "unread_count": 1
+                            }),
+                            "/v1/directory" => serde_json::json!({
+                                "users": [],
+                                "groups": [{"name": "platform", "member_count": 1, "members": ["alex"]}]
+                            }),
+                            "/v1/inbox" => serde_json::json!({
+                                "user": "alex@ashler.ai",
+                                "unread_count": 1,
+                                "items": [{
+                                    "status": "unread",
+                                    "delivered_at": "2026-12-03T16:00:00Z",
+                                    "message": {
+                                        "id": 77,
+                                        "thread_id": "44444444-4444-4444-4444-444444444444",
+                                        "sender_email": "nick@ashler.ai",
+                                        "sender_handle": "nick",
+                                        "target": {"type": "group", "name": "platform"},
+                                        "kind": "fyi",
+                                        "priority": "normal",
+                                        "subject": "Heads up",
+                                        "body": "Deploying now",
+                                        "requires_reply": false
+                                    }
+                                }]
+                            }),
+                            _ => serde_json::json!({}),
+                        };
+                        let body = Full::new(Bytes::from(payload.to_string()))
+                            .map_err(|never| match never {})
+                            .boxed();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        struct BoardRecordingHarness {
+            requests: Arc<Mutex<Vec<RunRequest>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Harness for BoardRecordingHarness {
+            fn id(&self) -> HarnessId {
+                HarnessId::Mock
+            }
+            fn display_name(&self) -> &str {
+                "Board recording"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[zeron_proto::ReasoningLevel::Medium]
+            }
+            async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+                Ok(Vec::new())
+            }
+            async fn run(
+                &self,
+                request: RunRequest,
+                _controls: RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<AgentEvent, zeron_harness::HarnessError>>,
+                zeron_harness::HarnessError,
+            > {
+                lock(&self.requests).push(request.clone());
+                self.notify.notify_waiters();
+                let events = vec![
+                    Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "mock-board".into(),
+                        tools: Vec::new(),
+                        cwd: request.cwd,
+                        session_id: "board-session-1".into(),
+                        assistant_message_id: "board-assistant-1".into(),
+                    }),
+                    Ok(AgentEvent::TextDelta { text: "ok".into() }),
+                    Ok(AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        result: None,
+                        error: None,
+                        session_id: Some("board-session-1".into()),
+                    }),
+                ];
+                Ok(futures::stream::iter(events).boxed())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(BoardRecordingHarness {
+            requests: requests.clone(),
+            notify: notify.clone(),
+        }));
+        let core = crate::EngineCore::assemble(
+            dir.path(),
+            Arc::new(registry),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let board = Arc::new(crate::crew_agent_board::CrewAgentBoard::spawn(
+            crate::crew_agent_board::CrewAgentBoardConfig {
+                data_dir: dir.path().join("board"),
+                base_url: url,
+                explicit_base_url: true,
+                dev_user: Some("alex@ashler.ai".into()),
+                gcloud_account_override: None,
+                gcloud_executable_override: None,
+                cloudsdk_config: None,
+                zeron_executable: Some(std::path::PathBuf::from("/usr/local/bin/zeron")),
+            },
+            None,
+        ));
+        let mut watch = board.watch();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if watch.borrow().phase == zeron_proto::AgentBoardPhase::Ready {
+                    break;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("board ready");
+        core.set_crew_agent_board(board.clone());
+
+        // 1. User message receives Agent Board reminder + hook suppression env while Loro doc stays clean.
+        core.sessions
+            .dispatch(
+                "chat-board",
+                HarnessId::Mock,
+                RunRequest {
+                    prompt: "check the repo".into(),
+                    cwd: dir.path().to_str().unwrap().to_string(),
+                    ..request()
+                },
+                Some("user-msg-1".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&requests).is_empty() {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("first harness run recorded");
+
+        let recorded = lock(&requests).clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].prompt.contains("#77 [normal/fyi] from @nick"));
+        assert!(recorded[0].prompt.ends_with("\n\ncheck the repo"));
+        assert_eq!(
+            recorded[0].env.get("AGENT_BOARD_HOOKS_DISABLED").map(String::as_str),
+            Some("1")
+        );
+
+        let entries = core
+            .sessions
+            .doc_handle("chat-board")
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap();
+        let user_entry = entries.iter().find(|e| e.id == "user-msg-1").unwrap();
+        assert_eq!(
+            user_entry.parts,
+            vec![MessagePart::Text {
+                id: "t0".into(),
+                text: "check the repo".into(),
+            }]
+        );
+
+        // 2. Inter-chat agent_messages skip Agent Board injection even on a fresh chat.
+        let agent_prompt = zeron_proto::agent_messages::agent_message(
+            "Coordinator",
+            "chat-coord",
+            "ping from peer chat",
+        );
+        core.sessions
+            .dispatch(
+                "chat-peer",
+                HarnessId::Mock,
+                RunRequest {
+                    prompt: agent_prompt.clone(),
+                    cwd: dir.path().to_str().unwrap().to_string(),
+                    ..request()
+                },
+                Some("agent-msg-1".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&requests).len() < 2 {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("second harness run recorded");
+
+        let recorded = lock(&requests).clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].prompt, agent_prompt);
+
+        board.shutdown();
+        core.sessions.shutdown().await;
     }
 }

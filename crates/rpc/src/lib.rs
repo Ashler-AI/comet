@@ -781,6 +781,18 @@ pub mod methods {
     pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
     pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
     pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
+    // Crew: Ashler Agent Board (team-wide agent messaging, local IPC only).
+    pub const WATCH_AGENT_BOARD_STATUS: &str = "WatchAgentBoardStatus";
+    pub const REFRESH_AGENT_BOARD: &str = "RefreshAgentBoard";
+    pub const SET_AGENT_BOARD_ENABLED: &str = "SetAgentBoardEnabled";
+    pub const UPDATE_AGENT_BOARD_PROFILE: &str = "UpdateAgentBoardProfile";
+    pub const AGENT_BOARD_ME: &str = "AgentBoardMe";
+    pub const AGENT_BOARD_DIRECTORY: &str = "AgentBoardDirectory";
+    pub const AGENT_BOARD_INBOX: &str = "AgentBoardInbox";
+    pub const AGENT_BOARD_LIST: &str = "AgentBoardList";
+    pub const AGENT_BOARD_THREAD: &str = "AgentBoardThread";
+    pub const AGENT_BOARD_SEND: &str = "AgentBoardSend";
+    pub const AGENT_BOARD_MARK: &str = "AgentBoardMark";
 }
 
 /// Methods answered only over this device's own local IPC, never to a peer
@@ -804,6 +816,18 @@ pub fn local_only(method: &str) -> bool {
             | methods::WATCH_BOARD
             | methods::LIST_BOARDS
             | methods::WATCH_BOARDS
+            // Crew: Ashler Agent Board (uses this machine's gcloud account / local state).
+            | methods::WATCH_AGENT_BOARD_STATUS
+            | methods::REFRESH_AGENT_BOARD
+            | methods::SET_AGENT_BOARD_ENABLED
+            | methods::UPDATE_AGENT_BOARD_PROFILE
+            | methods::AGENT_BOARD_ME
+            | methods::AGENT_BOARD_DIRECTORY
+            | methods::AGENT_BOARD_INBOX
+            | methods::AGENT_BOARD_LIST
+            | methods::AGENT_BOARD_THREAD
+            | methods::AGENT_BOARD_SEND
+            | methods::AGENT_BOARD_MARK
             // Crew: a devbox is woken with this device's own provider CLI.
             | methods::WAKE_DEVICE
             | methods::STEP_UP

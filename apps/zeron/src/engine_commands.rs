@@ -5,7 +5,7 @@
 
 use zeron_cli::EngineCommand;
 
-use crate::{auth_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};
+use crate::{auth_cli, crew_agent_board_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};
 
 pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
     match command {
@@ -71,6 +71,15 @@ pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
         EngineCommand::DiscoverModels(harness) => {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(zeron_engine::sign_in_catalog::print_discovered(&harness))
+        }
+        EngineCommand::AgentBoard(command) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let config = engine_config_from_env();
+            runtime.block_on(crew_agent_board_cli::run(
+                command,
+                config.ipc_port,
+                &config.data_dir,
+            ))
         }
     }
 }

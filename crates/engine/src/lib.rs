@@ -52,6 +52,8 @@ mod boat_lease;
 pub mod devbox;
 /// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
 pub mod crew_board;
+/// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+pub mod crew_agent_board;
 /// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
 pub mod crew_cloud;
 /// Crew: managed inference on Agent Auth (slice 5).
@@ -247,6 +249,8 @@ pub struct EngineCore {
     crew_cloud: std::sync::OnceLock<Arc<crew_cloud::CrewCloud>>,
     /// Crew: the boards a Scaffold desktop's chats lead.
     crew_board: std::sync::OnceLock<Arc<crew_board::CrewBoard>>,
+    /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+    crew_agent_board: std::sync::OnceLock<Arc<crew_agent_board::CrewAgentBoard>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     /// This process's agents, recorded in the data dir so that whatever
     /// a killed engine leaves running is ended by the next one.
@@ -603,6 +607,7 @@ impl EngineCore {
             cloud: std::sync::Mutex::new(None),
             crew_cloud: std::sync::OnceLock::new(),
             crew_board: std::sync::OnceLock::new(),
+            crew_agent_board: std::sync::OnceLock::new(),
             viewport_focus,
             _agent_ledger: agent_ledger,
             _instance_lock: lock,
@@ -793,6 +798,9 @@ impl EngineCore {
         if let Some(board) = self.crew_board.get() {
             rpc = rpc.with_crew_board(board.clone());
         }
+        if let Some(board) = self.crew_agent_board.get() {
+            rpc = rpc.with_crew_agent_board(board.clone());
+        }
         Arc::new(rpc)
     }
 
@@ -819,6 +827,14 @@ impl EngineCore {
                     tracing::warn!(%error, "crew: the boards' pages aren't served");
                 }
             });
+        }
+    }
+
+    /// Crew: attach native Ashler Agent Board (before building the RPC service), once.
+    pub fn set_crew_agent_board(&self, board: Arc<crew_agent_board::CrewAgentBoard>) {
+        if self.crew_agent_board.set(board.clone()).is_ok() {
+            self.registry.set_crew_agent_board(board.clone());
+            self.sessions.set_crew_agent_board(board);
         }
     }
 
@@ -897,6 +913,9 @@ impl EngineCore {
         }
         // Crew: boards stop being followed (the Board's rounds go on).
         if let Some(board) = self.crew_board.get() {
+            board.shutdown();
+        }
+        if let Some(board) = self.crew_agent_board.get() {
             board.shutdown();
         }
         self.terminals.shutdown();
@@ -1367,6 +1386,10 @@ impl Engine {
                 crew_board::CrewBoard::install(config, &auth, board_tokens, core.workspace.clone(), &store_root)
         {
             core.set_crew_board(board);
+        }
+        // Crew: native Ashler Agent Board (desktop Crew only; suppressed on sandbox/cloud).
+        if let Some(board) = crew_agent_board::CrewAgentBoard::install(config, &auth) {
+            core.set_crew_agent_board(board);
         }
         // Agents' commits credit Zeron (always on Cloud, else per the
         // device's setting).

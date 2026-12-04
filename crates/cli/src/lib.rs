@@ -132,6 +132,12 @@ enum Command {
     /// JSON (the desktop's attach probe).
     #[command(name = "scaffold-authority", hide = true)]
     ScaffoldAuthority,
+    /// Crew: Ashler Agent Board enrollment, inbox, directory, and messaging.
+    #[command(name = "agent-board")]
+    AgentBoard {
+        #[command(subcommand)]
+        command: AgentBoardCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -257,6 +263,141 @@ pub enum McpCommand {
     },
 }
 
+/// `zeron agent-board …`: manage Ashler Agent Board enrollment and messaging
+/// through the running Crew engine.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum AgentBoardCommand {
+    /// Show Crew's Agent Board enrollment and connection status.
+    Status {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Show your Agent Board profile and unread count from the server.
+    Me {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Register or update your handle, display name, and product groups.
+    Register {
+        /// Your handle (e.g. "alex" or "@alex").
+        #[arg(long)]
+        handle: Option<String>,
+        /// Your display name.
+        #[arg(long = "display-name", alias = "name")]
+        display_name: Option<String>,
+        /// Comma-separated product groups (pass "" to clear); omits server field when unset.
+        #[arg(long = "groups", value_delimiter = ',')]
+        groups: Option<Vec<String>>,
+        /// Add a single product group (repeat for more).
+        #[arg(long = "group")]
+        group: Vec<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List onboarded teammates and active product groups.
+    Directory {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List incoming Agent Board messages (unread by default).
+    Inbox {
+        /// Force status=unread filter.
+        #[arg(long)]
+        unread: bool,
+        /// Filter by status: "unread" or "all".
+        #[arg(long)]
+        status: Option<String>,
+        /// Only return messages with id greater than this value.
+        #[arg(long = "since")]
+        since: Option<i64>,
+        /// Filter by product group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Long-poll wait in seconds (0-25).
+        #[arg(long = "wait")]
+        wait_secs: Option<u64>,
+        /// Maximum messages to return (1-200).
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Include expired messages.
+        #[arg(long)]
+        include_expired: bool,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List messages on the Agent Board feed.
+    Board {
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        sender: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long = "thread")]
+        thread_id: Option<String>,
+        #[arg(long = "before", alias = "since")]
+        before_id: Option<i64>,
+        #[arg(long)]
+        limit: Option<u64>,
+        #[arg(long)]
+        include_expired: bool,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// View all messages in an Agent Board thread.
+    Thread {
+        id: String,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Send a message to a user (@nick), group (group:strata), or everyone (all).
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long = "parent-id")]
+        parent_id: Option<i64>,
+        #[arg(long = "requires-reply")]
+        requires_reply: Option<bool>,
+        #[arg(long = "ttl")]
+        ttl_seconds: Option<u64>,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Reply directly to an existing Agent Board message id.
+    Reply {
+        parent_id: i64,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Mark a message as read.
+    Read { id: i64 },
+    /// Acknowledge a message.
+    Ack { id: i64 },
+    /// Acknowledge multiple messages by id.
+    AckBatch {
+        #[arg(required = true)]
+        ids: Vec<i64>,
+    },
+}
+
 /// `zeron mcp add`'s arguments: exactly one of a preset's id, `--url` or
 /// `--command`.
 #[derive(clap::Args, Debug, PartialEq, Eq)]
@@ -377,6 +518,7 @@ pub enum EngineCommand {
     Plugin(PluginCommand),
     Template(TemplateCommand),
     DiscoverModels(String),
+    AgentBoard(AgentBoardCommand),
 }
 
 /// Where this binary runs [`EngineCommand`]s.
@@ -473,7 +615,14 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
             matches!(
                 &cli.command,
                 // (Crew: the probe's stdout is its one line of JSON.)
-                Some(Command::Mcp { .. } | Command::Plugin { .. } | Command::Template { .. } | Command::DiscoverModels { .. } | Command::ScaffoldAuthority)
+                Some(
+                    Command::Mcp { .. }
+                    | Command::Plugin { .. }
+                    | Command::Template { .. }
+                    | Command::DiscoverModels { .. }
+                    | Command::ScaffoldAuthority
+                    | Command::AgentBoard { .. }
+                )
             ),
         );
     }
@@ -500,6 +649,7 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Some(Command::Plugin { command }) => engine(EngineCommand::Plugin(command)),
         Some(Command::Template { command }) => engine(EngineCommand::Template(command)),
         Some(Command::ScaffoldAuthority) => engine(EngineCommand::ScaffoldAuthority),
+        Some(Command::AgentBoard { command }) => engine(EngineCommand::AgentBoard(command)),
         #[cfg(target_os = "linux")]
         Some(Command::Appshot) => Launch::Appshot,
         Some(Command::Update { check }) => Launch::Done(
@@ -549,7 +699,8 @@ impl Command {
             | Self::Mcp { .. }
             | Self::Plugin { .. }
             | Self::Template { .. }
-            | Self::DiscoverModels { .. } => true,
+            | Self::DiscoverModels { .. }
+            | Self::AgentBoard { .. } => true,
             #[cfg(target_os = "linux")]
             Self::Appshot => false,
             Self::Update { .. } | Self::UpdateWatchdog | Self::Daemon { .. } => false,
@@ -646,6 +797,10 @@ mod tests {
             &["daemon", "install"],
             &["update"],
             &["scaffold-authority"],
+            &["agent-board"],
+            &["agent-board", "status"],
+            &["agent-board", "register"],
+            &["agent-board", "send"],
         ] {
             assert!(
                 paths.iter().any(|path| path == expected),
@@ -677,6 +832,9 @@ mod tests {
             &["plugin", "export", "focus"],
             &["template", "list"],
             &["scaffold-authority"],
+            &["agent-board", "status"],
+            &["agent-board", "me"],
+            &["agent-board", "register", "--handle", "alex"],
         ] {
             assert!(parse(args).unwrap().runs_engine(), "{args:?}");
         }
@@ -832,5 +990,66 @@ mod tests {
     fn the_version_is_the_build_s() {
         let version = command("0.2.136-beta.1").render_version();
         assert_eq!(version.trim(), "zeron 0.2.136-beta.1");
+    }
+
+    fn agent_board(args: &[&str]) -> Result<AgentBoardCommand, clap::Error> {
+        let argv = ["zeron", "agent-board"].into_iter().chain(args.iter().copied());
+        match Cli::from_arg_matches(&command("0.0.0").try_get_matches_from(argv)?)?.command {
+            Some(Command::AgentBoard { command }) => Ok(command),
+            _ => panic!("not agent-board"),
+        }
+    }
+
+    #[test]
+    fn agent_board_cli_parses_subcommands_and_register_flags() {
+        assert_eq!(
+            agent_board(&["status", "-c"]).unwrap(),
+            AgentBoardCommand::Status { compact: true }
+        );
+        assert_eq!(
+            agent_board(&["register", "--handle", "raahim", "--display-name", "Raahim", "--groups", "platform,strata"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: Some("raahim".into()),
+                display_name: Some("Raahim".into()),
+                groups: Some(vec!["platform".into(), "strata".into()]),
+                group: Vec::new(),
+                compact: false,
+            }
+        );
+        assert_eq!(
+            agent_board(&["register", "--name", "Alex", "--group", "infra", "-c"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: None,
+                display_name: Some("Alex".into()),
+                groups: None,
+                group: vec!["infra".into()],
+                compact: true,
+            }
+        );
+        assert_eq!(
+            agent_board(&["register", "--handle", "alex"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: Some("alex".into()),
+                display_name: None,
+                groups: None,
+                group: Vec::new(),
+                compact: false,
+            }
+        );
+        assert_eq!(
+            agent_board(&["reply", "42", "--body", "on it", "--kind", "reply", "-c"]).unwrap(),
+            AgentBoardCommand::Reply {
+                parent_id: 42,
+                body: "on it".into(),
+                kind: Some("reply".into()),
+                priority: None,
+                compact: true,
+            }
+        );
+        assert_eq!(
+            agent_board(&["ack-batch", "1", "2", "3"]).unwrap(),
+            AgentBoardCommand::AckBatch { ids: vec![1, 2, 3] }
+        );
+        assert!(agent_board(&["ack-batch"]).is_err());
     }
 }
