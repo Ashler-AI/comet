@@ -1031,16 +1031,21 @@ done
 #[tokio::test]
 async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address() {
     // Each Google login's address, in the `id_token` its refresh answers
-    // with (as Google's does), looked up once per login.
+    // with (as Google's does, `sub` included: an id_token without one isn't
+    // trusted to name the account), looked up once per login.
     let lookups = Arc::new(AtomicUsize::new(0));
     let seen = lookups.clone();
     let google = MockServer::start(move |_, path, body| match path {
         "/google/token" => {
             seen.fetch_add(1, Ordering::SeqCst);
-            let who = if body.contains("refresh_token=grt-a") { "ada@gmail.com" } else { "bea@gmail.com" };
+            let (who, sub) = if body.contains("refresh_token=grt-a") {
+                ("ada@gmail.com", "100000000000000000001")
+            } else {
+                ("bea@gmail.com", "100000000000000000002")
+            };
             let claims = base64::Engine::encode(
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                serde_json::json!({ "email": who }).to_string(),
+                serde_json::json!({ "email": who, "sub": sub }).to_string(),
             );
             let id_token = format!("e30.{claims}.sig");
             (200, serde_json::json!({ "access_token": "at", "id_token": id_token }).to_string())
