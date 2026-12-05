@@ -550,7 +550,8 @@ pub struct SessionEnvironment {
     pub agent_route: Option<AgentRoute>,
     #[serde(flatten, default)]
     pub unknown: UnknownFields,
-    /// Why its last start or resume failed (`lifecycleError`); shown locally only.
+    /// What its chat says of its last failed start or resume (`lifecycleError`):
+    /// why, and the way on. Shown locally only.
     #[serde(skip)]
     pub failure: Option<String>,
 }

@@ -657,8 +657,9 @@ async fn a_grant_refusal_keeps_only_a_safe_code() {
 }
 
 /// A failed sandbox's last start or resume, as its chat says it: Platform's
-/// message (bounded), only while it's failed, and never published with it.
-/// A record of a shape this build doesn't expect costs only the words.
+/// message (bounded) and the way on its code decides, only while it's failed,
+/// and never published with it. A record of a shape this build doesn't
+/// expect costs only the words.
 #[test]
 fn a_failed_sandbox_says_why_in_platform_s_words() {
     let environment = |status: &str, lifecycle_error: Value| {
@@ -669,7 +670,10 @@ fn a_failed_sandbox_says_why_in_platform_s_words() {
     let start = json!({"action": "start", "phase": "prepare", "message": "missing session operation response",
         "occurredAt": "2026-11-22T16:07:25.884Z"});
     let failed = environment("failed", start.clone());
-    assert_eq!(failed.failure.as_deref(), Some("The sandbox didn't start: missing session operation response."));
+    assert_eq!(
+        failed.failure.as_deref(),
+        Some("The sandbox didn't start: missing session operation response. Start a new chat to try again.")
+    );
     let published = serde_json::to_value(&failed).unwrap();
     assert!(!published.to_string().contains("missing session"), "never published: {published}");
     assert_eq!(serde_json::from_value::<SessionEnvironment>(published).unwrap().failure, None);
@@ -677,13 +681,36 @@ fn a_failed_sandbox_says_why_in_platform_s_words() {
     assert_eq!(environment("ready", start).failure, None, "only while it's failed");
     assert_eq!(
         environment("failed", json!({"action": "resume", "message": "base copy failed."})).failure.as_deref(),
-        Some("The sandbox didn't resume: base copy failed.")
+        Some("The sandbox didn't resume: base copy failed. Start a new chat to try again.")
     );
     let long = environment("failed", json!({"action": "start", "message": "x".repeat(400)})).failure.unwrap();
-    assert!(long.ends_with("x…") && long.chars().count() < 340, "{long}");
-    for odd in [json!("an error"), json!({"action": "start"}), json!({"message": "  "}), json!(null)] {
+    assert!(long.ends_with("x… Start a new chat to try again.") && long.chars().count() < 370, "{long}");
+    for odd in [
+        json!("an error"),
+        json!({"action": "start"}),
+        json!({"message": "  "}),
+        json!(null),
+        json!({"code": "omp_inference_route_exhausted"}),
+    ] {
         assert_eq!(environment("failed", odd.clone()).failure, None, "{odd}");
     }
+
+    // A launch Agent Auth refused, every shared Claude account spent for the
+    // route's model, as staging recorded it (2026-12-05): a new chat on that
+    // model would fail alike.
+    let spent = json!({"action": "start", "lifecycleEpoch": 1, "phase": "setup", "code": "omp_inference_route_exhausted",
+        "message": "Sandbox launch setup failed", "statusCode": 429, "occurredAt": "2026-12-05T07:05:23.785Z"});
+    assert_eq!(
+        environment("failed", spent).failure.as_deref(),
+        Some("The sandbox didn't start: Sandbox launch setup failed. Start a new chat once a usage limit resets, or with another model.")
+    );
+    // Any other code keeps the way on; the code itself is never said.
+    let refused = json!({"action": "start", "phase": "crew_bootstrap", "code": "crew_device_grant_rejected", "statusCode": 403,
+        "message": "Scaffold couldn't connect the sandbox to Crew"});
+    assert_eq!(
+        environment("failed", refused).failure.as_deref(),
+        Some("The sandbox didn't start: Scaffold couldn't connect the sandbox to Crew. Start a new chat to try again.")
+    );
     let mut without = sandbox_value("failed");
     without.as_object_mut().unwrap().remove("lifecycleError");
     assert_eq!(serde_json::from_value::<Sandbox>(without).unwrap().into_environment(&scope()).unwrap().failure, None);

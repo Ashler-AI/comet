@@ -147,8 +147,8 @@ pub(crate) struct SessionEnvironment {
     pub agent_route: Option<AgentRoute>,
     #[serde(flatten, default)]
     pub unknown: UnknownFields,
-    /// Why its last start or resume failed, in Platform's words
-    /// (`lifecycleError`), for its chat to say. Shown only: never published
+    /// What its chat says of its last failed start or resume (`lifecycleError`):
+    /// why, in Platform's words, and the way on. Shown only: never published
     /// with the chat nor kept in the ledger, so no part of the binding.
     #[serde(skip)]
     pub failure: Option<String>,
@@ -578,8 +578,12 @@ pub(crate) struct Sandbox {
     lifecycle_error: Option<Value>,
 }
 
-/// Why a failed sandbox's last start or resume failed, in a sentence: its
-/// action and Platform's own message, bounded. None without a message.
+/// A failed sandbox's way on, as Crew can't restart one yet.
+pub(crate) const START_ANEW: &str = "Start a new chat to try again.";
+
+/// What a failed sandbox's chat says of its last start or resume: why, in
+/// Platform's own message (one sentence it words; bounded), and the way on,
+/// which Platform's `code` decides. None without a message.
 fn lifecycle_failure(error: Option<&Value>) -> Option<String> {
     const MAX_CHARS: usize = 300;
     let message = error?.get("message")?.as_str()?.trim().trim_end_matches('.').trim_end();
@@ -592,7 +596,13 @@ fn lifecycle_failure(error: Option<&Value>) -> Option<String> {
     };
     let words: String = message.chars().take(MAX_CHARS).collect();
     let end = if message.chars().nth(MAX_CHARS).is_some() { "…" } else { "." };
-    Some(format!("The sandbox didn't {action}: {words}{end}"))
+    let way_on = match error?.get("code").and_then(Value::as_str) {
+        // Agent Auth found the route's shared accounts spent for its model:
+        // a new chat on that model fails alike until a usage window resets.
+        Some("omp_inference_route_exhausted") => "Start a new chat once a usage limit resets, or with another model.",
+        _ => START_ANEW,
+    };
+    Some(format!("The sandbox didn't {action}: {words}{end} {way_on}"))
 }
 
 #[derive(Debug, Deserialize)]
