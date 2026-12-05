@@ -145,6 +145,11 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
       first pod, 10 for the second.
   - **Desktop.** Canary `crew-zgx-canary-20261204-1` (run 47375124401) is in the feed as
     `0.3.20-zgx.20261204.1`.
+- **2026-12-05: `0.3.20-zgx.14`**, main `e54137bba`. It adds #275: crew-web offers a session
+  link in any Crew app's scheme (`crew://` from Platform #21101, above all), not only `comet`'s.
+  Tag `crew-zgx-linux-0.3.20-zgx.14` (run 47527772732) built the archive. It is in the staging
+  bucket (sha256 `35443d09…`), and Platform's staging candidate (run 47529564349) pins it.
+  Production's bucket and pin wait for the owner's go.
 
 ## The desktop app
 
@@ -183,9 +188,11 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
   (`ResolveCrewSessionLink`), and the app opens it (`apps/zgx/src/links.rs`). Production
   Scaffold's "Continue in Crew" links are still `comet://scaffold/…` (`SCAFFOLD_CREW_LINK_SCHEME`),
   and only Crew 0.2 opens those. So Crew 0.2 stays installed, as `/Applications/Crew 0.2.app`,
-  until Platform links sessions on the zgx Edge in the zgx app's scheme. Platform has prepared
-  that change as `SCAFFOLD_CREW_ZGX_LINK_SCHEME`, unmerged. It waits for this app in production
-  and the owner's approval.
+  until Platform links sessions on the zgx Edge in the zgx app's scheme. Platform #21101 does
+  that: a session whose Edge is `SCAFFOLD_CREW_ZGX_EDGE_URL` gets `SCAFFOLD_CREW_ZGX_LINK_SCHEME`
+  on every surface, including crew-web's `api/native-open`, and with the var unset every link is
+  as before. It is held for the owner's approval. A harness sandbox's crew-web offers those links
+  from `0.3.20-zgx.14` (#275). Before that it refused any scheme but `comet`'s.
 - **Cloud with no project.** A Cloud chat runs in a Scaffold sandbox, which clones
   `Ashler-AI/ashler-platform` whichever project is picked. When that is the only repository Cloud
   can open, "Work in" offers Cloud even with no project: the project row names the repository,
@@ -215,6 +222,73 @@ The owner chose "Release it" and "Replace 0.2", and approved the publish gate.
   and Antigravity configs (each backed up beside it). Production's own list takes it once the
   owner has signed in: a signed-out engine keeps its servers in its local profile, which signing
   in leaves behind.
+
+### Scaffold from production Crew (2026-12-05)
+
+*The owner asked whether Scaffold works with production's zgx app. Platform's side was checked
+by the Platform chat f6a67f32.*
+
+- **It works.** Signed in, the app offers Cloud, in region `harness`. "Work in" hid Cloud only
+  because Cloud then needed a project ("Cloud with no project", #274). The checks ran the
+  composer's own calls over the engine's IPC, with the owner's approval.
+  - **Codex.** Chat `42c96622`, sandbox `rcs_3f38e4bafbd8…`: its host attached 7.9 s after the
+    create, and the agent answered in 17.7 s. Platform read a clean launch. Then the sandbox was
+    stopped and the chat archived.
+  - **Claude.** Chat `851d3b3c`, sandbox `rcs_30008d1a…`: `failed` at launch. Neither of
+    production's shared Claude accounts could serve. One needs signing in again, and the other
+    was at its weekly limit until 2026-12-08. So Agent Auth's broker answered
+    `omp_inference_route_exhausted` (429), and the Worker failed the launch without recording
+    why. The chat said only "Its sandbox failed."
+- **Why a launch failed.** Platform #21114 (on staging, not yet production) records a failed
+  start or resume on its session as `lifecycleError`: `action`, `lifecycleEpoch`, `phase`
+  (`setup` or `provider_request`), a snake_case `code`, an optional `statusCode`, a fixed
+  `message` and `occurredAt`. A failed launch leaves the session `failed`. A failed resume leaves
+  it `paused`, and the next lifecycle clears it.
+  - Platform words `message` itself, as one sentence from a fixed set (#21189, merged
+    2026-12-05; #21193 words the case where the account service can't be reached). Raw host text
+    stays in the session's events. For example: "No connected Claude account has claude-opus-5-5
+    usage left".
+  - The engine shows that sentence as is (`crew_scaffold.rs` `lifecycle_failure`) and maps no
+    codes. The code only decides what the chat suggests next. When the accounts are spent, a new
+    chat on the same model would fail too, so it says "Start a new chat once a usage limit
+    resets, or with another model." (#276).
+  - A paused session's failed resume isn't shown yet.
+- **Turns weren't reported.** A harness sandbox didn't tell Scaffold when Crew's agent was
+  working: the harness `supervisorEnv` had no activity token. So Scaffold's idle timer could pause
+  a session mid-turn.
+  - Platform #21128 reports Crew's activity from harness sessions, and #21147 refuses a harness
+    pause while a Crew turn runs (409 `agent_turn_running`). Both are verified on staging;
+    production waits for the owner's go.
+  - The desktop needs no change. Its Cloud UI never pauses a sandbox, and the engine settles a
+    refused pause as rejected (`ScaffoldError::is_rejection`), so the idle timer decides later.
+- **`zeron mcp`.** Run by hand, as an MCP client's config runs it, production's `zeron mcp`
+  before #274 dialed Zeron's port 27654, not its own 27962, and ignored `--ipc-port`. Set
+  `ZERON_IPC_PORT` and `ZERON_DATA_DIR` for an older build. Its own agents were unaffected: the
+  engine passes them its port.
+- **Links.** Production's engine resolved both `crew://` shapes of the Codex check's link to its
+  chat (`ResolveCrewSessionLink`, read-only for a known chat).
+
+### Second release (2026-12-05)
+
+The owner chose "Release on these checks", which approved the publish gate.
+
+- **Build.** `crew-zgx-production-20261205-1` on `main` `452fbfcca` (#274, "Cloud with no
+  project"). Canary `crew-zgx-canary-20261205-1` (run 47487312927) shipped it first, and the
+  relaunched canary started cleanly. Staging offers Cloud with exactly one repository, which is
+  the case where #274 offers Cloud with no project. Run 47527214148 built, signed and notarized
+  `Crew.app` (`CrewSourceCommit` 452fbfcca).
+- **Publish.** `0.3.20-zgx.20261205.1` (sha256 `a73db703…`) went to
+  `crew-zgx-production-releases` at 14:31Z, replacing `0.3.20-zgx.20261204.1` in production's
+  manifest, after `comet-production`'s gate was approved on the owner's instruction.
+- **The owner's Mac.** No chat was running. The app was quit and reopened twice: the first launch
+  staged the update within 6 s, and the second quit installed it. The engine moved to the new
+  bundle on its own, as an idle engine does.
+- **Links.** The Codex check's `crew://scaffold/ashler-production/ashler-production/<session>/<sandbox>`
+  link was opened in the background. It took the app straight to the archived chat and its
+  transcript, and the stopped sandbox stayed stopped. Production Scaffold sends no such links
+  until Platform #21101.
+- **Not in it.** #276 (what a chat whose shared accounts are spent suggests next) merged after
+  `452fbfcca`. It reaches production's app with the next release, after a canary ships it.
 
 ## Retiring Crew 0.2
 
