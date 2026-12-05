@@ -173,6 +173,17 @@ function M.bind(c: Choices)
 		end
 		return found
 	end
+	-- Crew: the repository Cloud clones for a chat with no project, when it can
+	-- open that one alone (a Crew deployment's: crates/engine/src/crew_cloud.rs
+	-- `ListGithubRepos`). Its sandbox clones it whichever project is picked, so
+	-- a chat there needs none.
+	local function cloud_only_repo(): cloud.Repo?
+		if not cloud.on() then
+			return nil
+		end
+		local repos = cloud.now:get().repos or {}
+		return if #repos == 1 then repos[1] else nil
+	end
 	local function on_cloud(): boolean
 		return c.device:get() == M.CLOUD
 	end
@@ -187,12 +198,13 @@ function M.bind(c: Choices)
 		return out
 	end
 	-- Cloud is offered while it can open any project, whichever is chosen
-	-- (picking it brings one it can open).
+	-- (picking it brings one it can open), or while it can open one
+	-- repository alone (Crew's), with or without a project for it.
 	local function cloud_offered(): boolean
 		if not cloud.on() then
 			return false
 		end
-		return #on_device(M.CLOUD) > 0
+		return #on_device(M.CLOUD) > 0 or cloud_only_repo() ~= nil
 	end
 
 	-- The devices offered: yours, this one first; one out of reach dimmed,
@@ -260,6 +272,13 @@ function M.bind(c: Choices)
 			end
 			local l = route.look(p.id) or { hue = route.hue(p.id) }
 			table.insert(out, { value = p.id, label = p.name, hue = l.hue, src = l.src, emoji = l.emoji, project = p.id, plain = not p.git or nil })
+		end
+		-- Crew: on Cloud with no project it can open, the repository it clones
+		-- stands in no project's place, named.
+		local only = if c.device:get() == M.CLOUD and #out == 0 then cloud_only_repo() else nil
+		if only then
+			local short = string.match(only.name, "[^/]+$") or only.name
+			table.insert(out, { value = M.NO_PROJECT, label = short, description = only.name })
 		end
 		if chosen and chosen ~= M.NO_PROJECT then
 			local found = false
@@ -445,9 +464,10 @@ function M.bind(c: Choices)
 			end
 		end
 		local p = project_row(id)
-		-- On Cloud: GitHub's branches of the repository, the default first.
-		local repo = if on_cloud() then cloud_repo(p) else nil
-		if p and repo then
+		-- On Cloud: GitHub's branches of the repository, the default first
+		-- (with no project, Crew's one repository's).
+		local repo = if not on_cloud() then nil elseif p then cloud_repo(p) else cloud_only_repo()
+		if repo then
 			local key = `cloud|{repo.name}`
 			local was = refs:peek()
 			if was.key == key and (was.state == "ready" or was.state == "error" or (was.state == "loading" and asked == key)) then
@@ -574,7 +594,7 @@ function M.bind(c: Choices)
 				return ui.t("chat.where.blocked.project_gone"):get()
 			end
 		end
-		if on_cloud() and (id == nil or id == M.NO_PROJECT) then
+		if on_cloud() and (id == nil or id == M.NO_PROJECT) and not cloud_only_repo() then
 			return ui.t("chat.where.blocked.cloud_needs_project"):get()
 		end
 		return nil
@@ -583,6 +603,11 @@ function M.bind(c: Choices)
 	local function plan(): Plan
 		local p = project_row(c.project:peek())
 		if not p then
+			-- Crew: on Cloud with no project, made there all the same; its
+			-- machine clones the one repository Cloud can open.
+			if c.device:peek() == M.CLOUD and cloud_only_repo() then
+				return { project = nil, device = nil, branch = c.branch:peek(), cwd = nil, worktree = false, cloud = true }
+			end
 			return { project = nil, device = c.device:peek(), branch = nil, cwd = nil, worktree = false }
 		end
 		local name = c.branch:peek()

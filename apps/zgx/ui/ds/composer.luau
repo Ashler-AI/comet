@@ -954,9 +954,10 @@ local function place_line(p: Place): { Child }
 		end)
 	end
 	-- What leads: where it runs (a worktree's glyph, Cloud's, or a folder:
-	-- a local checkout's, or no project's).
+	-- a local checkout's, or no project's; Cloud's for no project named in
+	-- a row of its own).
 	local function lead(): string
-		return if p.in_project() then p.glyph() or "folder" else "folder"
+		return if p.in_project() or has_project() then p.glyph() or "folder" else "folder"
 	end
 	return {
 		ui.text {
@@ -2558,9 +2559,11 @@ return ui.component(function(props: Props): Node
 				return project == nil or project:get() ~= NO_PROJECT
 			end
 			-- The project chosen, as the projects list it (nil: none, or
-			-- none named: a caller with no projects).
+			-- none named: a caller with no projects). No project is named
+			-- only by a row of its own in the list (Crew: Cloud's one
+			-- repository, which a chat there with no project clones).
 			local function chosen_project(): Project?
-				if not project or not props.projects or not in_project() then
+				if not project or not props.projects then
 					return nil
 				end
 				local v = project:get()

@@ -177,9 +177,21 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
   Open the app from Finder or the Dock. `open` in a shell hands the app that shell's environment,
   and an agent's shell has another Crew's `HOME` and data dir, which the app refuses: it starts
   no engine.
-- **Links.** Production Scaffold's "Continue in Crew" links are `comet://scaffold/…`
-  (`SCAFFOLD_CREW_LINK_SCHEME`). Only Crew 0.2 opens them: the zgx app routes no `scaffold/` links
-  yet (upgrade plan, E). So Crew 0.2 stays installed, as `/Applications/Crew 0.2.app`.
+- **Links.** The zgx app opens a Scaffold session's link in its own scheme:
+  `crew://scaffold/<project>/<deployment>/<session>/<sandbox>`, or a Crew session's
+  `crew://session/<project>/<session uuid>`. The engine finds the session's chat
+  (`ResolveCrewSessionLink`), and the app opens it (`apps/zgx/src/links.rs`). Production
+  Scaffold's "Continue in Crew" links are still `comet://scaffold/…` (`SCAFFOLD_CREW_LINK_SCHEME`),
+  and only Crew 0.2 opens those. So Crew 0.2 stays installed, as `/Applications/Crew 0.2.app`,
+  until Platform links sessions on the zgx Edge in the zgx app's scheme. Platform has prepared
+  that change as `SCAFFOLD_CREW_ZGX_LINK_SCHEME`, unmerged. It waits for this app in production
+  and the owner's approval.
+- **Cloud with no project.** A Cloud chat runs in a Scaffold sandbox, which clones
+  `Ashler-AI/ashler-platform` whichever project is picked. When that is the only repository Cloud
+  can open, "Work in" offers Cloud even with no project: the project row names the repository,
+  and the chat is made with none. A new user needs no setup. Before this, Cloud showed only beside
+  a project whose GitHub repository Cloud can open. The owner's Mac got `~/ashler-platform` as a
+  project on 2026-12-05.
 - **Cache header.** Production's manifest is served uncached once `crew-zgx-edge-production` is
   redeployed from a commit with `src/crew/release-feed.ts`'s production name. Until then it is
   marked `private, immutable`, which the updater's client ignores.

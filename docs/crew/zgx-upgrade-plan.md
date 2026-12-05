@@ -293,7 +293,7 @@ Missing or partial in the zgx app (✔ = present already):
 | Devices: add devbox, wake Boat/Namespace hosts, wake-on-send, Boat lease | Missing | Rename/remove ✔ |
 | Session handoff to Scaffold; PR "Hand off to an agent" | Missing | |
 | Shared annotations and Settings → Annotations | Missing | Browser element annotations ✔ |
-| Deep links: `comet(-staging)://session/…`, `scaffold/…`, "Open in Crew" from crew-web | Missing | `open/chat` ✔ |
+| Deep links: `comet(-staging)://session/…`, `scaffold/…`, "Open in Crew" from crew-web | Partial | `open/chat` ✔. A session's `scaffold/…` and `session/…` links in the app's own scheme ✔ (2026-12-05). Scaffold makes them once Platform's `SCAFFOLD_CREW_ZGX_LINK_SCHEME` is set. `comet(-staging)://` stays Crew 0.2's. |
 | Local → synced import prompt, backups | Missing | |
 | Crew directory, sandbox recovery and original-epoch history | Missing | |
 | Realtime voice mode | Missing | Low impact: off for managed runs in Crew too |
