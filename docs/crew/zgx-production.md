@@ -288,7 +288,29 @@ The owner chose "Release on these checks", which approved the publish gate.
   transcript, and the stopped sandbox stayed stopped. Production Scaffold sends no such links
   until Platform #21101.
 - **Not in it.** #276 (what a chat whose shared accounts are spent suggests next) merged after
-  `452fbfcca`. It reaches production's app with the next release, after a canary ships it.
+  `452fbfcca`. The third release carries it.
+
+### Third release (2026-12-05)
+
+The owner chose "Release it": #276, without relaunching the canary.
+
+- **Build.** `crew-zgx-production-20261205-2` on `main` `1939eed99` (#276 and #277's docs). Canary
+  `crew-zgx-canary-20261205-2` (run 47531638782) shipped it first. #276 changes only the engine,
+  and the canary's engine still ran 2026-12-02's build: it restarts only once no chat is running.
+  So relaunching the canary app wouldn't have exercised it. Run 47543621872 built, signed and
+  notarized `Crew.app` (`CrewSourceCommit` 1939eed99).
+- **Publish.** `0.3.20-zgx.20261205.2` (sha256 `2e3c1a23…`) went to
+  `crew-zgx-production-releases` at 17:13Z, after `comet-production`'s gate was approved on the
+  owner's instruction.
+- **The owner's Mac.** No chat was running. Two relaunches again: the first staged the update
+  within 7 s, and the second installed it. The engine moved to the new bundle within seconds,
+  still signed in to `ashler-production`.
+- **What it changes.** A failed Cloud chat's words now end with the way on (#276). Production
+  shows Platform's reason only once production Scaffold has #21114 and #21189. Until then, a
+  failed launch reads "Its sandbox failed. Start a new chat to try again."
+- **Platform's side.** The owner approved Platform's production rollout the same day: zgx.14 on
+  the `harness` pool first, then one Workers deploy of #21114, #21189, #21193 and #21101. The
+  Platform chat f6a67f32 runs it.
 
 ## Retiring Crew 0.2
 
