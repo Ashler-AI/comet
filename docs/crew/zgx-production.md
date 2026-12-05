@@ -147,9 +147,28 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
     `0.3.20-zgx.20261204.1`.
 - **2026-12-05: `0.3.20-zgx.14`**, main `e54137bba`. It adds #275: crew-web offers a session
   link in any Crew app's scheme (`crew://` from Platform #21101, above all), not only `comet`'s.
-  Tag `crew-zgx-linux-0.3.20-zgx.14` (run 47527772732) built the archive. It is in the staging
-  bucket (sha256 `35443d09…`), and Platform's staging candidate (run 47529564349) pins it.
-  Production's bucket and pin wait for the owner's go.
+  The owner approved production in the Platform chat f6a67f32, which ran it.
+  - **Archive.** Tag `crew-zgx-linux-0.3.20-zgx.14` (run 47527772732) built it (sha256
+    `35443d09585c1d2e4b910e7c5b76bbdad95c16e2ab1f7a577b7e31144bebc0ab`). It went to the staging
+    bucket, then unchanged to the production bucket, with a byte-identical manifest.
+  - **Staging.** Platform's candidate (run 47529564349) had both harness pods on it by 15:11Z. A
+    fresh session was ready in 7 s on zgx.14. It answered a turn, then paused, resumed and stopped.
+  - **Production pool.** Image `scaffold-session@sha256:478dc52a…` (Scaffold Sandbox Images run
+    47541572631, master `f157a6a2`) also carries #21128 and #21147.
+    - Values PR #21229 rolled both pods from 16:50 to 17:30:23Z, with no restarts.
+    - The owner's test session `rcs_ad467a83…` was ready in 10.4 s on zgx.14.
+  - **Production Workers.** Since 17:33Z, run 47548330487 (master `f5d3db85`, no D1 migrations)
+    has run #21114, #21189, #21193 and #21101.
+    - Versions: control plane `7a1ef8e0`, then `38702b30`; Agent Auth `89435827`; Agent Auth v2
+      `e49ccc2c`.
+    - Rollback versions: `3c1aa382`/`293fdde8`, `8a96e9b3` and `4131703a`.
+    - `SCAFFOLD_CREW_ZGX_LINK_SCHEME` is `crew`.
+    - The test session then paused in 13 s, resumed in 5 s (still zgx.14) and stopped in 1.5 s.
+  - **Not checked in production.** The failure wording was checked on staging only: no production
+    failure was approved. No "Open in Crew" link was opened from a browser either: the pages sit
+    behind IAP, and the owner chose to skip that check. Production's app opened the same link
+    shape for the Codex check's session ("Second release"), and Platform's tests cover the page
+    that builds it.
 
 ## The desktop app
 
@@ -185,14 +204,17 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
 - **Links.** The zgx app opens a Scaffold session's link in its own scheme:
   `crew://scaffold/<project>/<deployment>/<session>/<sandbox>`, or a Crew session's
   `crew://session/<project>/<session uuid>`. The engine finds the session's chat
-  (`ResolveCrewSessionLink`), and the app opens it (`apps/zgx/src/links.rs`). Production
-  Scaffold's "Continue in Crew" links are still `comet://scaffold/…` (`SCAFFOLD_CREW_LINK_SCHEME`),
-  and only Crew 0.2 opens those. So Crew 0.2 stays installed, as `/Applications/Crew 0.2.app`,
-  until Platform links sessions on the zgx Edge in the zgx app's scheme. Platform #21101 does
-  that: a session whose Edge is `SCAFFOLD_CREW_ZGX_EDGE_URL` gets `SCAFFOLD_CREW_ZGX_LINK_SCHEME`
-  on every surface, including crew-web's `api/native-open`, and with the var unset every link is
-  as before. It is held for the owner's approval. A harness sandbox's crew-web offers those links
-  from `0.3.20-zgx.14` (#275). Before that it refused any scheme but `comet`'s.
+  (`ResolveCrewSessionLink`), and the app opens it (`apps/zgx/src/links.rs`). Platform #21101,
+  in production since 2026-12-05, links each session in the scheme of its Edge's Crew. A session
+  on `SCAFFOLD_CREW_ZGX_EDGE_URL` (the `harness` pool) gets `SCAFFOLD_CREW_ZGX_LINK_SCHEME`,
+  `crew`, on every surface, including crew-web's `api/native-open`. Every other session keeps
+  `comet://scaffold/…` (`SCAFFOLD_CREW_LINK_SCHEME`), which only Crew 0.2 opens. So Crew 0.2 stays
+  installed, as `/Applications/Crew 0.2.app`, while E2B sessions remain. A harness sandbox's
+  crew-web offers `crew://` links from `0.3.20-zgx.14` (#275). Before that it refused any scheme
+  but `comet`'s.
+  - The session list builds the link from the session's `cometRuntimeProfile`:
+    `crew://scaffold/<project>/<deployment>/<profile.sessionId>/<sandbox>`. The engine accepts it
+    when `profile.sessionId` is a lowercase UUID (`is_cloud_session_id`), as a Crew chat's id is.
 - **Cloud with no project.** A Cloud chat runs in a Scaffold sandbox, which clones
   `Ashler-AI/ashler-platform` whichever project is picked. When that is the only repository Cloud
   can open, "Work in" offers Cloud even with no project: the project row names the repository,
@@ -239,7 +261,7 @@ by the Platform chat f6a67f32.*
     was at its weekly limit until 2026-12-08. So Agent Auth's broker answered
     `omp_inference_route_exhausted` (429), and the Worker failed the launch without recording
     why. The chat said only "Its sandbox failed."
-- **Why a launch failed.** Platform #21114 (on staging, not yet production) records a failed
+- **Why a launch failed.** Platform #21114 (in production since 2026-12-05 17:33Z) records a failed
   start or resume on its session as `lifecycleError`: `action`, `lifecycleEpoch`, `phase`
   (`setup` or `provider_request`), a snake_case `code`, an optional `statusCode`, a fixed
   `message` and `occurredAt`. A failed launch leaves the session `failed`. A failed resume leaves
@@ -257,8 +279,8 @@ by the Platform chat f6a67f32.*
   working: the harness `supervisorEnv` had no activity token. So Scaffold's idle timer could pause
   a session mid-turn.
   - Platform #21128 reports Crew's activity from harness sessions, and #21147 refuses a harness
-    pause while a Crew turn runs (409 `agent_turn_running`). Both are verified on staging;
-    production waits for the owner's go.
+    pause while a Crew turn runs (409 `agent_turn_running`). Both were verified on staging, and
+    reached production with the harness pool's zgx.14 image (#21229, 17:30Z).
   - The desktop needs no change. Its Cloud UI never pauses a sandbox, and the engine settles a
     refused pause as rejected (`ScaffoldError::is_rejection`), so the idle timer decides later.
 - **`zeron mcp`.** Run by hand, as an MCP client's config runs it, production's `zeron mcp`
@@ -305,12 +327,12 @@ The owner chose "Release it": #276, without relaunching the canary.
 - **The owner's Mac.** No chat was running. Two relaunches again: the first staged the update
   within 7 s, and the second installed it. The engine moved to the new bundle within seconds,
   still signed in to `ashler-production`.
-- **What it changes.** A failed Cloud chat's words now end with the way on (#276). Production
-  shows Platform's reason only once production Scaffold has #21114 and #21189. Until then, a
-  failed launch reads "Its sandbox failed. Start a new chat to try again."
+- **What it changes.** A failed Cloud chat's words now end with the way on (#276), after
+  Platform's reason. Production Scaffold records that reason since 17:33Z (#21114, #21189).
+  Before then, a failed launch read "Its sandbox failed. Start a new chat to try again."
 - **Platform's side.** The owner approved Platform's production rollout the same day: zgx.14 on
-  the `harness` pool first, then one Workers deploy of #21114, #21189, #21193 and #21101. The
-  Platform chat f6a67f32 runs it.
+  the `harness` pool, then one Workers deploy of #21114, #21189, #21193 and #21101. It was done
+  by 17:33Z ("Crew updates since", `0.3.20-zgx.14`).
 
 ## Retiring Crew 0.2
 
