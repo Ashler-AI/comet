@@ -99,7 +99,7 @@ pub(crate) fn host_capabilities() -> Vec<String> {
 }
 
 pub(crate) use zeron_proto::crew::{
-    AgentProvider, AgentRoute, CollaborationScope,
+    AgentProvider, AgentRoute, AgentRoutingMode, CollaborationScope,
     ScaffoldControlGrant as ControlGrant, ScaffoldDatabaseEnvironment as DatabaseEnvironment,
     ScaffoldLifecycle as Lifecycle, UnknownFields,
 };
@@ -578,21 +578,73 @@ pub(crate) struct Sandbox {
     lifecycle_error: Option<Value>,
 }
 
-/// Why a failed sandbox's last start or resume failed, in a sentence: its
-/// action and Platform's own message, bounded. None without a message.
-fn lifecycle_failure(error: Option<&Value>) -> Option<String> {
+/// Why a failed sandbox's last start or resume failed, in a sentence. Platform
+/// records a fixed message ("Sandbox launch setup failed") and a code naming
+/// the step that failed: the code a person can act on (the route's shared
+/// accounts are spent) reads in Crew's words, any other follows the message
+/// with its status. Bounded; None with neither a message nor a code.
+fn lifecycle_failure(error: Option<&Value>, route: Option<&AgentRoute>) -> Option<String> {
     const MAX_CHARS: usize = 300;
-    let message = error?.get("message")?.as_str()?.trim().trim_end_matches('.').trim_end();
-    if message.is_empty() {
-        return None;
-    }
-    let action = match error?.get("action").and_then(Value::as_str) {
+    let error = error?;
+    let action = match error.get("action").and_then(Value::as_str) {
         Some("resume") => "resume",
         _ => "start",
     };
-    let words: String = message.chars().take(MAX_CHARS).collect();
-    let end = if message.chars().nth(MAX_CHARS).is_some() { "…" } else { "." };
-    Some(format!("The sandbox didn't {action}: {words}{end}"))
+    let code = error.get("code").and_then(Value::as_str).filter(|code| failure_code(code));
+    if let (Some("omp_inference_route_exhausted"), Some(route)) = (code, route) {
+        return Some(format!("The sandbox didn't {action}: {}.", spent_accounts(route)));
+    }
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(|message| message.trim().trim_end_matches('.').trim_end())
+        .filter(|message| !message.is_empty());
+    let status = error.get("statusCode").and_then(Value::as_u64).filter(|status| (100..600).contains(status));
+    let (mut words, code) = match (message, code) {
+        (Some(message), code) if message.chars().nth(MAX_CHARS).is_some() => {
+            (format!("{}…", message.chars().take(MAX_CHARS).collect::<String>()), code)
+        }
+        (Some(message), code) => (message.to_owned(), code),
+        (None, Some(code)) => (code.replace('_', " "), None),
+        (None, None) => return None,
+    };
+    let detail: Vec<String> = code.map(str::to_owned).into_iter().chain(status.map(|status| status.to_string())).collect();
+    if !detail.is_empty() {
+        words = format!("{words} ({})", detail.join(", "));
+    }
+    if !words.ends_with('…') {
+        words.push('.');
+    }
+    Some(format!("The sandbox didn't {action}: {words}"))
+}
+
+/// A code as Platform writes one (`sandboxFailureCode`: snake_case, at most
+/// 128 bytes), so nothing else it might hold is ever shown.
+fn failure_code(code: &str) -> bool {
+    code.len() <= 128
+        && code.starts_with(|first: char| first.is_ascii_lowercase())
+        && code.contains('_')
+        && !code.contains("__")
+        && !code.ends_with('_')
+        && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// `omp_inference_route_exhausted` for `route`: Agent Auth's broker found every
+/// signed-in shared account of its provider at a usage limit for its model
+/// (others can't serve until signed in again), or its pinned account at one.
+fn spent_accounts(route: &AgentRoute) -> String {
+    let provider = match route.provider {
+        AgentProvider::Anthropic => "Claude",
+        AgentProvider::OpenAi => "ChatGPT",
+        AgentProvider::Antigravity => "Antigravity",
+    };
+    let model: String = route.model.trim().chars().take(80).collect();
+    match route.routing_mode {
+        AgentRoutingMode::Pinned => format!("the shared {provider} account this chat uses is at its usage limit for {model}"),
+        AgentRoutingMode::Automatic => {
+            format!("each shared {provider} account is at its usage limit for {model} or needs signing in again")
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -654,7 +706,7 @@ impl Sandbox {
             route.validate().map_err(|why| ScaffoldError::InvalidResponse(why.into()))?;
         }
         let failure = if self.status == Lifecycle::Failed {
-            lifecycle_failure(self.lifecycle_error.as_ref())
+            lifecycle_failure(self.lifecycle_error.as_ref(), self.agent_route.as_ref())
         } else {
             None
         };
