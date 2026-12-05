@@ -1564,11 +1564,18 @@ impl Sessions {
     /// `cloud`). `{ id, cwd }`, the folder on that machine its runs go in;
     /// or why not, in the engine's words (Cloud can't reach the repository,
     /// out of credits), or an outcome word.
+    ///
+    /// Crew: a chat with no project is made too. Its sandbox clones the
+    /// deployment's repository, whatever project is named
+    /// (crates/engine/src/crew_cloud.rs `chat_host`); screens/chat/where
+    /// plans one when that repository is the only one Cloud can open.
     async fn create_on_cloud(&self, args: Value) -> Result<Value, String> {
         let field = |key: &str| args.field(key).map(text).filter(|s| !s.is_empty());
-        let project = field("project").ok_or("Cloud sessions run in a project.")?;
         let id = field("id").filter(|id| plain_id(id)).unwrap_or_else(new_id);
-        let mut params = json!({ "op": "createChat", "chatId": id, "spaceId": project, "cloud": true });
+        let mut params = json!({ "op": "createChat", "chatId": id, "cloud": true });
+        if let Some(project) = field("project") {
+            params["spaceId"] = Json::from(project);
+        }
         if let Some(branch) = field("branch") {
             params["branch"] = Json::from(branch);
         }

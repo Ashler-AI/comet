@@ -115,9 +115,33 @@ pub fn run_mcp() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    runtime.block_on(zeron_mcp::run(mcp_config()))
+}
+
+/// The engine `zeron mcp` relays to. Crew: the one every command of this
+/// build dials (`--ipc-port` and `--data-dir`, then ZERON_IPC_PORT and
+/// ZERON_DATA_DIR, then this flavour's own: crates/cli/src/crew_args.rs),
+/// never the MCP library's default port, Zeron's 27654. (An agent's bridge
+/// gets the engine's port in ZERON_IPC_PORT; one run by hand, as an MCP
+/// client's config runs it, dialled 27654 and ignored `--ipc-port`.)
+fn mcp_config() -> zeron_mcp::McpConfig {
     let mut config = zeron_mcp::McpConfig::from_env();
+    config.ipc_port = zeron_cli::ipc_port_from_env();
     // The engine's IPC bearer lives in its data dir (the injected
     // ZERON_IPC_TOKEN_FILE wins when present).
-    config.data_dir.get_or_insert_with(paths::data_dir);
-    runtime.block_on(zeron_mcp::run(config))
+    config.data_dir = Some(paths::data_dir());
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    /// Crew: `zeron mcp` dials this build's engine, as every other command
+    /// does, not the MCP library's default (Zeron's port 27654).
+    #[test]
+    fn mcp_dials_the_engine_every_command_does() {
+        let config = super::mcp_config();
+        assert_eq!(config.ipc_port, zeron_cli::ipc_port_from_env());
+        assert_eq!(config.data_dir, Some(zeron_cli::paths::data_dir()));
+        assert_ne!(zeron_cli::DEFAULT_IPC_PORT, 27654);
+    }
 }

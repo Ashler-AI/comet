@@ -8,6 +8,14 @@
 //!                                   a chat's link, opened only in the
 //!                                   workspace it came from
 //!
+//! Crew: also a Scaffold session's link, Scaffold's "Continue in Crew"
+//! (`<scheme>://scaffold/<project>/<deployment>/<session>/<sandbox>`), or a
+//! Crew session's (`<scheme>://session/<project>/<session uuid>`, an optional
+//! `?deploymentId=`). The engine finds the session's
+//! chat, publishing it if this device hasn't seen it yet, and checks that it
+//! belongs to this sign-in (`ResolveCrewSessionLink`,
+//! crates/engine/src/crew_controller.rs).
+//!
 //! What to open goes to the scripts as shared `app.link`,
 //! `{ seq, chat?, settings? }` (`seq` moving with each), which the shell's
 //! route follows (ui/screens/shell/route.luau). The beta registers for them
@@ -51,9 +59,30 @@ pub fn install(host: &ScriptHost) {
     WINDOWS.with(|w| w.borrow_mut().push(host.shared("app.link", last)));
 }
 
+/// Crew: whether `url` is a Scaffold session's link in this build's scheme.
+fn is_session_link(url: &str) -> bool {
+    let scheme = zeron_notify::scheme();
+    zeron_proto::crew::ScaffoldSessionLink::parse_deep_link(url, scheme).is_some()
+        || zeron_proto::crew::CrewSessionLink::parse_deep_link(url, scheme).is_some()
+}
+
 /// Open `url`: a banner's target at once; a chat's link once the engine says
-/// which workspace is open, and only if it's the link's.
+/// which workspace is open, and only if it's the link's; a Scaffold session's
+/// once the engine has found its chat.
 pub fn open(url: &str) {
+    if is_session_link(url) {
+        let url = url.to_owned();
+        crate::engine::get().spawn(async move {
+            match crate::engine::get().call("ResolveCrewSessionLink", serde_json::json!({ "url": url })).await {
+                Ok(found) => match found["chatId"].as_str().filter(|chat| !chat.is_empty()) {
+                    Some(chat) => tell(Target::Chat(chat.to_owned())),
+                    None => eprintln!("zeron-zgx: links: the engine named no chat for this session's link"),
+                },
+                Err(error) => eprintln!("zeron-zgx: links: this session's link didn't open: {error}"),
+            }
+        });
+        return;
+    }
     let Some((target, workspace)) = parse(url) else {
         eprintln!("zeron-zgx: links: not a Zeron link: {url}");
         return;
@@ -162,5 +191,26 @@ mod tests {
         assert_eq!(parse(&link), Some((Target::Chat("c 1".into()), Some("abc".into()))));
         assert_eq!(parse("https://example.com"), None);
         assert_eq!(parse("zeron://open/chat/id"), None);
+    }
+
+    /// Scaffold's "Continue in Crew" links, in this build's scheme alone, go
+    /// to the engine; none of them is a chat's or a banner's link.
+    #[test]
+    fn scaffold_session_links_are_this_build_s_alone() {
+        let scheme = zeron_notify::scheme();
+        let sandbox = format!("{scheme}://scaffold/ashler-production/ashler-production/rcs_0123456789abcdef01234567/rcs_0123456789abcdef01234567");
+        // (A Crew session's link names it by its UUID, not Scaffold's id.)
+        let session = format!(
+            "{scheme}://session/ashler-production/851d3b3c-0746-4d72-ae62-d39de37380db?deploymentId=ashler-production"
+        );
+        for link in [&sandbox, &session] {
+            assert!(is_session_link(link), "{link}");
+            assert_eq!(parse(link), None, "{link}");
+        }
+        let elsewhere = if scheme == "comet" { "crew" } else { "comet" };
+        assert!(!is_session_link(&sandbox.replacen(scheme, elsewhere, 1)));
+        assert!(!is_session_link(&format!("{scheme}://scaffold/project/deployment/session")));
+        assert!(!is_session_link(&format!("{scheme}://session/ashler-production/rcs_0123456789abcdef01234567")));
+        assert!(!is_session_link(&zeron_notify::link("chat-1")));
     }
 }
