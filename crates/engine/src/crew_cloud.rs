@@ -1037,11 +1037,11 @@ fn cloud_state(lifecycle: Lifecycle) -> CloudState {
 }
 
 /// A failed sandbox, as its chat says it (Cloud's alert: "Machine failed"):
-/// why, when Platform recorded it (one before its failure codes records
-/// nothing for a launch refused before its runtime ran), and the way on, as
-/// Crew can't restart one yet.
+/// why and the way on, when Platform recorded why (`lifecycle_failure`;
+/// before #21114 it recorded nothing for a launch refused before its runtime
+/// ran); otherwise only that it failed, and the way on.
 fn failed_words(failure: Option<&str>) -> String {
-    format!("{} Start a new chat to try again.", failure.unwrap_or("Its sandbox failed."))
+    failure.map_or_else(|| format!("Its sandbox failed. {}", scaffold::START_ANEW), str::to_owned)
 }
 
 /// A refusal in a sentence: Platform's own words when it gave some (its
