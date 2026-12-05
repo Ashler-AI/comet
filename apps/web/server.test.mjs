@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, Viewport, loadConfig, browserEntry } from './server.mjs';
 import { CrewRpc, applyTranscriptFrame } from './rpc.mjs';
+import { isSessionLink } from './public/transcript.js';
 
 const profile = {
   projectId: 'ashler-staging', deploymentId: 'ashler-staging', sessionId: 'session-a',
@@ -123,7 +124,9 @@ test('real health requires authority and all native snapshots; private native op
 test('native opening targets the Crew app signed in to the session project', async t => {
   for (const [project, protocol] of [['ashler-production', 'comet:'], ['ashler-staging', 'comet-staging:']]) {
     const f = await fixture(t, true, { ...profile, projectId: project, deploymentId: project });
-    const native = new URL((await (await f.get('/api/native-open')).json()).url);
+    const { url } = await (await f.get('/api/native-open')).json();
+    assert.ok(isSessionLink(url), `the page offers ${url}`);
+    const native = new URL(url);
     assert.equal(native.protocol, protocol);
     assert.equal(native.pathname, `/${project}/${project}/session-a/sandbox-a`);
   }

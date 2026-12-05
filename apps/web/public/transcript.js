@@ -6,6 +6,7 @@
 // - which parts of an assistant message fold into one group: crates/ui `rows_for_entry`;
 // - when a user message folds behind "Show more": crates/ui `USER_COLLAPSED_LINES` and
 //   `USER_COLLAPSE_CHARS`.
+// Also the session links "Open in Crew" may open, by Scaffold's rule (`isSessionLink`).
 // Pure (no DOM), so `transcript.test.mjs` checks it against the desktop's cases.
 
 export const USER_COLLAPSED_LINES = 5;
@@ -154,4 +155,18 @@ function isAgentItem(item) {
 export function userFolds(text) {
   const value = String(text ?? '');
   return value.split('\n').length > USER_COLLAPSED_LINES || [...value].length > USER_COLLAPSE_CHARS;
+}
+
+// The session link "Open in Crew" may open: `<scheme>://scaffold/<project>/<deployment>/<session>/
+// <sandbox>`, the scheme a Crew desktop app's (`crew` or `comet`, or a channel of either:
+// `crew-zgx-canary`, `comet-staging`, `crew-upstream-canary`). Scaffold's Worker answers
+// `api/native-open` for harness sessions itself, in the scheme of the app its Edge serves, by this
+// same rule, so the page takes any link the Worker may send. Here rather than in app.js, so it is
+// tested without a DOM, from a module both of the page's servers already serve (server.mjs and
+// Scaffold's paused view): a new file would be one they don't.
+const SESSION_LINK = /^(?:crew|comet)(?:-[a-z0-9-]+)?:\/\/scaffold\/(?:[A-Za-z0-9._-]{1,256}\/){3}[A-Za-z0-9._-]{1,256}$/;
+
+/** Whether `url` is a Scaffold session's link the page may offer to open in Crew. */
+export function isSessionLink(url) {
+  return typeof url === 'string' && SESSION_LINK.test(url);
 }

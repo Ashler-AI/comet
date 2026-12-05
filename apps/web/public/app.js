@@ -1,4 +1,4 @@
-import { messageRows, toolChipContent, userFolds } from './transcript.js';
+import { isSessionLink, messageRows, toolChipContent, userFolds } from './transcript.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = Object.fromEntries(['session-title', 'connection', 'empty', 'empty-prompt', 'transcript', 'older', 'history-note', 'pending-input', 'activity', 'latest', 'composer', 'message', 'model', 'reasoning', 'attach', 'file-input', 'attachments', 'send', 'stop', 'cwd', 'branch', 'error', 'error-text'].map((id) => [id, $(id)]));
@@ -96,7 +96,7 @@ async function api(path, options = {}) {
   return payload;
 }
 api('native-open').then(({ url }) => {
-  if (typeof url !== 'string' || !/^(?:comet|comet-staging|crew-upstream-canary):\/\/scaffold\/(?:[A-Za-z0-9._-]{1,256}\/){3}[A-Za-z0-9._-]{1,256}$/.test(url)) throw new Error('Crew returned an invalid session link.');
+  if (!isSessionLink(url)) throw new Error('Crew returned an invalid session link.');
   $('native-open').href = url;
   $('native-open').hidden = false;
 }).catch(showError);

@@ -6,9 +6,12 @@
 //    sharing a fold with ordinary tools, a settled group opening by itself;
 // W3 a tool chip names a call differently from the desktop;
 // W4 a user message folds at a different size than the desktop's.
+// W5 the page refuses a session link Scaffold sends in another Crew app's scheme (`crew://`, from
+//    the Worker's own `api/native-open`) and shows "Crew returned an invalid session link." where
+//    "Open in Crew" belongs; or offers a link that isn't a Crew session's.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { messageRows, toolChipContent, toolGroupSummary, userFolds } from './public/transcript.js';
+import { isSessionLink, messageRows, toolChipContent, toolGroupSummary, userFolds } from './public/transcript.js';
 
 const run = (command, isError = false) => ({ kind: 'tool', call: { kind: 'exec', command }, isError });
 const thought = { kind: 'thought' };
@@ -64,4 +67,20 @@ test('a user message folds past five lines or 400 characters (W4)', () => {
   assert.equal(userFolds('x'.repeat(400)), false);
   assert.equal(userFolds('x'.repeat(401)), true);
   assert.equal(userFolds('é'.repeat(400)), false, 'characters, not bytes');
+});
+
+test('the page offers the session link of every Crew app Scaffold may send, and nothing else (W5)', () => {
+  const ids = 'ashler-production/ashler-production/851d3b3c-0746-4d72-ae62-d39de37380db/rcs_3f38e4bafbd8ff367b7ba8b3';
+  // Crew 0.2's apps, then the zgx apps': production's `crew` and the staging canary's.
+  for (const scheme of ['comet', 'comet-staging', 'crew-upstream-canary', 'crew', 'crew-zgx-canary']) {
+    assert.equal(isSessionLink(`${scheme}://scaffold/${ids}`), true, scheme);
+  }
+  for (const url of [
+    `https://scaffold/${ids}`, `javascript://scaffold/${ids}`, `Crew://scaffold/${ids}`, `crewx://scaffold/${ids}`,
+    `crew-://scaffold/${ids}`, 'crew://session/ashler-production/851d3b3c-0746-4d72-ae62-d39de37380db',
+    'crew://scaffold/a/b/c', 'crew://scaffold/a/b/c/d/e', 'crew://scaffold/a/b/c/d?x=1', 'crew://scaffold/a/b/c/d#x',
+    'crew://scaffold/a b/b/c/d', `crew://scaffold/${'a'.repeat(257)}/b/c/d`, undefined, null, 42,
+  ]) {
+    assert.equal(isSessionLink(url), false, String(url));
+  }
 });
