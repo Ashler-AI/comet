@@ -72,6 +72,7 @@ end)
 -- Room over the picker (its trigger moving, as a composer growing over a
 -- chip moves it).
 local above = ui.state("test_picker_above", 0)
+local models = ui.state("test_picker_models", MODELS)
 
 return ui.column {
 	w_full = true,
@@ -95,7 +96,7 @@ return ui.column {
 			{ id = "codex", label = "Codex", mark = "openai" },
 			{ id = "devin", label = "Devin", mark = "devin" },
 		},
-		models = MODELS,
+		models = models,
 		-- A model its catalog doesn't list, by the name its chat gave it.
 		model_label = function(): string?
 			return if (ui.state("test_picker_model", nil :: string?):get() or ""):find("/", 1, true) then "Unlisted" else nil

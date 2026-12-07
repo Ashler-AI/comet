@@ -403,7 +403,10 @@ impl AgentRoute {
         if matches!(harness, HarnessId::Omp) && route.provider == AgentProvider::Antigravity {
             return None;
         }
-        if let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) {
+        if let Some(account) = account
+            .map(str::trim)
+            .filter(|account| !account.is_empty() && !account.eq_ignore_ascii_case("auto"))
+        {
             route.routing_mode = AgentRoutingMode::Pinned;
             route.account_id = Some(account.to_owned());
         }
@@ -796,5 +799,11 @@ mod tests {
         assert_eq!(antigravity_chat.execution_model(), "gemini-pro-orchestrator-neon");
         assert!(AgentRoute::for_chat(&HarnessId::Omp, "google-antigravity/gemini-3-pro", None).is_none());
         assert!(AgentRoute::from_harness_model(&HarnessId::Cursor, "claude-opus-5").is_none());
+
+        for auto in ["auto", " AUTO ", "", "   "] {
+            let route = AgentRoute::for_chat(&HarnessId::Codex, "gpt-6.2-sol", Some(auto)).unwrap();
+            assert_eq!(route.routing_mode, AgentRoutingMode::Automatic, "value {auto:?}");
+            assert_eq!(route.account_id, None, "value {auto:?}");
+        }
     }
 }

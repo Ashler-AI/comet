@@ -1061,3 +1061,83 @@ async fn cloud_antigravity_models_fall_back_and_offer_shared_accounts() {
     cloud.shutdown();
     core.sessions.shutdown().await;
 }
+
+#[tokio::test]
+async fn cloud_chat_host_drops_cross_provider_account_pin() {
+    let (platform_origin, requests) = serve(platform((202, sandbox("starting")), "starting")).await;
+    let (auth_origin, _) = serve(|request, _| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET /api/agent-accounts ") {
+            (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "id": "acct-claude-1",
+                            "provider": "anthropic",
+                            "providerAccountId": "claude-sub-1",
+                            "email": "claude@test",
+                            "status": "connected"
+                        },
+                        {
+                            "id": "acct-openai-1",
+                            "provider": "openai",
+                            "providerAccountId": "openai-sub-1",
+                            "email": "openai@test",
+                            "status": "connected"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (404, r#"{"error":"not_found"}"#.into())
+        }
+    })
+    .await;
+
+    let Fixture { cloud, .. } = fixture(&platform_origin, Some("harness-zgx"));
+    let bearer: Arc<dyn TokenSource> = Arc::new(StaticToken("sc_rc_owner".into()));
+    let crew = Arc::new(crate::crew_inference::CrewInference::start(&auth_origin, bearer.clone()).unwrap());
+    cloud.set_crew_inference(crew.clone());
+
+    // Codex chat carrying an Anthropic crewAccountId falls back to automatic routing.
+    let stale_codex: ChatConfig = serde_json::from_value(json!({
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "reasoning": null,
+        "modelOptions": { "crewAccountId": "acct-claude-1" },
+        "sandbox": "workspace-write"
+    }))
+    .unwrap();
+    cloud.chat_host(SESSION, Some("master"), Some(&stale_codex)).await.unwrap();
+    let create = requests.lock().unwrap()[0].clone();
+    let body: Value = serde_json::from_str(create.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["agentRoute"]["provider"], "openai");
+    assert_eq!(body["agentRoute"]["routingMode"], "automatic");
+    assert!(body["agentRoute"].get("accountId").is_none());
+
+    // A matching OpenAI crewAccountId still pins it.
+    let (platform_origin2, requests2) = serve(platform((202, sandbox("starting")), "starting")).await;
+    let Fixture { cloud: cloud2, .. } = fixture(&platform_origin2, Some("harness-zgx"));
+    let crew2 = Arc::new(crate::crew_inference::CrewInference::start(&auth_origin, bearer).unwrap());
+    cloud2.set_crew_inference(crew2.clone());
+    let valid_codex: ChatConfig = serde_json::from_value(json!({
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "reasoning": null,
+        "modelOptions": { "crewAccountId": "acct-openai-1" },
+        "sandbox": "workspace-write"
+    }))
+    .unwrap();
+    cloud2.chat_host(SESSION, Some("master"), Some(&valid_codex)).await.unwrap();
+    let create2 = requests2.lock().unwrap()[0].clone();
+    let body2: Value = serde_json::from_str(create2.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body2["agentRoute"]["routingMode"], "pinned");
+    assert_eq!(body2["agentRoute"]["accountId"], "acct-openai-1");
+
+    crew.shutdown();
+    crew2.shutdown();
+    cloud.shutdown();
+    cloud2.shutdown();
+}

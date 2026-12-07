@@ -257,6 +257,33 @@ return ui.component(function(props: Props): Node
 		end
 		return opt.choices[1] or { id = opt.default, label = "" }
 	end
+	-- Option choices valid for `m`, less any at the option's default.
+	local function reconcile_options(m: Model, picks: { [string]: string }): ({ [string]: string }, boolean)
+		local allowed: { [string]: Option } = {}
+		for _, o in ordered(m) do
+			allowed[o.id] = o
+		end
+		local next_picks: { [string]: string } = {}
+		local changed = false
+		for k, v in picks do
+			local opt = allowed[k]
+			local valid = false
+			if opt and v ~= opt.default then
+				for _, c in opt.choices do
+					if c.id == v then
+						valid = true
+						break
+					end
+				end
+			end
+			if valid then
+				next_picks[k] = v
+			else
+				changed = true
+			end
+		end
+		return next_picks, changed
+	end
 	-- A choice picked: kept by option id; the option's own start is no pick
 	-- (Zeron leaves a default out of the chat's options).
 	local function pick(opt: Option, choice: string)
@@ -316,6 +343,27 @@ return ui.component(function(props: Props): Node
 			end
 		end
 		props.effort:set(own_effort(m))
+	end)
+	-- Option picks follow the model too: any option this model doesn't offer,
+	-- or any choice it doesn't recognize (such as another provider's crewAccountId),
+	-- is dropped rather than lingering behind the displayed default.
+	ui.effect(function()
+		local opts = props.options
+		if not opts then
+			return
+		end
+		local m = current()
+		if not m then
+			return
+		end
+		local picks = opts:get()
+		if type(picks) ~= "table" then
+			return
+		end
+		local next_picks, changed = reconcile_options(m, picks)
+		if changed then
+			opts:set(next_picks)
+		end
 	end)
 
 	-- The models as the dropdown's items, each in its agent's mark. A model
@@ -913,9 +961,22 @@ return ui.component(function(props: Props): Node
 		end,
 		keep_open = true,
 		on_choose = function(v: string)
-			props.model:set(v)
-			expanded:set(false)
-			tab:set(nil)
+			ui.batch(function()
+				props.model:set(v)
+				local opts = props.options
+				local m = by_id:peek()[v]
+				if opts and m then
+					local picks = opts:peek()
+					if type(picks) == "table" then
+						local next_picks, changed = reconcile_options(m, picks)
+						if changed then
+							opts:set(next_picks)
+						end
+					end
+				end
+				expanded:set(false)
+				tab:set(nil)
+			end)
 		end,
 		on_escape = function(): boolean
 			-- Opened out, Escape folds it back (onto the chosen model, its
