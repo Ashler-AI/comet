@@ -1374,6 +1374,9 @@ impl Engine {
             && let Some(sandboxes) =
                 crew_cloud::CrewCloud::install(config, &auth, sandbox_tokens, core.workspace.clone(), &store_root)
         {
+            if let Some(crew) = &crew {
+                sandboxes.set_crew_inference(crew.clone());
+            }
             core.set_crew_cloud(sandboxes);
         }
         // Crew: its chats lead Scaffold's Board with the same sign-in

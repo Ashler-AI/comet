@@ -190,3 +190,22 @@ test("a message sent from the new page is no longer its saved draft, at once", f
 	expect(string.find(app:state("calls"), "send:[%w%-]+:Start something") ~= nil).to_be(true)
 	expect(saved_text(app)).to_be_nil()
 end)
+
+test("switching to a model without the previous options clears them from new-chat defaults", function()
+	local app = open()
+	app:set_state("chat_model", "fusion")
+	app:set_state("chat_options", { lead = "sol" })
+	settle(app)
+	expect(((app:state("chat_options") or {}) :: any).lead).to_be("sol")
+
+	app:set_state("chat_model", "sonnet")
+	settle(app)
+	expect(((app:state("chat_options") or {}) :: any).lead).to_be_nil()
+	local saved = app:state("chat_new_defaults") or {}
+	expect(((saved.options or {}) :: any).lead).to_be_nil()
+
+	-- Revisiting another chat and returning never resurrects cleared options.
+	go(app, "go_s1")
+	go(app, "go_new")
+	expect(((app:state("chat_options") or {}) :: any).lead).to_be_nil()
+end)

@@ -86,7 +86,8 @@ pub fn launch_route(config: &ChatConfig) -> Result<AgentRoute> {
         .model_options
         .get("crewAccountId")
         .and_then(Value::as_str)
-        .filter(|account| !account.trim().is_empty())
+        .map(str::trim)
+        .filter(|account| !account.is_empty() && !account.eq_ignore_ascii_case("auto"))
     {
         route.routing_mode = AgentRoutingMode::Pinned;
         route.account_id = Some(account.to_owned());
@@ -847,6 +848,13 @@ mod tests {
         let route = launch_route(&pinned).unwrap();
         assert_eq!(route.routing_mode, AgentRoutingMode::Pinned);
         assert_eq!(route.account_id.as_deref(), Some("acct-1"));
+        for auto in ["auto", " AUTO ", "  "] {
+            let mut cfg = config(HarnessId::Codex, "gpt-5.5");
+            cfg.model_options.insert("crewAccountId".into(), json!(auto));
+            let route = launch_route(&cfg).unwrap();
+            assert_eq!(route.routing_mode, AgentRoutingMode::Automatic, "value {auto:?}");
+            assert_eq!(route.account_id, None, "value {auto:?}");
+        }
         assert_eq!(
             launch_route(&config(HarnessId::Antigravity, "gemini-3-pro"))
                 .unwrap()

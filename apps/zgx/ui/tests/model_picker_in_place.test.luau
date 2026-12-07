@@ -283,3 +283,121 @@ test("a model its catalog doesn't list keeps its agent's mark and tab", function
 	expect(app:tree():find("Search Claude models", 1, true) ~= nil).to_be(false)
 	expect(app:error()).to_be_nil()
 end)
+
+test("switching to a model without an option clears stale option picks", function()
+	local app = mount("picker_fixture.luau")
+	app:resize(700, 700)
+	app:set_state("test_picker_model", "fusion")
+	settle(app)
+	app:click('role:button "Model"')
+	settle(app)
+	app:click('role:button "Lead"')
+	settle(app)
+	app:click('role:option ~"GPT-6 Sol"')
+	settle(app)
+	expect(options(app).lead).to_be("sol")
+
+	app:click(".folded")
+	settle(app)
+	app:click('role:tab "Claude"')
+	settle(app)
+	app:click('role:option ~"Sonnet"')
+	settle(app)
+	expect(app:state("test_picker_model")).to_be("sonnet")
+	expect(options(app).lead).to_be_nil()
+	expect(app:error()).to_be(nil)
+end)
+
+test("switching providers clears incompatible crewAccountId and keeps compatible ones", function()
+	local app = mount("picker_fixture.luau")
+	app:resize(700, 700)
+	app:set_state("test_picker_models", {
+		{
+			value = "claude-opus",
+			label = "Claude Opus",
+			harness = "claude",
+			options = {
+				{
+					id = "crewAccountId",
+					label = "Account",
+					default = "auto",
+					choices = {
+						{ id = "auto", label = "Automatic · shared pool" },
+						{ id = "acct-claude-1", label = "claude@ashler.ai" },
+					},
+				},
+			},
+		},
+		{
+			value = "claude-sonnet",
+			label = "Claude Sonnet",
+			harness = "claude",
+			options = {
+				{
+					id = "crewAccountId",
+					label = "Account",
+					default = "auto",
+					choices = {
+						{ id = "auto", label = "Automatic · shared pool" },
+						{ id = "acct-claude-1", label = "claude@ashler.ai" },
+					},
+				},
+			},
+		},
+		{
+			value = "codex-gpt",
+			label = "Codex GPT",
+			harness = "codex",
+			options = {
+				{
+					id = "crewAccountId",
+					label = "Account",
+					default = "auto",
+					choices = {
+						{ id = "auto", label = "Automatic · shared pool" },
+						{ id = "acct-openai-1", label = "codex@ashler.ai" },
+					},
+				},
+			},
+		},
+		{ value = "antigravity-pro", label = "Antigravity Pro", harness = "devin" },
+	})
+	app:set_state("test_picker_model", "claude-opus")
+	app:set_state("test_picker_options", { crewAccountId = "acct-claude-1" })
+	settle(app)
+	expect(options(app).crewAccountId).to_be("acct-claude-1")
+
+	-- Same provider retains the compatible pinned account.
+	app:set_state("test_picker_model", "claude-sonnet")
+	settle(app)
+	expect(options(app).crewAccountId).to_be("acct-claude-1")
+
+	-- Switching to Codex via the picker drops Anthropic's crewAccountId.
+	app:click('role:button "Model"')
+	settle(app)
+	app:click(".folded")
+	settle(app)
+	app:click('role:tab "Codex"')
+	settle(app)
+	app:click('role:option ~"Codex GPT"')
+	settle(app)
+	expect(app:state("test_picker_model")).to_be("codex-gpt")
+	expect(options(app).crewAccountId).to_be_nil()
+
+	-- Switching from Claude to a model with no crewAccountId option clears it too.
+	app:set_state("test_picker_model", "claude-opus")
+	app:set_state("test_picker_options", { crewAccountId = "acct-claude-1" })
+	settle(app)
+	expect(options(app).crewAccountId).to_be("acct-claude-1")
+	app:set_state("test_picker_model", "antigravity-pro")
+	settle(app)
+	expect(options(app).crewAccountId).to_be_nil()
+
+	-- Hydrating a stale Anthropic crewAccountId while on Codex clears it immediately.
+	app:set_state("test_picker_model", "codex-gpt")
+	settle(app)
+	app:set_state("test_picker_options", { crewAccountId = "acct-claude-1" })
+	settle(app)
+	expect(options(app).crewAccountId).to_be_nil()
+	expect(app:error()).to_be(nil)
+end)

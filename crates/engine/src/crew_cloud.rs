@@ -43,7 +43,7 @@ pub(crate) mod scaffold;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,8 @@ struct Inner {
     attaching: Mutex<HashSet<String>>,
     /// When a send last woke each sandbox, by sandbox id (`WAKE_GAP`).
     waking: Mutex<HashMap<String, std::time::Instant>>,
+    /// Managed inference coordinator for validating `crewAccountId` against target provider.
+    crew_inference: OnceLock<Arc<crate::crew_inference::CrewInference>>,
     stop: CancellationToken,
 }
 
@@ -267,9 +269,14 @@ impl CrewCloud {
                 gate: tokio::sync::Mutex::new(()),
                 attaching: Mutex::new(HashSet::new()),
                 waking: Mutex::new(HashMap::new()),
+                crew_inference: OnceLock::new(),
                 stop: CancellationToken::new(),
             }),
         }
+    }
+
+    pub(crate) fn set_crew_inference(&self, crew: Arc<crate::crew_inference::CrewInference>) {
+        let _ = self.inner.crew_inference.set(crew);
     }
 
     /// Reconcile and refresh in the background, every 30 s once the registry
@@ -554,13 +561,24 @@ impl CrewCloud {
             }
             return Err(refused("This chat already runs on another device."));
         }
-        let route = config
-            .and_then(|config| {
-                let model = config.model.as_deref()?;
-                let account = config.model_options.get("crewAccountId").and_then(Value::as_str);
-                AgentRoute::for_chat(&config.harness, model, account)
-            })
-            .ok_or_else(|| refused("Pick a Claude Code, Codex, OMP or Antigravity model for the sandbox."))?;
+        let route = match config {
+            Some(config) => match config.model.as_deref() {
+                Some(model) => {
+                    let mut account = crate::crew_inference::account_choice(&config.model_options);
+                    if account.is_some()
+                        && let Some(crew) = self.inner.crew_inference.get()
+                        && let Some(provider) =
+                            zeron_harness::crew_inference::Provider::for_model(config.harness, model)
+                    {
+                        account = crew.resolve_account_for_provider(provider, account).await;
+                    }
+                    AgentRoute::for_chat(&config.harness, model, account.as_deref())
+                }
+                None => None,
+            },
+            None => None,
+        }
+        .ok_or_else(|| refused("Pick a Claude Code, Codex, OMP or Antigravity model for the sandbox."))?;
         let scope = controller.scope(chat_id);
         let environment = self.create(&controller, &scope, &region, &route).await?;
         let (sandbox, _, epoch) = environment.sandbox().map_err(failed)?;

@@ -4152,6 +4152,7 @@ pub(crate) fn merged_config(config: &Json, args: &Value) -> Json {
             c[key] = Json::Null;
         }
     }
+    let prev_harness = c["harness"].as_str().map(str::to_owned);
     let field = |key: &str| args.field(key).map(text).filter(|s| !s.is_empty());
     if let Some(model) = field("model") {
         match model.split_once('/') {
@@ -4189,17 +4190,17 @@ pub(crate) fn merged_config(config: &Json, args: &Value) -> Json {
     }
     // The model's Fast option, as the catalog lists it (nil: it has none,
     // or the catalog isn't in yet).
-    let fast_of_model = {
+    let found_model = {
         let chats = CHATS.with(Rc::clone);
         let harness = c["harness"].as_str().unwrap_or_default().to_owned();
         let model = c["model"].as_str().unwrap_or_default().to_owned();
-        let found = chats
+        chats
             .models
             .borrow()
             .get(&harness)
-            .and_then(|l| l.iter().find(|m| m["id"].as_str() == Some(&model)).cloned());
-        found.and_then(|m| fast_option(&m))
+            .and_then(|l| l.iter().find(|m| m["id"].as_str() == Some(&model)).cloned())
     };
+    let fast_of_model = found_model.as_ref().and_then(fast_option);
     // The model's other options, picked whole: each option's choice by id
     // (one at its default is left out, as the shipping app leaves it);
     // Fast's own stays as it is (`fast` below sets it).
@@ -4217,6 +4218,41 @@ pub(crate) fn merged_config(config: &Json, args: &Value) -> Json {
                 next.insert(key.to_string(), json!(&**choice));
             }
         }
+        c["modelOptions"] = Json::Object(next);
+    } else if prev_harness.is_some() && c["harness"].as_str() != prev_harness.as_deref() {
+        let mut next = serde_json::Map::new();
+        if let Some((key, _, _)) = &fast_of_model
+            && let Some(v) = c["modelOptions"].get(key)
+        {
+            next.insert(key.clone(), v.clone());
+        }
+        c["modelOptions"] = Json::Object(next);
+    }
+    if let Some(model_json) = &found_model
+        && let Some(existing) = c["modelOptions"].as_object().cloned()
+    {
+        let fast_key = fast_of_model.as_ref().map(|(key, _, _)| key.as_str());
+        let allowed = model_json["options"].as_array();
+        let next = existing
+            .into_iter()
+            .filter(|(k, v)| {
+                if fast_key == Some(k.as_str()) {
+                    return true;
+                }
+                let Some(val) = v.as_str() else {
+                    return false;
+                };
+                allowed.is_some_and(|opts| {
+                    opts.iter().any(|o| {
+                        o["id"].as_str() == Some(k.as_str())
+                            && o["defaultChoice"].as_str() != Some(val)
+                            && o["choices"]
+                                .as_array()
+                                .is_some_and(|cs| cs.iter().any(|ch| ch["id"].as_str() == Some(val)))
+                    })
+                })
+            })
+            .collect();
         c["modelOptions"] = Json::Object(next);
     }
     if let Some(fast) = args.field("fast")
@@ -8521,6 +8557,118 @@ mod tests {
         assert_eq!(picked["modelOptions"], json!({ "lead": "b" }));
         let none = merged_config(&chat, &Value::record([("options", Value::record::<&str>([]))]));
         assert_eq!(none["modelOptions"], json!({}));
+    }
+
+    #[test]
+    fn merged_config_drops_cross_provider_and_unsupported_model_options() {
+        struct ClearModels;
+        impl Drop for ClearModels {
+            fn drop(&mut self) {
+                CHATS.with(|c| c.models.borrow_mut().clear());
+            }
+        }
+        let _guard = ClearModels;
+        CHATS.with(|c| {
+            let mut models = c.models.borrow_mut();
+            models.insert(
+                "claude-code".into(),
+                vec![json!({
+                    "id": "claude-opus-5-5",
+                    "options": [
+                        { "id": "crewAccountId", "defaultChoice": "auto", "choices": [{ "id": "auto" }, { "id": "acct-claude-1" }] },
+                        { "id": "fastMode", "defaultChoice": "off", "choices": [{ "id": "off" }, { "id": "on" }] }
+                    ]
+                })],
+            );
+            models.insert(
+                "codex".into(),
+                vec![json!({
+                    "id": "gpt-6.2-sol",
+                    "options": [
+                        { "id": "crewAccountId", "defaultChoice": "auto", "choices": [{ "id": "auto" }, { "id": "acct-openai-1" }] },
+                        { "id": "serviceTier", "defaultChoice": "default", "choices": [{ "id": "default" }, { "id": "fast" }] }
+                    ]
+                })],
+            );
+            models.insert(
+                "omp".into(),
+                vec![
+                    json!({
+                        "id": "anthropic/claude-opus-5-5",
+                        "options": [
+                            { "id": "crewAccountId", "defaultChoice": "auto", "choices": [{ "id": "auto" }, { "id": "acct-claude-1" }] }
+                        ]
+                    }),
+                    json!({
+                        "id": "openai/gpt-6.2-sol",
+                        "options": [
+                            { "id": "crewAccountId", "defaultChoice": "auto", "choices": [{ "id": "auto" }, { "id": "acct-openai-1" }] }
+                        ]
+                    }),
+                ],
+            );
+            models.insert("antigravity".into(), vec![json!({ "id": "gemini-pro" })]);
+        });
+
+        let claude_chat = json!({
+            "harness": "claude-code",
+            "model": "claude-opus-5-5",
+            "modelOptions": { "crewAccountId": "acct-claude-1", "fastMode": "on" }
+        });
+        // Switching harness without passing options drops stale account & fast options.
+        let switched_no_opts = merged_config(&claude_chat, &Value::record([("model", Value::from("codex/gpt-6.2-sol"))]));
+        assert_eq!(switched_no_opts["modelOptions"], json!({}));
+        // Switching harness with stale Anthropic crewAccountId drops it too.
+        let switched_stale = merged_config(
+            &claude_chat,
+            &Value::record([
+                ("model", Value::from("codex/gpt-6.2-sol")),
+                ("options", Value::record([("crewAccountId", Value::from("acct-claude-1"))])),
+            ]),
+        );
+        assert_eq!(switched_stale["modelOptions"], json!({}));
+        // Selecting "auto" default strips crewAccountId rather than persisting it.
+        let auto_choice = merged_config(
+            &claude_chat,
+            &Value::record([
+                ("model", Value::from("codex/gpt-6.2-sol")),
+                ("options", Value::record([("crewAccountId", Value::from("auto"))])),
+            ]),
+        );
+        assert_eq!(auto_choice["modelOptions"], json!({}));
+        // Valid OpenAI account + fast mode are kept.
+        let valid_openai = merged_config(
+            &claude_chat,
+            &Value::record([
+                ("model", Value::from("codex/gpt-6.2-sol")),
+                ("options", Value::record([("crewAccountId", Value::from("acct-openai-1"))])),
+                ("fast", Value::Bool(true)),
+            ]),
+        );
+        assert_eq!(valid_openai["modelOptions"], json!({ "crewAccountId": "acct-openai-1", "serviceTier": "fast" }));
+        // Same-harness multi-provider switch (omp Anthropic -> omp OpenAI) drops Anthropic account.
+        let omp_chat = json!({
+            "harness": "omp",
+            "model": "anthropic/claude-opus-5-5",
+            "modelOptions": { "crewAccountId": "acct-claude-1" }
+        });
+        let omp_switched = merged_config(
+            &omp_chat,
+            &Value::record([
+                ("model", Value::from("omp/openai/gpt-6.2-sol")),
+                ("options", Value::record([("crewAccountId", Value::from("acct-claude-1"))])),
+            ]),
+        );
+        assert_eq!(omp_switched["modelOptions"], json!({}));
+        // Model without options strips any lingering crewAccountId.
+        let antigravity_switched = merged_config(
+            &claude_chat,
+            &Value::record([
+                ("model", Value::from("antigravity/gemini-pro")),
+                ("options", Value::record([("crewAccountId", Value::from("acct-claude-1"))])),
+            ]),
+        );
+        assert_eq!(antigravity_switched["modelOptions"], json!({}));
     }
 
     #[test]

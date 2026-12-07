@@ -249,11 +249,35 @@ impl CrewInference {
             .clone()
     }
 
-    /// The account a chat chose, from its configuration now (`Some(None)`:
-    /// Automatic); `None` while it has no configuration to read.
-    fn chat_account(&self, chat_id: &str) -> Option<Option<String>> {
+    /// A chat's current configuration (`None` while the workspace has no
+    /// configuration reader or no row for the chat).
+    fn chat_config(&self, chat_id: &str) -> Option<ChatConfig> {
         let configs = lock(&self.chat_configs).clone()?;
-        Some(account_choice(&configs(chat_id)?.model_options))
+        configs(chat_id)
+    }
+
+    /// Resolve a chat's requested Agent Auth account against `provider`:
+    /// ignores an account ID that belongs to a different provider so switching
+    /// harnesses/providers cannot carry a stale `crewAccountId` forward.
+    pub(crate) async fn resolve_account_for_provider(
+        &self,
+        provider: Provider,
+        account: Option<String>,
+    ) -> Option<String> {
+        let account = account?;
+        let accounts = self.accounts().await;
+        if let Some(found) = accounts.iter().find(|entry| entry.id == account)
+            && !found.provider.eq_ignore_ascii_case(provider.as_str())
+        {
+            tracing::warn!(
+                requested_account_id = %account,
+                account_provider = %found.provider,
+                target_provider = provider.as_str(),
+                "crew: ignoring crewAccountId from another provider; falling back to automatic selection"
+            );
+            return None;
+        }
+        Some(account)
     }
 
     /// Whether `harness` runs here at all (its catalog is then worth asking).
@@ -401,12 +425,6 @@ impl RunEnvironment for CrewInference {
             crate::crew_sandbox::inference_allowed(host, chat_id, harness)?;
         }
         let relay = self.relay.as_ref().ok_or_else(|| NOT_CONFIGURED.to_owned())?;
-        let (session, account) = match chat_id {
-            Some(chat) => (chat.to_owned(), account_choice(&request.model_options)),
-            // A run of no chat (a title): Agent Auth's choice, in this
-            // harness's titling session.
-            None => (self.title_session(harness), None),
-        };
         // A route is for a model: one the run names none of runs its
         // harness's own default.
         let named = request
@@ -418,6 +436,19 @@ impl RunEnvironment for CrewInference {
         let model = match named {
             Some(model) => model,
             None => self.default_model(harness).await?,
+        };
+        let (session, account) = match chat_id {
+            Some(chat) => {
+                let raw_account = account_choice(&request.model_options);
+                let resolved = match Provider::for_model(harness, &model) {
+                    Some(provider) => self.resolve_account_for_provider(provider, raw_account).await,
+                    None => raw_account,
+                };
+                (chat.to_owned(), resolved)
+            }
+            // A run of no chat (a title): Agent Auth's choice, in this
+            // harness's titling session.
+            None => (self.title_session(harness), None),
         };
         let route = relay
             .prepare(&session, harness, Some(&model), account.as_deref())
@@ -451,8 +482,24 @@ impl RunEnvironment for CrewInference {
         };
         // The chat's row says which account. One without a row yet (a draft's
         // warm start) is on whichever route it has.
-        let account = match self.chat_account(chat) {
-            Some(account) => account,
+        let account = match self.chat_config(chat) {
+            Some(config) => {
+                let raw_account = account_choice(&config.model_options);
+                let provider = Provider::for_harness(harness).or_else(|| {
+                    let named = config
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty() && *model != "default")
+                        .map(str::to_owned)
+                        .or_else(|| lock(&self.defaults).get(&harness).cloned());
+                    named.as_deref().and_then(|model| Provider::for_model(harness, model))
+                });
+                match provider {
+                    Some(provider) => self.resolve_account_for_provider(provider, raw_account).await,
+                    None => raw_account,
+                }
+            }
             None => relay.current_route(chat, harness).and_then(|(account, _)| account),
         };
         let serial = relay.current_serial(chat, harness, account.as_deref());
@@ -461,7 +508,7 @@ impl RunEnvironment for CrewInference {
 }
 
 /// A chat's account choice in its model options (`None`: Automatic).
-fn account_choice(options: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+pub(crate) fn account_choice(options: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     options
         .get(ACCOUNT_OPTION)
         .and_then(serde_json::Value::as_str)
@@ -1226,5 +1273,80 @@ mod tests {
         assert_eq!(account_choice(&options("".into())), None);
         assert_eq!(account_choice(&options(serde_json::Value::Bool(true))), None);
         assert_eq!(account_choice(&serde_json::Map::new()), None);
+    }
+
+    #[tokio::test]
+    async fn cross_provider_account_choice_is_ignored_and_credential_matches_automatic() {
+        let (origin, _fixture, mut captured) = agent_auth().await;
+        let crew = Arc::new(CrewInference::start(&origin, static_token()).unwrap());
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(codex_cli());
+        attach(&crew, &registry);
+
+        let selected = Arc::new(Mutex::new("acct-claude-1".to_owned()));
+        let source = selected.clone();
+        crew.read_chat_configs(move |chat| {
+            (chat == CHAT).then(|| ChatConfig {
+                harness: HarnessId::Codex,
+                model: Some("gpt-6.2-sol".into()),
+                reasoning: None,
+                model_options: serde_json::Map::from_iter([(
+                    ACCOUNT_OPTION.to_owned(),
+                    serde_json::Value::from(lock(&source).clone()),
+                )]),
+                sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+                access: Default::default(),
+                plan: false,
+            })
+        });
+
+        let mut codex_with_claude_account = request(Some("gpt-6.2-sol"), Some("acct-claude-1"));
+        registry
+            .prepare_run(HarnessId::Codex, Some(CHAT), &mut codex_with_claude_account)
+            .await
+            .unwrap();
+        let route = ManagedRoute::from_env(&codex_with_claude_account.env).unwrap();
+        assert_eq!(route.provider, Provider::Openai);
+
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/responses", route.base_url))
+            .bearer_auth(&route.token)
+            .json(&serde_json::json!({ "input": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(
+            captured.recv().await.unwrap().account_id,
+            None,
+            "Anthropic account pin must be dropped on an OpenAI/Codex run"
+        );
+
+        let cred_stale = crew.credential(HarnessId::Codex, Some(CHAT)).await.unwrap();
+        *lock(&selected) = AUTOMATIC.into();
+        let cred_auto = crew.credential(HarnessId::Codex, Some(CHAT)).await.unwrap();
+        assert_eq!(
+            cred_stale, cred_auto,
+            "stale cross-provider pin hashes as Automatic so clearing it does not churn routes"
+        );
+
+        // A valid OpenAI account pin is still respected.
+        *lock(&selected) = "acct-openai-1".into();
+        let mut codex_valid = request(Some("gpt-6.2-sol"), Some("acct-openai-1"));
+        registry
+            .prepare_run(HarnessId::Codex, Some(CHAT), &mut codex_valid)
+            .await
+            .unwrap();
+        let route_valid = ManagedRoute::from_env(&codex_valid.env).unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("{}/v1/responses", route_valid.base_url))
+            .bearer_auth(&route_valid.token)
+            .json(&serde_json::json!({ "input": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(captured.recv().await.unwrap().account_id.as_deref(), Some("acct-openai-1"));
+        crew.shutdown();
     }
 }
