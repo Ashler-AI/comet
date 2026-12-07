@@ -537,7 +537,14 @@ fn providers_are_crew_s() {
     app.click("#settings-nav >> role:tab \"Providers\"");
     app.frames(30);
     assert_eq!(app.error(), None);
-    for kept in ["Claude Code", "On Crew's shared accounts", "Shared accounts", "Connect a Claude account", "Connect a ChatGPT account"] {
+    for kept in [
+        "Claude Code",
+        "On Crew's shared accounts",
+        "Shared accounts",
+        "Connect a Claude account",
+        "Connect a ChatGPT account",
+        "Connect a Google account",
+    ] {
         assert!(shows(&mut app, &format!("#settings-page >> \"{kept}\"")), "{kept} is missing:\n{}", app.tree());
     }
     for gone in ["Connect a Claude Code account", "More agents", "Add another agent"] {
@@ -557,8 +564,8 @@ fn stub_calls(app: &TestApp) -> Vec<String> {
 
 /// This computer's agents as a Crew engine lists them (crates/engine
 /// crew_accounts.rs): the shared accounts as Claude Code's (Claude's) and
-/// Codex's (ChatGPT's), and OMP's the same again by provider. An account's
-/// `error` is how it stands with Agent Auth.
+/// Codex's (ChatGPT's), and OMP's the same again by provider (including
+/// Antigravity for Google). An account's `error` is how it stands with Agent Auth.
 fn shared_agents() -> Json {
     let agent = |id: &str, name: &str, mark: &str, accounts: Json| {
         json!({
@@ -571,17 +578,23 @@ fn shared_agents() -> Json {
         "active": false, "switchable": false, "error": "Needs attention",
         "windows": [{ "label": "Weekly", "used": 0.5 }, { "label": "Opus weekly", "used": 0.8 }],
     });
-    let mut omp = ada.clone();
-    omp["provider"] = json!("anthropic");
+    let mut omp_claude = ada.clone();
+    omp_claude["provider"] = json!("anthropic");
+    let omp_google = json!({
+        "id": "acc_google", "email": "ada@google.test", "plan": "Gemini AI Ultra", "session": 0.1, "week": 0.2,
+        "active": false, "switchable": false, "provider": "antigravity",
+        "windows": [{ "label": "5-hour", "used": 0.1 }, { "label": "Weekly", "used": 0.2 }],
+    });
     json!({ "state": "ready", "list": [
         agent("claude-code", "Claude Code", "claude", json!([ada])),
         agent("codex", "Codex", "openai", json!([])),
-        agent("omp", "OMP", "pi", json!([omp])),
+        agent("omp", "OMP", "pi", json!([omp_claude, omp_google])),
     ] })
 }
 
-/// Crew's shared accounts in Settings → Providers: Claude's and ChatGPT's, a
-/// card each, every account once (OMP's are the same accounts) with its
+/// Crew's shared accounts in Settings → Providers: Claude's, ChatGPT's, and
+/// Google's, a card each, every account once (OMP's Anthropic/OpenAI copies aren't
+/// repeated, while OMP's Antigravity accounts populate Google's card) with its
 /// plan, how it stands and its usage (a model's own window in words); none
 /// to put in use; removing one asks first, and adding one is its agent's
 /// sign-in. The search finds them.
@@ -594,13 +607,25 @@ fn shared_accounts_are_listed_once_and_removed_when_asked() {
     app.frames(30);
     assert_eq!(app.error(), None);
     let tree = app.tree();
-    for kept in ["Shared accounts", "Claude", "ChatGPT", "Claude Max · Needs attention · Opus weekly 80%", "Connect a ChatGPT account"] {
+    for kept in [
+        "Shared accounts",
+        "Claude",
+        "ChatGPT",
+        "Google",
+        "Claude Max · Needs attention · Opus weekly 80%",
+        "Gemini AI Ultra",
+        "Connect a ChatGPT account",
+    ] {
         assert!(shows(&mut app, &format!("#settings-page >> \"{kept}\"")), "{kept} is missing:\n{tree}");
     }
     assert_eq!(tree.matches("ada@claude.test").count(), 1, "the account once:\n{tree}");
+    assert!(
+        app.target("#setting-shared_accounts >> \"ada@google.test\"").is_ok(),
+        "google account should appear once in shared accounts"
+    );
     assert!(!shows(&mut app, "#settings-page >> \"In use\""), "{tree}");
     // Its one action, removing it: asked first, and Cancel removes nothing.
-    let actions = "#settings-page >> role:button \"Account actions\"";
+    let actions = "#settings-page >> role:button \"Account actions\"[1]";
     let dialog = "role:dialog \"Remove this shared account?\"";
     app.click(actions);
     app.frames(20);
@@ -626,10 +651,35 @@ fn shared_accounts_are_listed_once_and_removed_when_asked() {
     app.click(connect);
     app.frames(20);
     assert!(stub_calls(&app).iter().any(|c| c == "agents.sign_in:codex"), "{:?}", stub_calls(&app));
-    assert!(lint(&app).is_empty(), "{:#?}", lint(&app));
+    // Adding and removing a Google (Antigravity) account routes through OMP.
+    let google_only = json!({
+        "state": "ready",
+        "list": [
+            { "id": "claude-code", "name": "Claude Code", "mark": "claude", "installed": true, "can_install": true, "enabled": true, "version": "1.0.0", "installing": false, "login": "idle", "accounts": [] },
+            { "id": "codex", "name": "Codex", "mark": "openai", "installed": true, "can_install": true, "enabled": true, "version": "1.0.0", "installing": false, "login": "idle", "accounts": [] },
+            { "id": "omp", "name": "OMP", "mark": "pi", "installed": true, "can_install": true, "enabled": true, "version": "1.0.0", "installing": false, "login": "idle", "accounts": [
+                { "id": "acc_google", "email": "ada@google.test", "plan": "Gemini AI Ultra", "session": 0.1, "week": 0.2, "active": false, "switchable": false, "provider": "antigravity", "windows": [{ "label": "5-hour", "used": 0.1 }, { "label": "Weekly", "used": 0.2 }] }
+            ] },
+        ]
+    });
+    app.host.set_state("agents", crate::plugins::json_value(&google_only)).unwrap();
+    app.frames(30);
+    app.scroll("#setting-shared_accounts", 600.);
+    app.frames(10);
+    app.click("#settings-page >> role:button \"Add account\"");
+    app.frames(20);
+    assert!(stub_calls(&app).iter().any(|c| c == "agents.sign_in_to:omp:antigravity"), "{:?}", stub_calls(&app));
+    app.click(actions);
+    app.frames(20);
+    app.click("\"Remove account\"");
+    app.frames(20);
+    app.click(&format!("{dialog} >> role:button \"Remove\""));
+    app.frames(20);
+    assert!(stub_calls(&app).iter().any(|c| c == "agents.remove:omp"), "{:?}", stub_calls(&app));
     app.type_text("#settings-nav >> #settings-search", "shared");
     app.frames(10);
     assert!(shows(&mut app, "#settings-search-results >> \"Shared accounts\""), "{}", app.tree());
+    assert!(lint(&app).is_empty(), "{:#?}", lint(&app));
 }
 
 /// The composer's model picker (ui/chat_fixture.luau) has no Account row or

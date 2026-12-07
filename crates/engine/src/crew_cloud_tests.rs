@@ -880,3 +880,184 @@ async fn the_engine_s_cloud_rpcs_and_relays_go_through_crew_s_adapter() {
     cloud.shutdown();
     core.sessions.shutdown().await;
 }
+
+/// On desktop Crew, Cloud `LIST_MODELS` for Antigravity falls back to static
+/// models when local desktop Antigravity isn't signed in and offers `crewAccountId`
+/// choices from shared Antigravity accounts, while leaving local desktop Antigravity
+/// model discovery on the user's own login.
+#[tokio::test]
+async fn cloud_antigravity_models_fall_back_and_offer_shared_accounts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use futures::stream::BoxStream;
+    use zeron_harness::{Harness, HarnessError, RunControls};
+    use zeron_proto::{AgentEvent, Model, ReasoningLevel, RunRequest, SteeringMode};
+
+    struct AntigravityStub {
+        signed_in: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Harness for AntigravityStub {
+        fn id(&self) -> HarnessId {
+            HarnessId::Antigravity
+        }
+        fn display_name(&self) -> &str {
+            "Antigravity"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::StepBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        fn fallback_models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "gemini-3.7-flash".into(),
+                label: "Gemini 3.7 Flash".into(),
+                description: None,
+                provider: None,
+                reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::High],
+                options: Vec::new(),
+                default: false,
+            }]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            if !self.signed_in.load(Ordering::SeqCst) {
+                return Err(HarnessError::Protocol(
+                    "harness protocol error: session/new: Authentication required (code -32000)".into(),
+                ));
+            }
+            Ok(vec![Model {
+                id: "gemini-live-local".into(),
+                label: "Gemini Live Local".into(),
+                description: None,
+                provider: None,
+                reasoning_levels: vec![ReasoningLevel::High],
+                options: Vec::new(),
+                default: true,
+            }])
+        }
+        async fn run(&self, _: RunRequest, _: RunControls) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            panic!("catalog stub never runs")
+        }
+    }
+
+    let (platform_origin, _) = serve(platform((202, sandbox("starting")), "starting")).await;
+    let (auth_origin, _) = serve(|request, _| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET /api/agent-accounts ") {
+            (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "id": "acct-google-1",
+                            "provider": "antigravity",
+                            "providerAccountId": "google-sub-1",
+                            "email": "ada@google.test",
+                            "status": "connected"
+                        },
+                        {
+                            "id": "acct-claude-1",
+                            "provider": "anthropic",
+                            "providerAccountId": "claude-sub-1",
+                            "email": "ada@claude.test",
+                            "status": "connected"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (404, r#"{"error":"not_found"}"#.into())
+        }
+    })
+    .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(crate::registry::default_registry());
+    let stub = Arc::new(AntigravityStub { signed_in: AtomicBool::new(false) });
+    registry.register(stub.clone());
+    let bearer: Arc<dyn TokenSource> = Arc::new(StaticToken("sc_rc_owner".into()));
+    let crew = Arc::new(crate::crew_inference::CrewInference::start(&auth_origin, bearer.clone()).unwrap());
+    registry.set_crew_inference(crew.clone());
+    let core = crate::EngineCore::assemble_with_profile(
+        crate::EngineProfile::local(temp.path()).unwrap(),
+        registry,
+        HarnessId::Omp,
+        None,
+    )
+    .unwrap();
+    let hosts = SandboxHosts::new(
+        ScaffoldClient::new(&platform_origin, "project-a", bearer.clone()).unwrap(),
+        EDGE,
+        Arc::new(EdgeDeviceJoinGrantClient::new(&platform_origin, bearer).unwrap()),
+    )
+    .unwrap();
+    let cloud = Arc::new(CrewCloud::from_parts(
+        Identity::Fixed(controller()),
+        core.workspace.clone(),
+        hosts,
+        Some("harness-zgx".into()),
+        Some("deployment-a".into()),
+        Ledger::open(&temp.path().join("crew")).unwrap(),
+    ));
+    let rpc = crate::rpc::EngineRpc::clone(&core.rpc_service()).with_crew_cloud(cloud.clone());
+    use zeron_rpc::RpcService as _;
+
+    // Cloud ListModels succeeds with fallback models + shared antigravity account option even when local desktop login is absent.
+    let cloud_models = match rpc
+        .handle(methods::LIST_MODELS, json!({"targetDeviceId": "cloud", "harness": "antigravity"}))
+        .await
+        .expect("cloud antigravity models succeed without local login")
+    {
+        RpcReply::Value(value) => serde_json::from_value::<Vec<Model>>(value).unwrap(),
+        RpcReply::Stream(_) => panic!("expected value"),
+    };
+    assert_eq!(cloud_models.len(), 1);
+    assert_eq!(cloud_models[0].id, "gemini-3.7-flash");
+    let account_option = cloud_models[0]
+        .options
+        .iter()
+        .find(|option| option.id == crate::crew_inference::ACCOUNT_OPTION)
+        .expect("crewAccountId option attached to cloud antigravity models");
+    let choice_ids: Vec<&str> = account_option.choices.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(choice_ids, ["auto", "acct-google-1"]);
+
+    // Local desktop ListModels (without targetDeviceId) still fails while local Antigravity is signed out.
+    let local_err = match rpc
+        .handle(methods::LIST_MODELS, json!({"harness": "antigravity"}))
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("local antigravity still requires own login"),
+    };
+    assert!(local_err.to_string().contains("Authentication required"), "{local_err}");
+
+    // When local Antigravity is signed in, local desktop ListModels returns live models without shared-account options.
+    stub.signed_in.store(true, Ordering::SeqCst);
+    let local_models = match rpc
+        .handle(methods::LIST_MODELS, json!({"harness": "antigravity", "force": true}))
+        .await
+        .expect("signed-in local antigravity models succeed")
+    {
+        RpcReply::Value(value) => serde_json::from_value::<Vec<Model>>(value).unwrap(),
+        RpcReply::Stream(_) => panic!("expected value"),
+    };
+    assert_eq!(local_models.len(), 1);
+    assert_eq!(local_models[0].id, "gemini-live-local");
+    assert!(
+        local_models[0]
+            .options
+            .iter()
+            .all(|option| option.id != crate::crew_inference::ACCOUNT_OPTION),
+        "own-login desktop Antigravity should not advertise shared accounts"
+    );
+
+    crew.shutdown();
+    cloud.shutdown();
+    core.sessions.shutdown().await;
+}

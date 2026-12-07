@@ -4165,7 +4165,7 @@
     "accounts": {
       "title": "Shared accounts",
       "description": "Crew runs your agents on these accounts. Each chat uses one automatically, or the one its Account option names.",
-      "terms": "shared accounts agent auth usage limits plan claude chatgpt anthropic openai add remove",
+      "terms": "shared accounts agent auth usage limits plan claude chatgpt anthropic openai google antigravity add remove",
       "remove_title": "Remove this shared account?",
       "remove_body": "Crew stops running agents on it. You can add it again later.",
       "remove": "Remove",

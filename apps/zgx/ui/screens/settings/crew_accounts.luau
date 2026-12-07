@@ -23,9 +23,10 @@ local search = require("@app/screens/settings/search")
 local M = {}
 
 -- The accounts' kinds, each with the agent whose sign-in adds one.
-local KINDS = {
+local KINDS: { { key: string, agent: string, provider: string?, name: string, mark: string } } = {
 	{ key = "claude", agent = "claude-code", name = "Claude", mark = "claude" },
 	{ key = "chatgpt", agent = "codex", name = "ChatGPT", mark = "openai" },
+	{ key = "google", agent = "omp", provider = "antigravity", name = "Google", mark = "antigravity" },
 }
 
 -- The names Agent Auth gives a family's two windows (crates/engine
@@ -57,7 +58,7 @@ end
 
 -- One kind's card: its accounts as its agent's row has them, and that
 -- agent's sign-in.
-local function card(kind: { key: string, agent: string, name: string, mark: string }): Node
+local function card(kind: { key: string, agent: string, provider: string?, name: string, mark: string }): Node
 	local id = kind.agent
 	-- (As it stands: read where it's drawn, or peeked at in a handler.)
 	local function row(now: agents.Now?): agents.Agent?
@@ -68,9 +69,12 @@ local function card(kind: { key: string, agent: string, name: string, mark: stri
 		end
 		return nil
 	end
+	local function matches_login(a: agents.Agent?): boolean
+		return a ~= nil and (kind.provider == nil or (a :: any).login_for == kind.provider)
+	end
 	local function field(name: string): any
 		local a = row()
-		return if a then (a :: any)[name] else nil
+		return if matches_login(a) then (a :: any)[name] else nil
 	end
 	return ds.ProviderCard.Card {
 		provider = { id = `crew-{kind.key}`, name = kind.name, mark = kind.mark },
@@ -83,6 +87,9 @@ local function card(kind: { key: string, agent: string, name: string, mark: stri
 			local list: { agents.Account } = if a then a.accounts else {}
 			local out = {}
 			for _, acc in list do
+				if kind.provider ~= nil and acc.provider ~= kind.provider then
+					continue
+				end
 				local one = table.clone(acc) :: any
 				-- (Nothing to put in use: a chat picks its own.)
 				one.active = false
@@ -136,22 +143,26 @@ local function card(kind: { key: string, agent: string, name: string, mark: stri
 		end,
 		foot = function(): string
 			local a = row()
-			return if a then a.login else "idle"
+			return if matches_login(a) then (a :: any).login else "idle"
 		end,
 		on_add = function()
-			agents.sign_in(id)
+			if kind.provider then
+				agents.sign_in_to(id, kind.provider)
+			else
+				agents.sign_in(id)
+			end
 		end,
 		on_code = function(code: string)
 			agents.complete(id, code)
 		end,
 		settle = function(next: string)
 			local a = row(agents.now:peek())
-			if not a then
+			if not matches_login(a) then
 				return
 			end
 			if next == "waiting" then
-				agents.retry(a)
-			elseif a.login == "waiting" or a.login == "code" then
+				agents.retry(a :: agents.Agent)
+			elseif (a :: agents.Agent).login == "waiting" or (a :: agents.Agent).login == "code" then
 				agents.cancel(id)
 			else
 				agents.dismiss(id)
@@ -197,6 +208,7 @@ function M.section(): Node
 						gap = "$space.4",
 						card(KINDS[1]),
 						card(KINDS[2]),
+						card(KINDS[3]),
 					},
 				},
 				ds.Dialog {
