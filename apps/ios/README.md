@@ -471,7 +471,7 @@ native profile without their `CometDocs` (sign-in no longer migrates), and their
 migration is still unauthorized. Apple delivery does not block independent desktop/backend
 readiness; it is not evidence that those surfaces are activated or accepted.
 
-`testflight.yml` accepts exact `reviewed_sha` and this explicit `build_number`.
+`crew-zgx-ios.yml` accepts exact `reviewed_sha` and this explicit `build_number`.
 It creates an ad-hoc archive without Apple credentials, never uploads or changes
 App IDs/capabilities/groups. Production is not a selectable environment.
 
@@ -491,7 +491,7 @@ Commands from repository root, only after explicit staging release authorization
 
 ```sh
 # BUILD_NUMBER is the next number read from the existing authenticated Apple account.
-gh workflow run testflight.yml --ref crew/staging-native-cutover \
+gh workflow run crew-zgx-ios.yml --ref main \
   -f reviewed_sha="$REVIEWED_SHA" -f build_number="$BUILD_NUMBER"
 # CI executes this archive command; no local compilation is required:
 xcodebuild -project apps/ios/Zeron.xcodeproj -scheme 'Crew Staging' \

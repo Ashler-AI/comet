@@ -58,11 +58,10 @@ run in the real home, as Crew Staging's do, so both engines see the same saved s
   `crew-devbox-autostart zgx-canary`, and roll back to the set-aside files on any failure. Do it
   only while the engine is idle, which means no process in its cgroup besides the engine.
 
-## Moving the chats
+## Moving the chats (historical, 2026-12-02)
 
-`scripts/crew/import-crew-profile.mjs` with the owner's rule: `--created-before
-2026-12-02T04:21:13Z --skip-archived yes` (the engine's `CrewSelection`; `ImportCrewProfile`'s
-`createdBefore`/`skipArchived`).
+Chats were migrated one-time with the owner's rule (`createdBefore` `2026-12-02T04:21:13Z`,
+`skipArchived: true`) before Crew 0.2's import tools were retired.
 
 - **The Mac**: done by the refresh at 04:21:13Z (its 27 chats in use moved to the canary). A later
   refresh with the rule brings what they added in Crew Staging since, and nothing newer.

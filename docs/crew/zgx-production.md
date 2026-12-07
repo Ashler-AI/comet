@@ -9,23 +9,26 @@ and `scaffold-staging` `15d7fb8`.*
 ## Where production is
 
 - **Desktop: only the owner.** The owner runs Crew zgx Canary and, since 2026-12-04, production's
-  zgx Crew.app ("The desktop app", below). Crew 0.2 stays installed beside it, as
-  `Crew 0.2.app`, for production Scaffold's `comet://` links.
+  zgx Crew.app ("The desktop app", below). `Crew 0.2.app` stayed installed beside it until
+  2026-12-07, when E2B cut over to zgx and it was moved to Trash (`Crew 0.2 (retired 2026-12-07).app`).
 - **Scaffold: colleagues, daily.**
-  - Production sandboxes are E2B, running Crew 0.2.152 from the `chat2` template.
-  - The template is built from three GitHub variables in Platform's `staging` environment:
+  - Until 2026-12-07, production E2B sandboxes ran Crew 0.2.152 from the `chat2` template on
+    `ashler-crew-edge-production` (`crew.internal.ashler.com`), while the `harness` pool ran zgx.
+    On 2026-12-07, Platform PR #21867 and `scaffold-sandbox-images.yml` run `47875816421` cut E2B
+    (`default`) over to `0.3.20-zgx.14` and `crew-zgx-edge-production` (template
+    `scaffold-ashler-platform-e2b-6590-a832fab37a1f`, Argo `8183c54d1d7b`).
+  - The template is built from three GitHub variables in Platform's repo and `staging` environment:
     `SCAFFOLD_ASHLER_COMET_VERSION`, `COMET_RELEASES_GCS_BUCKET` and
     `SCAFFOLD_ASHLER_COMET_LINUX_SHA256` (`.github/workflows/scaffold-sandbox-images.yml`). The
-    build reads `gs://<bucket>/releases/<v>/` (`internal/scaffold/scripts/build-images.sh`) and
-    accepts a `-zgx.n` version.
-  - The sandboxes sync through Crew 0.2's production Edge (`ashler-crew-edge-production`,
-    `crew.internal.ashler.com`) and are viewed in the archive's own crew-web.
-  - Production's `harness` pool (`scaffold-runner-pool.yaml`) is opt-in: only the owner's test
-    sessions have used it (5 since 11-24).
+    build reads `gs://<bucket>/releases/<v>/` (`internal/scaffold/scripts/build-images.sh`).
+  - Production's `harness` pool (`scaffold-runner-pool.yaml`) became production's default region on
+    2026-12-04 (Platform #20900, Z7).
   - It already has what staging's lane lacks: autoscaling 2–6, Lizard runners with demand
     spares and the reaper, eviction protection, capabilities, snapshots, and the GitHub App
     environment.
-- **iOS** (Crew Staging mobile) and Crew's Edges are Crew 0.2, built from `release/0.2`.
+- **iOS** (`Crew Staging`, `ai.ashler.crew.staging`) cut over on 2026-12-07 from `release/0.2` to
+  `main`'s build 45 (`crew-zgx-ios.yml` run `47870614215`, `https://crew-zgx-edge-staging.cgoggins.workers.dev`),
+  `ashler-comet-edge-staging` was deleted, and `release/0.2` was archived at `archive/crew-0.2`.
 - **Staging, for comparison.** On 2026-12-02 sharp-onyx moved staging's main `harness` pool onto
   zgx, rather than promoting the one-pod `harness-zgx` lane.
   - The pool first ran `0.3.20-zgx.8`, published unchanged to
@@ -75,7 +78,7 @@ For zgx:
 | Z5 | Production's `harness` pool onto zgx: a values PR to `scaffold-runner-pool.yaml` (`crewRunner.edgeUrl` is the Z1 Edge, plus its allowlist; the session image from Z2 and Z3), after draining the pool's few test sessions | Platform | The opt-in pool | Platform PR to master; owner approval |
 | Z6 | Owner-only soak on `harness`, which is still opt-in | Owner, Crew | The owner's sessions only | The checks below |
 | Z7 | New sessions default to `harness`. Board, Slack and web first, through a production-enabled `SCAFFOLD_CREW_SCAFFOLD_SESSIONS_REGION`, then `SCAFFOLD_REMOTE_CODE_DEFAULT_REGION=harness`. It waited on Lizard's running-sandbox limit. | Platform | Colleagues' new sessions | Done 2026-12-04 (Platform #20900, owner-approved deploy); roll back by setting the default to `default` |
-| Z8 | Retire Crew 0.2's production Edge. E2B's 0.2 sessions stop 7 days after their last pause, so it idles about a week after Z7. Decide iOS (below). | Crew | 0.2's Worker | Owner approval |
+| Z8 | Retire Crew 0.2's production Edges (and move remaining E2B onto Crew zgx). | Crew | 0.2's Workers | Done 2026-12-07 (R3/R5 below) |
 
 ## Run record (2026-12-02)
 
@@ -206,10 +209,10 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
   `crew://session/<project>/<session uuid>`. The engine finds the session's chat
   (`ResolveCrewSessionLink`), and the app opens it (`apps/zgx/src/links.rs`). Platform #21101,
   in production since 2026-12-05, links each session in the scheme of its Edge's Crew. A session
-  on `SCAFFOLD_CREW_ZGX_EDGE_URL` (the `harness` pool) gets `SCAFFOLD_CREW_ZGX_LINK_SCHEME`,
-  `crew`, on every surface, including crew-web's `api/native-open`. Every other session keeps
-  `comet://scaffold/…` (`SCAFFOLD_CREW_LINK_SCHEME`), which only Crew 0.2 opens. So Crew 0.2 stays
-  installed, as `/Applications/Crew 0.2.app`, while E2B sessions remain. A harness sandbox's
+  on `SCAFFOLD_CREW_ZGX_EDGE_URL` (the `harness` pool, and since 2026-12-07 E2B `default` via Platform #21867) gets `SCAFFOLD_CREW_ZGX_LINK_SCHEME`,
+  `crew`, on every surface, including crew-web's `api/native-open`. `Crew 0.2.app` stayed installed as
+  `/Applications/Crew 0.2.app` for `comet://` links until E2B cut over on 2026-12-07, then moved to
+  Trash. A harness sandbox's
   crew-web offers `crew://` links from `0.3.20-zgx.14` (#275). Before that it refused any scheme
   but `comet`'s.
   - The session list builds the link from the session's `cometRuntimeProfile`:
@@ -336,21 +339,21 @@ The owner chose "Release it": #276, without relaunching the canary.
 
 ## Retiring Crew 0.2
 
-*Added 2026-12-04, at the owner's request to get rid of the code that isn't zgx.*
+*Added 2026-12-04, at the owner's request to get rid of the code that isn't zgx; completed 2026-12-07.*
 
-`main` has none of Crew 0.2's code. It lives on `release/0.2`. `main` keeps only refusing copies
-of 0.2's three workflows (`release.yml`, `deploy.yml`, `testflight.yml`), which GitHub needs on
-the default branch to dispatch them with `--ref release/0.2`. The branch can go once nothing
-runs what it builds:
+`main` has none of Crew 0.2's code. Its code now lives solely at annotated tag `archive/crew-0.2`
+(`042946f19e8825cb9f23c8ffd8416945ae514973`); `release/0.2` and `main`'s three refusing workflow
+placeholders (`release.yml`, `deploy.yml`, `testflight.yml`) were removed once nothing ran what they
+built:
 
-| # | What still runs Crew 0.2 | Retired by | Gate |
+| # | What ran Crew 0.2 | Retired by | Gate |
 | --- | --- | --- | --- |
-| R1 | Production's Crew.app 0.2.160 on the owner's Mac. The canary's agents also started its `Crew Engine mcp --computer-use`, a local MCP server the owner added. | Production's zgx Crew.app ("The desktop app"), and cua-driver's MCP server for computer use | Done 2026-12-04 ("First release"). 0.2 stays installed for `comet://` links ("Links"). |
+| R1 | Production's Crew.app 0.2.160 on the owner's Mac. The canary's agents also started its `Crew Engine mcp --computer-use`, a local MCP server the owner added. | Production's zgx Crew.app ("The desktop app"), and cua-driver's MCP server for computer use | Done 2026-12-04 ("First release"). |
 | R2 | Crew Staging.app (0.2.160) and Crew Canary.app (0.2.138) on the Mac, and the devboxes' Crew Staging engines (`crew-devbox-staging.service`) | Their chats are in the canary since 2026-12-02. Remove the apps, and stop and disable the devbox units while idle. Keep `~/.crew-staging`: the canary's imported chats work in its worktrees. | Done 2026-12-04: the apps and their older 0.1 and 0.2 copies are in the Trash (named `… (retired 2026-12-04)`), and both devboxes' units are stopped and disabled. |
-| R3 | Colleagues' production sessions on E2B (Crew 0.2.152 from `chat2`), the default region until Z7 | Z7 moved new sessions to `harness` on 2026-12-04. E2B's sessions stop 7 days after their last pause; then Z8. | Owner approval for Z8 |
-| R4 | iOS: TestFlight's Crew Staging mobile builds are 0.2's, on Crew 0.2's staging Edge | `main`'s port (#265, on zgx's staging Edge), which `crew-zgx-ios.yml` archives but doesn't upload; or no iOS app | Owner decision |
-| R5 | Crew 0.2's Edges: `comet-staging.internal.ashler.com`, `crew.internal.ashler.com` and the legacy `comet.internal.ashler.com`, which still serves the native Edge's release reads | Delete each Worker after its last client goes (R1–R4). Platform drops the E2B template's Crew inputs. | Owner approval |
-| R6 | `release/0.2` and `main`'s refusing workflows | Tag the branch's head, delete the branch and the three workflows, drop the docs that are only 0.2's, and close the 0.2-era PRs still open (#1, #110, #114, #125, #143, #150) | After R1–R5 |
+| R3 | Colleagues' production sessions on E2B (Crew 0.2.152 from `chat2`), the default region until Z7 | Z7 moved new sessions to `harness` on 2026-12-04. On 2026-12-07 the owner approved cutting off 0.2 E2B early and moving E2B (`default`) onto Crew zgx (`0.3.20-zgx.14` + `crew-zgx-edge-production`). | Done 2026-12-07: Platform PR #21867 (`d21537a533cd`), `scaffold-sandbox-images.yml` run `47875816421` (template `scaffold-ashler-platform-e2b-6590-a832fab37a1f`, Argo `8183c54d1d7b`, rolled out `17:51:35Z`); stopped all 84 live pre-cutover 0.2 E2B sessions (`81` paused, `3` ready; `1` already-stopped `2026-09-01` non-Crew session had stale D1 status). |
+| R4 | iOS: TestFlight's Crew Staging mobile builds are 0.2's, on Crew 0.2's staging Edge | Cut over to `main`'s 0.3 port (`crew-zgx-ios.yml`, hitting `crew-zgx-edge-staging`) | Done 2026-12-07: uploaded `Crew Staging` (`ai.ashler.crew.staging`) build 45 to TestFlight (`crew-zgx-ios.yml` run `47870614215` on `47a617f04`, IPA sha256 `d18f09ba13566b6cdce53cd2a1f0464fb4cf0b7968acc2a3e8d05b71615b3b2d`, `CrewEdgeOrigin` `https://crew-zgx-edge-staging.cgoggins.workers.dev`). |
+| R5 | Crew 0.2's Edges: `comet-staging.internal.ashler.com`, `crew.internal.ashler.com` and the legacy `comet.internal.ashler.com`, plus Platform's E2B 0.2 inputs and local `Crew 0.2.app` | Delete each Worker after its cutover completes; bump Platform's Crew variables to `0.3.20-zgx.14`; move `Crew 0.2.app` to Trash. | Done 2026-12-07: deleted `ashler-comet-edge-staging` after build 45 upload, then deleted `ashler-crew-edge-production` and `ashler-comet-edge-production` after E2B cutover and stopping all 84 live pre-cutover sessions; updated Platform repo and `staging` env variables `SCAFFOLD_ASHLER_COMET_VERSION=0.3.20-zgx.14` (`35443d09…`); moved `/Applications/Crew 0.2.app` to Trash (`Crew 0.2 (retired 2026-12-07).app`). |
+| R6 | `release/0.2`, `main`'s refusing workflows, 0.2 profile import / store compat code, 0.2 migration docs, and stale 0.2 PRs | Tag the branch's head, delete the branch and workflows, remove remaining 0.2-only code/docs, and close open 0.2 PRs (`#1`, `#110`, `#114`, `#125`, `#143`, `#150`) | Done 2026-12-07: tagged `release/0.2` head (`042946f19`) as `archive/crew-0.2` and deleted `release/0.2`; removed `.github/workflows/{release,deploy,testflight}.yml`, `scripts/crew/import-crew-profile*`, RPC/engine Crew 0.2 import paths, `crew_store.rs`, `crew_import_rehearsal.rs`, `crew_profile_probe.rs`, and `docs/crew/zgx-{migration-evaluation,upgrade-plan}.md`; closed PRs `#1`, `#110`, `#114`, `#125`, `#143`, `#150`. |
 
 ## The checks at Z6, on production
 
@@ -360,12 +363,13 @@ runs what it builds:
 - Pause and resume one, including across a harness pod roll. Its paused view reads the Edge's
   tail.
 - One Board task finishes on its first attempt.
-- A Crew 0.2 session on E2B still resumes on `crew.internal.ashler.com`.
+- *(Historical, pre-cutover)* A Crew 0.2 session on E2B resumed on `crew.internal.ashler.com` until
+  R3/R5 retired E2B 0.2 on 2026-12-07.
 - If a session stays `starting`, read its runner's logs on the harness pod, as on staging
   (zgx-thin-port.md, "Scaffold sandboxes").
 
 ## Not in this plan
 
-- **iOS in production.** `main`'s app (#265) is on zgx's staging Edge, archived and not
-  uploaded. TestFlight's builds stay 0.2's, from `release/0.2`, until R4 is decided.
-- **Crew's production Edge in place** (upgrade plan, C). An Edge per region doesn't need it.
+- **iOS in production.** `Crew Staging` TestFlight moved to `main` on 2026-12-07 (R4); production
+  iOS remains out of scope.
+- **Crew's production Edge in place.** Replaced by `crew-zgx-edge-production`.

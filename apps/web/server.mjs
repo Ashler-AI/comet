@@ -17,7 +17,7 @@ const SANDBOX_HARNESSES = new Set(['omp', 'claude-code', 'codex']);
 // registers the scheme (apps/zeron/src/environment.rs; the engine's HostChannel maps
 // projects to channels the same way).
 const NATIVE_OPEN_SCHEMES = new Map([
-  ['ashler-production', 'comet'], ['ashler-staging', 'comet-staging'], ['crew-upstream-canary', 'crew-upstream-canary'],
+  ['ashler-production', 'crew'], ['ashler-staging', 'crew-zgx-canary'],
 ]);
 
 export class HttpError extends Error {

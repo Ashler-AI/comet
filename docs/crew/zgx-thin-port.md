@@ -5,8 +5,8 @@ its new desktop interface (`apps/zgx`). It is a testing lane: it must never touc
 the daily-driver Crew Staging install, its profile, or the shared staging backend.
 
 **Since 2026-12-02 this is `main`** (the owner's call: future builds come from this
-architecture). Crew 0.2 ships from `release/0.2` (from `497e77981`, with its release gates
-moved there in #254) until production moves; `skills/comet-work` says how each is built.
+architecture); Crew 0.2 was later retired and archived at `archive/crew-0.2`. `skills/comet-work`
+says how each target is built.
 The `crew/zgx-thin-port` branch stays where it was merged.
 
 The first builds from `main` (`728aec7e2`):
@@ -56,8 +56,7 @@ The first builds from `main` (`728aec7e2`):
 - Crew's last upstream import is `a0468502a` (v0.2.129+1, squashed by PR #152),
   not the git merge base v0.2.113. Compare each Crew file with that version, and
   audit dropped Crew lines with `scripts/audit-upstream-port.py` from the Crew
-  repository. The evaluation behind continuing this port, rather than merging
-  upstream into Crew main, is [zgx-migration-evaluation.md](zgx-migration-evaluation.md).
+  repository.
 
 ## Principles
 

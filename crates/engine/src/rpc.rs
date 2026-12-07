@@ -1676,31 +1676,6 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("local import requires a synced workspace".into()))
     }
 
-    /// Crew: the importer for the Crew profile copy `params.source` names.
-    fn crew_importer(&self, params: &serde_json::Value) -> Result<crate::local_import::LocalImporter, RpcError> {
-        let source = params
-            .get("source")
-            .and_then(serde_json::Value::as_str)
-            .filter(|source| !source.is_empty())
-            .ok_or_else(|| RpcError::BadParams("source (a Crew profile copy's folder) is required".into()))?;
-        // Crew: of only the chats made before `createdBefore` (RFC 3339), and
-        // only unarchived ones with `skipArchived` (local_import.rs).
-        let created_before = params
-            .get("createdBefore")
-            .and_then(serde_json::Value::as_str)
-            .map(|time| chrono::DateTime::parse_from_rfc3339(time).map(|time| time.with_timezone(&chrono::Utc)))
-            .transpose()
-            .map_err(|_| RpcError::BadParams("createdBefore must be an RFC 3339 time".into()))?;
-        let skip_archived = params.get("skipArchived").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        Ok(self
-            .local_import
-            .as_ref()
-            .ok_or_else(|| RpcError::Failed("a Crew import needs this person's synced workspace".into()))?
-            .for_crew(std::path::Path::new(source))
-            .map_err(|err| RpcError::Failed(err.to_string()))?
-            .selecting(crate::local_import::CrewSelection { created_before, skip_archived }))
-    }
-
     fn local_project_action_space(&self, space_id: &str) -> Result<Space, RpcError> {
         let space = self
             .workspace
@@ -5089,24 +5064,16 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&value)
             }
-            methods::LOCAL_IMPORT_STATUS | methods::CREW_IMPORT_STATUS => {
-                let importer = if method == methods::CREW_IMPORT_STATUS {
-                    self.crew_importer(&params)?
-                } else {
-                    self.local_importer()?.clone()
-                };
+            methods::LOCAL_IMPORT_STATUS => {
+                let importer = self.local_importer()?.clone();
                 let status = tokio::task::spawn_blocking(move || importer.status())
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&status)
             }
-            methods::IMPORT_LOCAL_WORKSPACE | methods::IMPORT_CREW_PROFILE => {
-                let importer = if method == methods::IMPORT_CREW_PROFILE {
-                    self.crew_importer(&params)?
-                } else {
-                    self.local_importer()?.clone()
-                };
+            methods::IMPORT_LOCAL_WORKSPACE => {
+                let importer = self.local_importer()?.clone();
                 // Progress rides an unbounded channel: the importer is
                 // blocking (sqlite + fs) and must never wedge on a slow
                 // viewer; items are tiny and bounded by the chat count.
@@ -5124,7 +5091,6 @@ impl RpcService for EngineRpc {
                             "importedChats": 0, "importedSpaces": 0,
                             "skippedChats": 0, "skippedSpaces": 0,
                             "journalsCopied": 0, "ledgerRowsMerged": 0,
-                            "refreshedChats": 0, "refreshDeferred": 0,
                             "errors": [format!("{err}")],
                         }));
                     }

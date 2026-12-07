@@ -502,9 +502,8 @@ impl EngineCore {
             agent_accounts_config.codex_home.clone()
         };
         sessions.set_generated_images(uploads.clone(), codex_home.join("generated_images"));
-        // Crew: a person's Scaffold profile takes a Crew profile copy asked for
-        // by name, never its data dir's local profile; a sandbox host's
-        // (device credential) imports nothing.
+        // Crew: a person's Scaffold profile never imports its data dir's
+        // local profile; a sandbox host's (device credential) imports nothing.
         let imports = profile.scope() == WorkspaceScope::Synced
             && (!profile.managed_scaffold() || profile.device_id_override().is_none());
         let local_import = imports.then(|| {
@@ -519,7 +518,6 @@ impl EngineCore {
                 uploads.clone(),
                 !profile.managed_scaffold(),
             )
-            .with_doc_host(doc_host.clone())
         });
         // Logins started from another device publish their callback port to
         // the P2P service, which serves it to that device alone.
