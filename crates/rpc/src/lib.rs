@@ -252,11 +252,6 @@ pub mod methods {
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
     /// One-time local→synced profile import: run it (stream of progress items).
     pub const IMPORT_LOCAL_WORKSPACE: &str = "ImportLocalWorkspace";
-    /// Crew: what a Crew 0.2 profile copy (`{source}` under the data dir's
-    /// `imports/`) would bring (unary; `LocalImportStatus`'s shape).
-    pub const CREW_IMPORT_STATUS: &str = "CrewImportStatus";
-    /// Crew: import a Crew 0.2 profile copy (`ImportLocalWorkspace`'s stream).
-    pub const IMPORT_CREW_PROFILE: &str = "ImportCrewProfile";
     /// Crew: start a round of tasks on Scaffold's Board, led by a chat
     /// hosted here (`{chatId, tasks, settings?, agents?, requestId}`; the
     /// engine's `crew_board.rs`). Unary: the board as it then stands.
@@ -803,10 +798,6 @@ pub fn local_only(method: &str) -> bool {
         method,
         methods::ACCESS_TOKEN
             | methods::UPDATE_ACCESS_TOKEN
-            // A Crew profile copy is a folder on this device, imported into
-            // this device's account by its own app.
-            | methods::CREW_IMPORT_STATUS
-            | methods::IMPORT_CREW_PROFILE
             // Crew: a board is led with this device's own Scaffold sign-in
             // and kept in its lead chat's folder here.
             | methods::BOARD_START

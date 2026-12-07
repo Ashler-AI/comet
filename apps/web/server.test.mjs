@@ -106,7 +106,7 @@ test('real health requires authority and all native snapshots; private native op
   assert.equal(JSON.stringify(state).includes('private-grant'), false);
   assert.equal(JSON.stringify(state).includes('opaque-edge-owner'), false);
   const native = new URL((await (await f.get('/api/native-open')).json()).url);
-  assert.equal(native.protocol, 'comet-staging:');
+  assert.equal(native.protocol, 'crew-zgx-canary:');
   assert.equal(native.hostname, 'scaffold');
   assert.equal(native.pathname, '/ashler-staging/ashler-staging/session-a/sandbox-a');
   assert.equal(native.username + native.password + native.search + native.hash, '');
@@ -119,10 +119,10 @@ test('real health requires authority and all native snapshots; private native op
   assert.equal((await f.get('/api/native-open')).status, 503);
 });
 
-// Failure mode (2026-11-21): production sessions linked to comet-staging://, which opens
-// Crew Staging, an app signed in to another project that cannot show them.
+// Failure mode (2026-11-21): production sessions linked to staging scheme, which opens
+// the staging app signed in to another project that cannot show them.
 test('native opening targets the Crew app signed in to the session project', async t => {
-  for (const [project, protocol] of [['ashler-production', 'comet:'], ['ashler-staging', 'comet-staging:']]) {
+  for (const [project, protocol] of [['ashler-production', 'crew:'], ['ashler-staging', 'crew-zgx-canary:']]) {
     const f = await fixture(t, true, { ...profile, projectId: project, deploymentId: project });
     const { url } = await (await f.get('/api/native-open')).json();
     assert.ok(isSessionLink(url), `the page offers ${url}`);

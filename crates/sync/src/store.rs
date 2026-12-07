@@ -1409,8 +1409,6 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             applied_at INTEGER NOT NULL
          ) STRICT",
     )?;
-    // Crew: a store Crew 0.2.x numbered past the shared migrations (crew_store.rs).
-    crew_store::reconcile(conn)?;
     let current: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
@@ -1429,8 +1427,6 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         tx.commit()?;
     }
-    // Crew: its own schema stays on every store, for a rollback to 0.2.x.
-    crew_store::ensure_crew_schema(conn)?;
     Ok(())
 }
 
@@ -1458,9 +1454,6 @@ fn apply_migration(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<(), Stor
     }
     Ok(())
 }
-
-#[path = "crew_store.rs"]
-mod crew_store;
 
 /// Fold and truncate a bloated WAL, then reclaim free pages if they dominate
 /// the file. Every step is best-effort — failures (including SQLITE_BUSY from
