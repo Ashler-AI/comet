@@ -281,12 +281,17 @@ impl CrewInference {
     /// what Agent Auth can route, each with the account choice of its
     /// provider (OMP's models span two). Its default is kept for a run that
     /// names no model.
-    pub(crate) async fn offer(&self, harness: HarnessId, mut models: Vec<Model>) -> Result<Vec<Model>, String> {
+    pub(crate) async fn offer(&self, harness: HarnessId, models: Vec<Model>) -> Result<Vec<Model>, String> {
         self.serves(harness)?;
         // Its own login's models, as its CLI lists them.
         if self.own_login(harness) {
             return Ok(models);
         }
+        self.offer_managed(harness, models).await
+    }
+
+    pub(crate) async fn offer_managed(&self, harness: HarnessId, mut models: Vec<Model>) -> Result<Vec<Model>, String> {
+        self.serves(harness)?;
         models.retain(|model| relay::routable(harness, &model.id));
         self.mark_default(harness, &mut models).await;
         self.keep_default(harness, &models);

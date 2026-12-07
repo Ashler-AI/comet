@@ -1303,9 +1303,43 @@ impl EngineRpc {
                         ),
                     })));
                 }
-                // Crew: a sandbox's OMP lists this engine's own catalog, never
-                // the edge's or an agent's fallback.
+                // Crew: Cloud Antigravity runs on shared Agent Auth accounts in
+                // sandboxes, so desktop local sign-in failure falls back to static
+                // models with `crewAccountId` choices. Other Cloud harnesses use
+                // this engine's own catalog.
                 if self.crew_cloud.is_some() {
+                    if p.harness == HarnessId::Antigravity {
+                        let crew = self.registry.crew_inference();
+                        if let Some(crew) = &crew
+                            && let Err(error) = crew.serves(p.harness)
+                        {
+                            return Some(Err(RpcError::Failed(error)));
+                        }
+                        let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
+                        let harness = match self.registry.resolve(p.harness) {
+                            Ok(harness) => harness,
+                            Err(e) => return Some(Err(RpcError::Failed(e.to_string()))),
+                        };
+                        let models = match crate::model_catalogs::list_with_lease(
+                            self.repos.data_dir(),
+                            harness.clone(),
+                            p.force,
+                            Some(lease),
+                        )
+                        .await
+                        {
+                            Ok(models) if !models.is_empty() => models,
+                            _ => harness.fallback_models(),
+                        };
+                        let models = match crew {
+                            Some(crew) => match crew.offer_managed(p.harness, models).await {
+                                Ok(models) => models,
+                                Err(error) => return Some(Err(RpcError::Failed(error))),
+                            },
+                            None => models,
+                        };
+                        return Some(RpcReply::value(&models));
+                    }
                     return Some(self.handle(method, local(&[])).await);
                 }
                 // What Cloud's machines run: the edge's list for the accounts
@@ -3749,7 +3783,7 @@ impl RpcService for EngineRpc {
             if (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
                 || crate::cloud_accounts::is_cloud_accounts_target(&target)
                 || (self.crew_cloud.is_some() && crate::crew_cloud::is_sandbox_host(&target)))
-                && let Some(reply) = self.answer_for_cloud(&target, method, &params).await
+                && let Some(reply) = Box::pin(self.answer_for_cloud(&target, method, &params)).await
             {
                 return reply;
             }
