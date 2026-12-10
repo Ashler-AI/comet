@@ -32,11 +32,13 @@ Ported from Crew main (`crates/engine/src/{devbox,boat_lease}.rs`, the device ro
   Settings → Devices offers Wake on an away devbox, and a send wakes a sleeping Boat box itself
   ("Wake on send" below).
 - **The provider CLI on a desktop**: a desktop engine runs with its agents' home (`<data dir>/home`)
-  and a bare `PATH`. It looks for the CLI on `PATH`, then in that home's and the account's
-  `~/.local/bin` (where Boat's installer puts it), then in Homebrew's. Boat keeps its sign-in under
-  the home it runs with (`~/Library/Application Support/ascii/boat` on macOS). When only the
-  account's home has one, as with Crew.app, whose agents' home was never signed in to Boat, the CLI
-  runs there.
+  and a bare `PATH`. Boat keeps its sign-in under the home it runs with
+  (`~/Library/Application Support/ascii/boat` on macOS). When only the account's home has one, as
+  with Crew.app, whose agents' home was never signed in to Boat, the CLI runs there. The engine
+  looks for the CLI on `PATH`, then in the account's `~/.local/bin` (where Boat's installer puts
+  it), then in Homebrew's. The agents' home's `~/.local/bin` comes after the account's, and only
+  when the CLI runs with that home's own sign-in: the agents can write there, and the person's
+  sign-in must never run a copy they put there.
 - **Sign-in on the box**: the Scaffold sign-in loopback takes `ZERON_CALLBACK_PORT` when it's
   set (the devbox channel's `27661`), so the owner's browser reaches it through a forward set up
   beforehand. `login` needs an interactive terminal (`boat ssh`).
@@ -53,20 +55,28 @@ What a sleeping box lacks is someone to start it.
 
 - **When**: the desktop's remote-wake delivery (`doc_host_delivery.rs`) reads the Edge's answer to
   the send's nudge. `delivered: false` (no host connected), or a 404 from a device room no host has
-  claimed, wakes the box at once. A connected host is looked at again 90 s later, because the Edge
-  counts a silent host live for 75 s. If the message still waits and the device's presence isn't
-  live by then, the box is woken.
-- **Which sends**: a run or a steer the host hasn't taken. An interrupt wakes nothing, and neither
-  does a message the box took in the meantime.
+  claimed, wakes the box at once.
+  - A connected host isn't proof the box is up: the Edge counts a silent host live for 75 s. So
+    the chat is looked at from 90 s after its latest send, then every 30 s for up to 30 min after
+    that send.
+  - Once nothing waits there, the chat is left alone. Once the device's presence stops, the box is
+    woken. A live box may hold a message in its queue behind a long turn and stop during it.
+  - The desktop calls a box asleep only while its own registry room is connected: with the room
+    down, every device's presence looks stale.
+- **Which messages**: the runs and steers the host hasn't taken and that haven't expired, the
+  chat's queued rows, and sends the desktop still holds while their attachments upload. An
+  interrupt wakes nothing, and neither does a message the box took in the meantime.
+- **Once per message**: a send's nudge is retried until its rows reach the Edge, and for as long
+  as the device room is unclaimed (every 16 s). A box that stops again before taking a message
+  isn't woken for that message again. A message that wasn't waiting before wakes it again.
 - **How**: the same wake as Settings → Devices (`wake_signed_in`), with the desktop's own Boat
-  sign-in, one per device at a time.
-  - A failure that waiting can fix is tried again, backing off from 30 s to 5 min, for up to 30 min
-    after the latest send. Examples: Boat still saving the machine after a stop, or a step out of
-    time.
-  - Any other failure is logged (`crew: a send's devbox wasn't woken`), and a later send tries
-    again.
-  - Sends within 30 s of a wake's end leave the box alone, because a send's nudge is retried until
-    its rows reach the Edge.
+  sign-in. One wake runs per device at a time; wakes of different devices don't wait on each
+  other.
+  - A failure that may pass is tried again, backing off from 30 s to 5 min, for up to 30 min after
+    the latest new message. Examples: Boat still saving the machine after a stop or in a state it
+    may leave, a step out of time, a provider command that failed.
+  - A refusal (Boat's sign-in, billing) is logged (`crew: a send's devbox wasn't woken`). A new
+    message tries again.
 - **Who wakes**: a person's desktop on a build with a devbox channel (Crew zgx Canary, Crew.app),
   signed in to a synced workspace. Never a devbox, a Cloud runner or a sandbox host. A send that no
   desktop makes, such as one from the phone or the web, wakes nothing.

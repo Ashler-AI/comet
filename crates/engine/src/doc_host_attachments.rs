@@ -72,6 +72,36 @@ impl DocHost {
     /// in its doc, then what this device still holds for it.
     pub fn waiting_messages(&self, chat_id: &str) -> Result<Vec<WaitingMessage>, EngineError> {
         let handle = self.open(chat_id)?;
+        self.waiting_in(&handle, chat_id)
+    }
+
+    /// What a send's devbox wake waits on (`crate::devbox_send_wake`), by
+    /// message id: the chat's runs and steers its host hasn't taken and that
+    /// haven't expired, its queued rows, and what this device still holds for
+    /// it. Read in the background, so the chat's sync isn't brought forward.
+    pub(crate) fn messages_for_host(
+        &self,
+        chat_id: &str,
+    ) -> Result<std::collections::HashSet<String>, EngineError> {
+        let handle = self.open_local(chat_id)?;
+        let now = now_ms();
+        let mut ids: std::collections::HashSet<String> = self
+            .waiting_in(&handle, chat_id)?
+            .into_iter()
+            .filter(|message| message.expires_at.is_none_or(|at| at > now))
+            // A held send keeps its message's id in the chat, as a queued
+            // row does in the run it becomes.
+            .map(|message| message.message_id.unwrap_or(message.id))
+            .collect();
+        ids.extend(handle.doc.read_queue()?.into_iter().map(|row| row.id));
+        Ok(ids)
+    }
+
+    fn waiting_in(
+        &self,
+        handle: &ChatDocHandle,
+        chat_id: &str,
+    ) -> Result<Vec<WaitingMessage>, EngineError> {
         let pending: Vec<_> = handle
             .doc
             .read_commands()?

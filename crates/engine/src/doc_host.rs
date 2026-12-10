@@ -1781,7 +1781,8 @@ impl DocHost {
     /// Crew: a send to `chat` reached the Edge for its host `target`, which
     /// had that host connected (`connected`) or not. A Scaffold sandbox's
     /// host that wasn't has its sandbox woken (crew_cloud.rs); a Boat
-    /// devbox's is woken, or looked at again if it was (devbox_send_wake.rs).
+    /// devbox's is woken, or looked at while the chat's messages wait if it
+    /// was (devbox_send_wake.rs).
     pub(crate) fn crew_wake(&self, chat: &str, target: &str, connected: bool) {
         if crate::crew_cloud::is_sandbox_host(target) {
             if !connected && let Some(crew) = self.inner.crew_cloud.get().and_then(std::sync::Weak::upgrade) {
@@ -1795,9 +1796,9 @@ impl DocHost {
         let host = Arc::downgrade(&self.inner);
         let waiting_chat = chat.to_owned();
         let waiting: crate::devbox_send_wake::Waiting = Arc::new(move || {
-            host.upgrade().is_some_and(|inner| {
-                DocHost { inner }.waiting_messages(&waiting_chat).is_ok_and(|messages| !messages.is_empty())
-            })
+            host.upgrade()
+                .and_then(|inner| DocHost { inner }.messages_for_host(&waiting_chat).ok())
+                .unwrap_or_default()
         });
         devboxes.sent(chat, target, connected, waiting);
     }
