@@ -337,6 +337,35 @@ The owner chose "Release it": #276, without relaunching the canary.
   the `harness` pool, then one Workers deploy of #21114, #21189, #21193 and #21101. It was done
   by 17:33Z ("Crew updates since", `0.3.20-zgx.14`).
 
+### Release of 2026-12-10
+
+The owner chose "Tag a production release" for wake on send, then asked for the gate to be
+approved for them.
+
+- **Build.** `crew-zgx-production-20261210-1` on `main` `23c89ec79` (#285). Canary
+  `crew-zgx-canary-20261210-1` (run 48618634501) shipped that commit first. `main`'s tip already
+  had #286–#288, which no canary had shipped, so the tag couldn't go there. Run 48627846406 built,
+  signed and notarized `Crew.app` (`CrewSourceCommit` 23c89ec79).
+- **Queue.** Production runs share one concurrency group. `crew-zgx-production-20261207-3`
+  (run 47890605429, `b720beab9`, #283) had waited at the gate since 2026-12-07, so the new run
+  stayed pending behind it. Its commit is an ancestor of `23c89ec79`. It was cancelled on the
+  owner's instruction.
+- **Publish.** `0.3.20-zgx.20261210.1` (sha256 `0ef22660…`) went to
+  `crew-zgx-production-releases` at 20:43Z, after `comet-production`'s gate was approved on the
+  owner's instruction. It replaced `0.3.20-zgx.20261207.1` (`crew-zgx-production-20261207-1`,
+  run 47763743099, `47a617f04`) in production's manifest.
+- **What it changes** since `0.3.20-zgx.20261207.1`:
+  - #281 retires Crew 0.2's workflows, import tools, compat store and docs.
+  - #282 clears stale model options and ignores a cross-provider `crewAccountId`.
+  - #283 keeps chat creation tools available in Antigravity.
+  - #284 and #285 make a message sent to a chat on a stopped Boat devbox wake the box
+    ([crew-devboxes.md](crew-devboxes.md), "Wake on send").
+- **Not checked live.** Wake on send hasn't run outside its tests yet:
+  - The owner's devboxes run only the canary's channel.
+  - The canary's engine still ran `0.3.20-zgx.20261207.3`: it restarts only once no chat is
+    running, and the owner chose to restart it later.
+  - The owner's `Crew.app` finds the release within the hour and installs it on quit.
+
 ## Retiring Crew 0.2
 
 *Added 2026-12-04, at the owner's request to get rid of the code that isn't zgx; completed
