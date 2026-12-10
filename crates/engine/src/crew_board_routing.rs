@@ -8,9 +8,11 @@
 //! - which chats are scored ([`select_candidates`]: chats with work in flight
 //!   first, then the most recently used) and what each says ([`chat_card`]);
 //! - what each answer means ([`RouteDecision`]): a reply follows its thread's
-//!   chats without a call; a spent budget or no answer in time leaves the
-//!   message on the Board (`agent-board inbox` still lists it); an Edge that
-//!   doesn't route means every chat gets it, as before routing;
+//!   chats without a call; a spent budget leaves the message on the Board
+//!   (`agent-board inbox` still lists it), as does a message that was already
+//!   old when routing first saw it ([`BACKLOG_AGE`]); an Edge that doesn't
+//!   route, doesn't answer in time or refuses the request means every chat
+//!   gets it, as before routing;
 //! - which decided messages a chat's turn carries ([`select_for_chat`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,13 +35,20 @@ pub const MAX_ROUTES_PER_MESSAGE: usize = 5;
 pub const HUMAN_DECISION_THRESHOLD: f64 = 0.5;
 /// Most routed messages one turn carries.
 pub const ROUTED_REMINDER_MAX_ITEMS: usize = 3;
-/// How long a message is retried before it's left on the Board unrouted.
+/// Most messages one turn carries in all, as before routing.
+pub const REMINDER_MAX_ITEMS: usize = 15;
+/// How long a message is retried before it goes to every chat, as before routing.
 pub const DECISION_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// How long a chat's turn waits for an undecided message before going on
 /// past it (a router that stopped answering never holds delivery for good).
 pub const HOLD_LIMIT: Duration = Duration::from_secs(15 * 60);
-/// How long an Edge that doesn't route is believed before it's asked again.
+/// How long an Edge that doesn't route, or stopped answering, is believed
+/// before it's asked again.
 pub const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(30 * 60);
+/// A message that had been in the inbox this long when routing first saw it
+/// isn't scored: a first start, or turning Agent Board back on, would
+/// otherwise score the whole unread backlog.
+pub const BACKLOG_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a spent budget is believed before it's asked again (the end of
 /// the UTC day comes first when it's nearer).
 pub const EXHAUSTED_RECHECK: Duration = Duration::from_secs(30 * 60);
@@ -232,7 +241,8 @@ pub enum RouteDecision {
         #[serde(default)]
         sticky: bool,
     },
-    /// The Edge doesn't route: every chat, as before routing.
+    /// Every chat, as before routing: the Edge doesn't route, didn't answer
+    /// before [`DECISION_DEADLINE`], or refused the request.
     Everyone,
     /// Left on the Board: no chat's turn carries it.
     Unrouted { reason: UnroutedReason },
@@ -243,10 +253,8 @@ pub enum RouteDecision {
 pub enum UnroutedReason {
     /// The day's routing budget is spent.
     BudgetExhausted,
-    /// No answer before [`DECISION_DEADLINE`].
-    NoAnswer,
-    /// The Edge refused the request itself.
-    Rejected,
+    /// Already [`BACKLOG_AGE`] old when routing first saw it.
+    Backlog,
 }
 
 impl RouteDecision {
@@ -271,8 +279,8 @@ pub struct ThreadRoutes {
     pub updated_at: i64,
 }
 
-/// What a chat was asked: its first prompt, and (once there's another) its
-/// latest, each on one line and clipped.
+/// What a chat was asked, each on one line and clipped: its first prompt
+/// (only when that's the first one routing saw), and its latest after that.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChatPrompts {
@@ -293,8 +301,8 @@ pub struct RoutingState {
 }
 
 impl RoutingState {
-    /// Note a prompt sent to `chat_id`.
-    pub fn note_prompt(&mut self, chat_id: &str, prompt: &str, now_ms: i64) {
+    /// Note a prompt sent to `chat_id`; `first`: it's the chat's first prompt.
+    pub fn note_prompt(&mut self, chat_id: &str, prompt: &str, first: bool, now_ms: i64) {
         let line = one_line(prompt);
         if line.is_empty() {
             return;
@@ -305,14 +313,22 @@ impl RoutingState {
                 prompts.updated_at = now_ms;
             }
             None => {
-                self.prompts.insert(
-                    chat_id.to_string(),
+                let prompts = if first {
                     ChatPrompts {
                         first: clip(&line, CARD_TASK_CHARS),
                         latest: String::new(),
                         updated_at: now_ms,
-                    },
-                );
+                    }
+                } else {
+                    // A chat older than routing here: what it was first
+                    // asked isn't known, so its card names no task.
+                    ChatPrompts {
+                        first: String::new(),
+                        latest: clip(&line, CARD_ASK_CHARS),
+                        updated_at: now_ms,
+                    }
+                };
+                self.prompts.insert(chat_id.to_string(), prompts);
                 prune_by_age(&mut self.prompts, MAX_PROMPTS, |p| p.updated_at);
             }
         }
@@ -326,13 +342,17 @@ impl RoutingState {
             .map(|routes| routes.chats.clone())
     }
 
-    /// Keep `decision` for a message of `thread_id`; its chats join the thread's.
+    /// Keep `decision` for a message of `thread_id`; its chats join the
+    /// thread's. Past [`MAX_DECISIONS`] the oldest decisions go, but never one
+    /// for a message `still_unread`: that would only be decided (and paid
+    /// for) again, over and over.
     pub fn record(
         &mut self,
         message_id: i64,
         thread_id: &str,
         decision: RouteDecision,
         now_ms: i64,
+        still_unread: impl Fn(i64) -> bool,
     ) {
         if let RouteDecision::Routed { chats, .. } = &decision
             && !chats.is_empty()
@@ -353,8 +373,18 @@ impl RoutingState {
             prune_by_age(&mut self.threads, MAX_THREADS, |t| t.updated_at);
         }
         self.decisions.insert(message_id, decision);
-        while self.decisions.len() > MAX_DECISIONS {
-            self.decisions.pop_first();
+        let excess = self.decisions.len().saturating_sub(MAX_DECISIONS);
+        if excess > 0 {
+            let gone: Vec<i64> = self
+                .decisions
+                .keys()
+                .copied()
+                .filter(|id| !still_unread(*id))
+                .take(excess)
+                .collect();
+            for id in gone {
+                self.decisions.remove(&id);
+            }
         }
     }
 }
@@ -399,7 +429,8 @@ pub fn routed_chats(scores: &HashMap<String, f64>) -> Vec<String> {
 /// What a chat's turn carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSelection {
-    /// At most [`ROUTED_REMINDER_MAX_ITEMS`], oldest first.
+    /// Oldest first: at most [`ROUTED_REMINDER_MAX_ITEMS`] routed to this
+    /// chat, and [`REMINDER_MAX_ITEMS`] in all.
     pub ids: Vec<i64>,
     /// Every message for this chat up to the first undecided one, `ids` included.
     pub deliverable: usize,
@@ -409,7 +440,9 @@ pub struct ChatSelection {
 
 /// Walk the unread messages after `cursor`, oldest first: carry the ones
 /// decided for `chat_id`, pass over the rest, and stop at the first one
-/// still `held` for a decision (the cursor can't move past it).
+/// still `held` for a decision (the cursor can't move past it). Once a cap
+/// is reached nothing later is carried, so the cursor never moves past a
+/// message this chat hasn't been shown.
 pub fn select_for_chat(
     chat_id: &str,
     cursor: i64,
@@ -422,13 +455,20 @@ pub fn select_for_chat(
         deliverable: 0,
         new_cursor: cursor,
     };
+    let mut routed = 0;
+    let mut full = false;
     for id in unread.into_iter().filter(|id| *id > cursor) {
         match decisions.get(&id) {
             Some(decision) if decision.delivers_to(chat_id) => {
                 selection.deliverable += 1;
-                if selection.ids.len() < ROUTED_REMINDER_MAX_ITEMS {
+                let is_routed = matches!(decision, RouteDecision::Routed { .. });
+                full = full
+                    || selection.ids.len() >= REMINDER_MAX_ITEMS
+                    || (is_routed && routed >= ROUTED_REMINDER_MAX_ITEMS);
+                if !full {
                     selection.ids.push(id);
                     selection.new_cursor = id;
+                    routed += usize::from(is_routed);
                 }
             }
             Some(_) => {}
@@ -437,6 +477,13 @@ pub fn select_for_chat(
         }
     }
     selection
+}
+
+/// Whether a message that reached the inbox at `delivered_at_ms` was
+/// already [`BACKLOG_AGE`] old when routing first saw it. Unknown: no.
+pub fn is_backlog(delivered_at_ms: Option<i64>, first_seen_ms: i64) -> bool {
+    delivered_at_ms
+        .is_some_and(|at| first_seen_ms.saturating_sub(at) >= BACKLOG_AGE.as_millis() as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +539,8 @@ pub enum ScoreOutcome {
     Unavailable(String),
     /// The person's routing budget is spent for the day.
     BudgetExhausted,
-    /// The request itself was refused: asking again won't help.
+    /// The request itself was refused: asking again won't help (the
+    /// message goes to every chat instead).
     Rejected(String),
     /// Try again later.
     Retry(String),
@@ -533,7 +581,9 @@ pub fn classify_score_response(status: u16, body: &str) -> ScoreOutcome {
         503 if error == "board_routing_unavailable" => {
             ScoreOutcome::Unavailable("no TypeSafe key on the Edge".into())
         }
-        429 => ScoreOutcome::BudgetExhausted,
+        // Only the Edge's own budget answer: a 429 from anything in between
+        // (a rate limit) is worth another try.
+        429 if error == "board_routing_budget_exhausted" => ScoreOutcome::BudgetExhausted,
         400 | 413 => ScoreOutcome::Rejected(format!("HTTP {status} {error}")),
         _ => ScoreOutcome::Retry(format!("HTTP {status} {error}")),
     }
@@ -637,7 +687,7 @@ mod tests {
     #[test]
     fn cards_carry_title_place_task_latest_ask_and_preview_on_one_line() {
         let mut state = RoutingState::default();
-        state.note_prompt("c1", "  Fix the crew-web\nbrowser send 503  ", 1);
+        state.note_prompt("c1", "  Fix the crew-web\nbrowser send 503  ", true, 1);
         let mut chat = candidate("c1", true, 1);
         chat.title = Some("Browser send".into());
         chat.repo = Some("ashler-platform".into());
@@ -647,8 +697,8 @@ mod tests {
             chat_card(&chat, state.prompts.get("c1")),
             "\"Browser send\" · ashler-platform · fix/browser-send · task: Fix the crew-web browser send 503 · latest: Opened PR #15620 waiting on review"
         );
-        state.note_prompt("c1", "ship it to staging", 2);
-        state.note_prompt("c1", "   ", 3);
+        state.note_prompt("c1", "ship it to staging", false, 2);
+        state.note_prompt("c1", "   ", false, 3);
         let prompts = &state.prompts["c1"];
         assert_eq!(prompts.first, "Fix the crew-web browser send 503");
         assert_eq!(prompts.latest, "ship it to staging");
@@ -656,10 +706,16 @@ mod tests {
         assert!(chat_card(&chat, Some(prompts)).contains(" · latest ask: ship it to staging · "));
 
         let long = "x".repeat(400);
-        state.note_prompt("c2", &long, 1);
+        state.note_prompt("c2", &long, true, 1);
         assert_eq!(
             state.prompts["c2"].first.chars().count(),
             CARD_TASK_CHARS + 1
+        );
+        // A chat whose first prompt routing never saw names no task.
+        state.note_prompt("c5", "continue", false, 1);
+        assert_eq!(
+            chat_card(&candidate("c5", false, 0), state.prompts.get("c5")),
+            "\"chat c5\" · latest ask: continue"
         );
         assert_eq!(chat_card(&candidate("c3", false, 0), None), "\"chat c3\"");
         let untitled = RouteCandidate {
@@ -729,6 +785,17 @@ mod tests {
             classify_score_response(429, r#"{"error":"board_routing_budget_exhausted"}"#),
             ScoreOutcome::BudgetExhausted
         );
+        // Anyone else's 429 (a rate limit on the way) is worth another try.
+        for body in [
+            "",
+            "<html>Too Many Requests</html>",
+            r#"{"error":"rate_limited"}"#,
+        ] {
+            assert!(matches!(
+                classify_score_response(429, body),
+                ScoreOutcome::Retry(_)
+            ));
+        }
         assert!(matches!(
             classify_score_response(400, "{}"),
             ScoreOutcome::Rejected(_)
@@ -829,10 +896,51 @@ mod tests {
                 new_cursor: 0
             }
         );
+
+        // What went to every chat comes fifteen a turn, as before routing.
+        let everyone: BTreeMap<i64, RouteDecision> =
+            (1..=20).map(|id| (id, RouteDecision::Everyone)).collect();
+        let z = select_for_chat("z", 0, 1..=20, &everyone, |_| false);
+        assert_eq!(z.ids, (1..=15).collect::<Vec<_>>());
+        assert_eq!((z.deliverable, z.new_cursor), (20, 15));
+
+        // Past a cap nothing later is carried, so the cursor can't skip the
+        // routed message that didn't fit.
+        let mut mixed: BTreeMap<i64, RouteDecision> =
+            (1..=4).map(|id| (id, routed(&["a"]))).collect();
+        mixed.insert(5, RouteDecision::Everyone);
+        let a = select_for_chat("a", 0, 1..=5, &mixed, |_| false);
+        assert_eq!(
+            a,
+            ChatSelection {
+                ids: vec![1, 2, 3],
+                deliverable: 5,
+                new_cursor: 3
+            }
+        );
+        let mut mixed: BTreeMap<i64, RouteDecision> =
+            (1..=14).map(|id| (id, RouteDecision::Everyone)).collect();
+        mixed.insert(15, routed(&["a"]));
+        mixed.insert(16, routed(&["a"]));
+        let a = select_for_chat("a", 0, 1..=16, &mixed, |_| false);
+        assert_eq!(a.ids, (1..=15).collect::<Vec<_>>());
+        assert_eq!((a.deliverable, a.new_cursor), (16, 15));
+    }
+
+    #[test]
+    fn only_messages_already_a_day_old_when_first_seen_are_backlog() {
+        let day_ms = BACKLOG_AGE.as_millis() as i64;
+        let seen = 10 * day_ms;
+        assert!(is_backlog(Some(seen - day_ms), seen));
+        assert!(!is_backlog(Some(seen - day_ms + 1), seen));
+        assert!(!is_backlog(None, seen));
+        // A clock behind the server's never makes a message old.
+        assert!(!is_backlog(Some(seen + 60_000), seen));
     }
 
     #[test]
     fn threads_remember_their_chats_and_old_state_is_pruned() {
+        let read = |_: i64| false;
         let mut state = RoutingState::default();
         state.record(
             1,
@@ -843,6 +951,7 @@ mod tests {
                 sticky: false,
             },
             1,
+            read,
         );
         state.record(
             2,
@@ -853,8 +962,9 @@ mod tests {
                 sticky: false,
             },
             2,
+            read,
         );
-        state.record(3, "t2", RouteDecision::Everyone, 3);
+        state.record(3, "t2", RouteDecision::Everyone, 3, read);
         state.record(
             4,
             "t3",
@@ -864,6 +974,7 @@ mod tests {
                 sticky: false,
             },
             4,
+            read,
         );
         assert_eq!(
             state.thread_chats("t1"),
@@ -873,6 +984,9 @@ mod tests {
         assert_eq!(state.thread_chats("t3"), None);
         assert!(state.decisions[&1].human());
 
+        // #2 is still unread: its decision outlives newer ones, or it would
+        // be decided (and scored) again.
+        let unread = |id: i64| id == 2;
         for id in 10..(10 + MAX_DECISIONS as i64) {
             state.record(
                 id,
@@ -883,12 +997,23 @@ mod tests {
                     sticky: false,
                 },
                 id,
+                unread,
             );
         }
         assert_eq!(state.decisions.len(), MAX_DECISIONS);
         assert!(!state.decisions.contains_key(&1));
+        assert!(state.decisions.contains_key(&2));
+        assert!(!state.decisions.contains_key(&10));
         assert_eq!(state.threads.len(), MAX_THREADS);
         assert!(state.thread_chats("t1").is_none());
+
+        // With every one still unread, none goes: the map outgrows the cap
+        // instead (unread is bounded itself).
+        let mut state = RoutingState::default();
+        for id in 0..=(MAX_DECISIONS as i64) {
+            state.record(id, "t", RouteDecision::Everyone, id, |_| true);
+        }
+        assert_eq!(state.decisions.len(), MAX_DECISIONS + 1);
     }
 
     #[test]
@@ -898,15 +1023,16 @@ mod tests {
             7,
             "t",
             RouteDecision::Unrouted {
-                reason: UnroutedReason::NoAnswer,
+                reason: UnroutedReason::Backlog,
             },
             1,
+            |_| false,
         );
-        state.note_prompt("c", "hello", 1);
+        state.note_prompt("c", "hello", true, 1);
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(
             json["decisions"]["7"],
-            serde_json::json!({"kind": "unrouted", "reason": "noAnswer"})
+            serde_json::json!({"kind": "unrouted", "reason": "backlog"})
         );
         assert_eq!(serde_json::from_value::<RoutingState>(json).unwrap(), state);
 

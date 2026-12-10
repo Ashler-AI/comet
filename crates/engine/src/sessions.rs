@@ -1408,11 +1408,11 @@ impl SessionsEngine {
                 bootstrap =
                     self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
-                board_reminder = self
-                    .inner
-                    .crew_agent_board
-                    .get()
-                    .and_then(|b| b.prepare_turn_reminder(chat_id, &request.prompt));
+                board_reminder = self.inner.crew_agent_board.get().and_then(|b| {
+                    b.prepare_turn_reminder(chat_id, &request.prompt, || {
+                        self.is_first_prompt(chat_id, &user_id)
+                    })
+                });
                 let harness_ready = if harness_id == HarnessId::Opencode {
                     delivered.to_owned()
                 } else {
@@ -1950,6 +1950,12 @@ impl SessionsEngine {
         )
     }
 
+    /// [`first_prompt_in`] `chat_id`'s transcript.
+    fn is_first_prompt(&self, chat_id: &str, message_id: &str) -> bool {
+        self.doc_handle(chat_id)
+            .is_ok_and(|handle| first_prompt_in(handle.doc(), message_id))
+    }
+
     /// Push a steer prompt into the live run's mailbox. `NotSteerable` when no live
     /// steerable run exists — the caller (command executor) dispatches a new turn.
     pub async fn steer(
@@ -2011,11 +2017,9 @@ impl SessionsEngine {
             request.attachments = attachments.clone();
             Box::new(request)
         });
-        let board_reminder = self
-            .inner
-            .crew_agent_board
-            .get()
-            .and_then(|b| b.prepare_turn_reminder(chat_id, prompt));
+        let board_reminder = self.inner.crew_agent_board.get().and_then(|b| {
+            b.prepare_turn_reminder(chat_id, prompt, || self.is_first_prompt(chat_id, &user_id))
+        });
         let harness_ready = if harness_id == HarnessId::Opencode {
             delivered.to_owned()
         } else {
@@ -4121,6 +4125,16 @@ impl Inner {
     }
 }
 
+/// Whether `message_id` is its chat's first prompt: no other user message in
+/// `doc`. (Board routing names a chat's task after its first prompt.)
+fn first_prompt_in(doc: &SessionDoc, message_id: &str) -> bool {
+    doc.read_entries().is_ok_and(|entries| {
+        !entries
+            .iter()
+            .any(|entry| entry.role == MessageRole::User && entry.id != message_id)
+    })
+}
+
 /// Format `entries` within [`HISTORY_REPLAY_CHARS`] (newest messages win) in
 /// front of `prompt`, or `None` if `entries` carry no replayable text/tools.
 fn format_history_prompt(
@@ -4979,6 +4993,10 @@ async fn drive_run(
     let device_id = inner.device_id.clone();
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
+    // The sender's own words, before the rewrites below (a revival's
+    // continuation, carried history, provider forms): what titles are made
+    // from, what the Agent Board reads to tell an inter-chat message, and
+    // what Board routing notes.
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let resumed_session = request.resume.clone();
@@ -5327,10 +5345,11 @@ async fn drive_run(
                 match prepared {
                     Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
                     Ok(()) => {
-                        let board_reminder = inner
-                            .crew_agent_board
-                            .get()
-                            .and_then(|b| b.prepare_turn_reminder(&chat_id, &wire_request.prompt));
+                        let board_reminder = inner.crew_agent_board.get().and_then(|b| {
+                            b.prepare_turn_reminder(&chat_id, &user_prompt, || {
+                                first_prompt_in(&doc, &resume_state.user_message_id)
+                            })
+                        });
                         if let Some(reminder) = &board_reminder {
                             wire_request.prompt = reminder.prepend_to(&wire_request.prompt);
                         }

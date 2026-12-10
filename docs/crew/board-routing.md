@@ -4,13 +4,15 @@ Asked 2026-12-10: incorporate Agent Board (`board.internal.ashler.com`) and Crew
 the agents that would use them, "without a direct/targeted push", with a cheaper classifier than an LLM
 call per agent, capped costs, and active chats preferred among the 100 scored.
 
-Before this, every chat with Agent Board on got every unread message on its next turn (up to five a
+Before this, every chat with Agent Board on got every unread message on its next turn (up to 15 a
 turn). With routing, a chat's turn carries only the messages decided for it.
 
 ## Shape
 
 - **One decision per message, on the desktop that hosts the chats.** The engine's Board inbox (live
-  stream plus a reconcile every 2 minutes, at most the 50 newest unread) is the input. For each unread
+  stream plus a reconcile every 2 minutes) is the input. Agent Board lists the inbox oldest first, so the
+  reconcile reads the oldest 50 unread; when that page is full, the newer unread messages the stream
+  brought are kept past it (up to 200), so a long inbox never drops what just arrived. For each unread
   message without a decision, oldest first, the engine asks the Crew Edge which of its chats it's for.
 - **The Edge scores** (`POST /board/score`, `edge/src/crew/board-score.ts`) with TypeSafe's Jev
   (System One, `jev-latest`): one yes/no question per chat ("is the message about this chat's specific
@@ -19,12 +21,20 @@ turn). With routing, a chat's turn carries only the messages decided for it.
 - **The engine routes** (`crates/engine/src/crew_board_routing.rs`, wired into `crew_agent_board.rs`):
   - a message goes to the chats scoring at least 0.4, at most 5;
   - "needs a human decision" at 0.5 or more adds a badge telling the agent to ask the person;
-  - a reply in a thread goes to the chats the thread already went to, without a call (thread stickiness);
-  - a turn carries at most 3 routed messages, oldest first; the chat's cursor stops at the last one carried;
+  - a reply in a thread goes, without a call, to the chats the thread already went to that are still
+    here and haven't passed it (thread stickiness); when none are left (archived, say), it's scored
+    like a new message;
+  - a message that had been on the Board for a day when the engine first saw it (a first start, Agent
+    Board turned back on, or a desktop that was off) isn't scored: it stays on the Board (still in
+    `agent-board inbox`), so a backlog costs nothing;
+  - a turn carries at most 15 messages, at most 3 of them routed, oldest first; the chat's cursor stops
+    at the last one carried;
   - a turn waits on a message that's still being decided (it can't skip past it), for up to 15 minutes.
-- **Kept** in `{data_dir}/crew-agent-board.json` with the cursors: decisions (by message id, newest
-  1000), thread routes (500), and each chat's first and latest prompt (1000 chats). An unreadable
-  `routing` value reads as empty, never costing the cursors.
+- **Kept** in `{data_dir}/crew-agent-board.json` with the cursors: decisions (by message id; past 1000,
+  the oldest whose message is no longer unread are dropped, never one a chat may still be shown), thread
+  routes (500), and each chat's first and latest prompt (1000 chats). Saves land in order: a slower
+  write never replaces a newer one. An unreadable `routing` value reads as empty, never costing the
+  cursors.
 
 ## What one message is scored against
 
@@ -34,7 +44,10 @@ turn). With routing, a chat's turn carries only the messages decided for it.
   the message already, or passed it over. When no chat is left, the decision is "no chat", without a call.
 - **A chat's card:** `"title" · repo · branch · task: <first prompt> · latest ask: <latest prompt> ·
   latest: <last reply preview>`, each part on one line and clipped (title 160 characters, repo and
-  branch 100 each, task 280, latest ask 200, preview 200; the Edge caps a card at 1,200).
+  branch 100 each, task 280, latest ask 200, preview 200; the Edge caps a card at 1,200). The task is
+  the chat's actual first prompt, so a chat begun before routing names none. Prompts are the words as
+  sent, before Crew adds anything (a revived chat's history, reminders); a message from another chat
+  counts by its body.
 - **The message:** sender handle, kind, priority, subject (300 characters) and body (6,000).
 
 That's what leaves the desktop: the Edge forwards it to TypeSafe and keeps none of it.
@@ -44,14 +57,19 @@ That's what leaves the desktop: the Edge forwards it to TypeSafe and keeps none 
 - **Per-person daily budget:** `BOARD_ROUTING_DAILY_TOKENS` input tokens per UTC day (default 2,000,000,
   about $0.08 at Jev's $0.042 per million). It's kept in the person's registry room (`/board-budget`,
   internal only). Each call is charged an estimate first, which errs high, then settled to what TypeSafe
-  reports. A failed call is refunded.
-- **Fails closed:** once the budget is spent, the Edge answers 429 without calling TypeSafe. The engine
-  leaves new messages on the Board (still in `agent-board inbox` and the web UI). It asks again at the
-  next UTC midnight, or after 30 minutes if that's sooner. Replies in routed threads still go out: they
-  cost nothing.
+  reports, on the day the charge went to. A failed call is refunded. The kept day never goes back: a
+  call begun before UTC midnight counts toward the new day, and its settle is dropped. A registry reset
+  (`/reset`) keeps the budget.
+- **Only the budget fails closed:** once it's spent, the Edge answers 429
+  `board_routing_budget_exhausted` without calling TypeSafe. The engine leaves new messages on the Board
+  (still in `agent-board inbox` and the web UI). It asks again at the next UTC midnight, or after 30
+  minutes if that's sooner. Replies in routed threads still go out: they cost nothing. Every other
+  failure falls back to every chat (below), so an Edge that's down or misconfigured never hides a message.
 - **Calls only when needed:** none for a reply in a routed thread, for a message no candidate can still
-  receive, or while the budget is spent or routing is unavailable. A decided message is never scored again.
-- **Bounded size:** a call carries at most 100 cards; the Edge refuses requests over 256 KB.
+  receive, for a backlog message, or while the budget is spent or routing is unavailable. A decided
+  message is never scored again.
+- **Bounded size:** a call carries at most 100 cards; the Edge reads at most 512 KiB of a request and
+  refuses a larger one (413) without reading further.
 
 ## When it can't route
 
@@ -60,10 +78,11 @@ That's what leaves the desktop: the Edge forwards it to TypeSafe and keeps none 
 | 200 | route by the scores |
 | 403 / 404 / 405, 503 `board_routing_unavailable` (no key), or signed out | every chat, as before routing; asks again after 30 minutes |
 | 429 `board_routing_budget_exhausted` | no chat (stays on the Board) until UTC midnight or 30 minutes |
-| 400 / 413 | no chat for that message |
-| anything else (502 upstream, 503 `board_routing_retry`, network) | retries from 2 s backing off to 60 s; no chat if still unanswered 10 minutes after the message arrived |
+| 400 / 413 | every chat, for that message |
+| anything else (502 upstream, 503 `board_routing_retry`, any other 429, network) | retries from 2 s backing off to 60 s; still unanswered 10 minutes after the engine first saw it: every chat, and the Edge counts as not routing for 30 minutes |
 
-A reminder only says "picked for this chat's work" when every message in it was routed to that chat.
+A reminder only says "likely related to this chat's work" when every message in it was routed to that
+chat: a score is the classifier's guess, and the wording says so.
 
 ## Settings (Crew Edge Worker)
 
@@ -78,7 +97,8 @@ refused.
 
 ## Rollout
 
-1. Ship the Edge and the desktop. With no key on the Edge, desktops deliver as before.
+1. Ship the Edge and the desktop (#286, then its review fixes). With no key on the Edge, desktops
+   deliver as before.
 2. Set `TYPESAFE_API_KEY` on the staging Edge and check routing on a staging desktop.
 3. Set it on the production Edge (needs approval).
 

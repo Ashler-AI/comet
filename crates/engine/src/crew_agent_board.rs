@@ -41,7 +41,8 @@ use zeron_proto::{
 use crate::EngineError;
 use crate::auth::{Auth, AuthState};
 use crate::crew_board_routing::{
-    self as routing, BoardScorer, CandidateSource, RouteDecision, ScoreOutcome, UnroutedReason,
+    self as routing, BoardScorer, CandidateSource, REMINDER_MAX_ITEMS, RouteDecision, ScoreOutcome,
+    UnroutedReason,
 };
 
 pub const DEFAULT_AGENT_BOARD_URL: &str = "https://board.internal.ashler.com";
@@ -55,8 +56,13 @@ const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_CURSORS: usize = 1000;
 const SSE_MAX_FRAME_BYTES: usize = 256 * 1024;
-const REMINDER_MAX_ITEMS: usize = 15;
 const REMINDER_MAX_BODY_CHARS: usize = 1200;
+/// Most unread items one `/v1/inbox` read asks for (the inbox lists the
+/// oldest first).
+const INBOX_PAGE_LIMIT: usize = 50;
+/// Most unread items kept past a full inbox page: newer ones that came over
+/// the stream, which the page doesn't reach.
+const MAX_UNREAD_PAST_PAGE: usize = 200;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -293,6 +299,16 @@ struct ServerMessageRecord {
 struct ServerInboxItem {
     status: String,
     message: ServerMessageRecord,
+    /// When it reached this inbox (RFC 3339).
+    #[serde(default)]
+    delivered_at: Option<String>,
+}
+
+impl ServerInboxItem {
+    fn delivered_at_ms(&self) -> Option<i64> {
+        let at = chrono::DateTime::parse_from_rfc3339(self.delivered_at.as_deref()?).ok()?;
+        Some(at.timestamp_millis())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -391,9 +407,18 @@ struct RuntimeState {
     routing_unavailable_until: i64,
     /// Routing: until when the day's budget is believed spent (ms).
     routing_exhausted_until: i64,
+    /// The last snapshot of `persisted` taken to save ([`Self::to_save`]).
+    persist_seq: u64,
 }
 
 impl RuntimeState {
+    /// `persisted` to save, numbered: [`CrewAgentBoard::save`] never writes
+    /// a snapshot over a newer one.
+    fn to_save(&mut self) -> (u64, PersistedAgentBoardState) {
+        self.persist_seq += 1;
+        (self.persist_seq, self.persisted.clone())
+    }
+
     fn snapshot(&self, config: &CrewAgentBoardConfig) -> AgentBoardStatus {
         let enabled = self.persisted.enabled;
         let phase = if !enabled {
@@ -441,6 +466,8 @@ impl RuntimeState {
 struct Inner {
     config: CrewAgentBoardConfig,
     state_path: PathBuf,
+    /// The newest snapshot written to `state_path` ([`CrewAgentBoard::save`]).
+    saved_seq: Mutex<u64>,
     auth: Option<Auth>,
     state: Mutex<RuntimeState>,
     token_cache: AsyncMutex<Option<CachedGcloudToken>>,
@@ -524,6 +551,7 @@ impl CrewAgentBoard {
             routing_pending: BTreeMap::new(),
             routing_unavailable_until: 0,
             routing_exhausted_until: 0,
+            persist_seq: 0,
         };
         let initial_status = initial_runtime.snapshot(&config);
 
@@ -544,6 +572,7 @@ impl CrewAgentBoard {
             inner: Arc::new(Inner {
                 config,
                 state_path,
+                saved_seq: Mutex::new(0),
                 auth,
                 state: Mutex::new(initial_runtime),
                 token_cache: AsyncMutex::new(None),
@@ -643,24 +672,28 @@ impl CrewAgentBoard {
     /// `chat_id`. Caller must call `.commit(board)` only once delivery succeeds.
     ///
     /// Skips disabled states and inter-chat `agent_messages`. With routing on,
-    /// only the items decided for this chat, at most three a turn.
+    /// only the items decided for this chat (at most three routed to it a
+    /// turn, fifteen in all), and `raw_prompt` (the sender's own words) goes
+    /// on the chat's routing card: `first_prompt` says whether it's the
+    /// chat's first, asked only of a chat routing hasn't noted before.
     pub fn prepare_turn_reminder(
         &self,
         chat_id: &str,
         raw_prompt: &str,
+        first_prompt: impl FnOnce() -> bool,
     ) -> Option<PendingBoardReminder> {
-        if zeron_proto::agent_messages::agent_message_sender(raw_prompt).is_some() {
-            return None;
-        }
+        let agent_message = zeron_proto::agent_messages::agent_message_sender(raw_prompt);
         let routed = self.inner.router.get().is_some();
-        let mut guard = lock(&self.inner.state);
-        if !guard.persisted.enabled {
+        if routed {
+            // What another chat asks of this one is this chat's work too.
+            let asked = agent_message.as_ref().map_or(raw_prompt, |(_, body)| *body);
+            self.note_prompt(chat_id, asked, first_prompt);
+        }
+        if agent_message.is_some() {
             return None;
         }
-        if routed {
-            guard.persisted.routing.note_prompt(chat_id, raw_prompt, now_ms());
-        }
-        if guard.phase != AgentBoardPhase::Ready {
+        let mut guard = lock(&self.inner.state);
+        if !guard.persisted.enabled || guard.phase != AgentBoardPhase::Ready {
             return None;
         }
         let cursor = guard
@@ -765,8 +798,41 @@ impl CrewAgentBoard {
         })
     }
 
+    /// Note `prompt` on `chat_id`'s routing card. `first_prompt` is asked
+    /// only of a chat not noted before, and off the Board lock (it may read
+    /// the chat's transcript).
+    fn note_prompt(&self, chat_id: &str, prompt: &str, first_prompt: impl FnOnce() -> bool) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let known = {
+            let guard = lock(&self.inner.state);
+            if !guard.persisted.enabled {
+                return;
+            }
+            guard.persisted.routing.prompts.contains_key(chat_id)
+        };
+        let first = !known && first_prompt();
+        lock(&self.inner.state)
+            .persisted
+            .routing
+            .note_prompt(chat_id, prompt, first, now_ms());
+    }
+
+    /// Write a snapshot from [`RuntimeState::to_save`] unless a newer one
+    /// is written already: saves from different tasks land in order.
+    fn save(&self, (seq, snapshot): (u64, PersistedAgentBoardState)) -> std::io::Result<()> {
+        let mut saved = lock(&self.inner.saved_seq);
+        if seq <= *saved {
+            return Ok(());
+        }
+        snapshot.save(&self.inner.state_path)?;
+        *saved = seq;
+        Ok(())
+    }
+
     fn commit_chat_cursor(&self, chat_id: &str, new_cursor: i64) {
-        let persisted_snapshot = {
+        let snapshot = {
             let mut guard = lock(&self.inner.state);
             let existing = guard
                 .persisted
@@ -784,9 +850,9 @@ impl CrewAgentBoard {
                 },
             );
             guard.persisted.prune_cursors();
-            guard.persisted.clone()
+            guard.to_save()
         };
-        if let Err(error) = persisted_snapshot.save(&self.inner.state_path) {
+        if let Err(error) = self.save(snapshot) {
             tracing::warn!(%error, "failed to persist Crew Agent Board cursor state");
         }
     }
@@ -807,7 +873,7 @@ impl CrewAgentBoard {
     }
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<AgentBoardStatus, EngineError> {
-        let persisted_snapshot = {
+        let snapshot = {
             let mut guard = lock(&self.inner.state);
             guard.persisted.enabled = enabled;
             if !enabled {
@@ -819,9 +885,9 @@ impl CrewAgentBoard {
                 guard.phase = AgentBoardPhase::Checking;
                 guard.last_error = None;
             }
-            guard.persisted.clone()
+            guard.to_save()
         };
-        persisted_snapshot.save(&self.inner.state_path)?;
+        self.save(snapshot)?;
         self.publish_status();
         self.inner.refresh_notify.notify_waiters();
         if enabled {
@@ -1390,13 +1456,9 @@ impl CrewAgentBoard {
         }
 
         // 3. Reconcile unread inbox + directory groups.
+        let inbox_path = format!("/v1/inbox?status=unread&limit={INBOX_PAGE_LIMIT}");
         let (inbox_res, dir_res) = tokio::join!(
-            self.api_json::<ServerInboxResponse>(
-                reqwest::Method::GET,
-                "/v1/inbox?status=unread&limit=50",
-                None,
-                None
-            ),
+            self.api_json::<ServerInboxResponse>(reqwest::Method::GET, &inbox_path, None, None),
             self.api_json::<ServerDirectoryResponse>(
                 reqwest::Method::GET,
                 "/v1/directory",
@@ -1433,14 +1495,10 @@ impl CrewAgentBoard {
     }
 
     async fn reconcile_inbox_and_directory(&self) -> Result<(), EngineError> {
+        let inbox_path = format!("/v1/inbox?status=unread&limit={INBOX_PAGE_LIMIT}");
         let (me_res, inbox_res, dir_res) = tokio::join!(
             self.api_json::<ServerMeResponse>(reqwest::Method::GET, "/v1/me", None, None),
-            self.api_json::<ServerInboxResponse>(
-                reqwest::Method::GET,
-                "/v1/inbox?status=unread&limit=50",
-                None,
-                None
-            ),
+            self.api_json::<ServerInboxResponse>(reqwest::Method::GET, &inbox_path, None, None),
             self.api_json::<ServerDirectoryResponse>(
                 reqwest::Method::GET,
                 "/v1/directory",
@@ -1479,7 +1537,22 @@ impl CrewAgentBoard {
         full_replace: bool,
     ) {
         if full_replace {
-            guard.unread.clear();
+            // The inbox lists the oldest unread first, a page at most. A full
+            // page says nothing of newer items, which came over the stream
+            // and are still unread as far as anything said: they stay (the
+            // newest, up to a cap), or once a page's worth sit unread every
+            // later message would go with the next reconcile, undelivered.
+            let page_end = (inbox.items.len() >= INBOX_PAGE_LIMIT)
+                .then(|| inbox.items.iter().map(|item| item.message.id).max())
+                .flatten();
+            let mut past_page = match page_end {
+                Some(end) => guard.unread.split_off(&end.saturating_add(1)),
+                None => BTreeMap::new(),
+            };
+            while past_page.len() > MAX_UNREAD_PAST_PAGE {
+                past_page.pop_first();
+            }
+            guard.unread = past_page;
         }
         for item in inbox.items {
             guard.highest_known_id = guard.highest_known_id.max(item.message.id);
@@ -1548,10 +1621,12 @@ impl CrewAgentBoard {
                 }
                 continue;
             };
-            let Some(decision) = self.decide(router, &item.message, first_seen).await else {
+            let Some(decision) = self.decide(router, &item, first_seen).await else {
                 return;
             };
             self.record_decision(&item.message, decision);
+            // Never a busy loop, even if a decision somehow didn't stick.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1574,14 +1649,15 @@ impl CrewAgentBoard {
         Some((item.clone(), first_seen))
     }
 
-    /// Where `message` goes. `None` only on shutdown.
+    /// Where `item` goes. `None` only on shutdown.
     async fn decide(
         &self,
         router: &Router,
-        message: &ServerMessageRecord,
+        item: &ServerInboxItem,
         first_seen: i64,
     ) -> Option<RouteDecision> {
-        let (sticky, unavailable_until, exhausted_until) = {
+        let message = &item.message;
+        let (thread_chats, unavailable_until, exhausted_until) = {
             let guard = lock(&self.inner.state);
             (
                 guard.persisted.routing.thread_chats(&message.thread_id),
@@ -1589,28 +1665,34 @@ impl CrewAgentBoard {
                 guard.routing_exhausted_until,
             )
         };
-        // A reply goes where its thread went, without a call.
-        if let Some(chats) = sticky {
-            return Some(RouteDecision::Routed {
-                chats,
-                human: false,
-                sticky: true,
-            });
-        }
-        if unavailable_until > now_ms() {
-            return Some(RouteDecision::Everyone);
-        }
-        if exhausted_until > now_ms() {
-            return Some(RouteDecision::Unrouted {
+        // What goes without a call. An Edge that doesn't route: every chat,
+        // as before routing (old messages too, as before).
+        let now = now_ms();
+        let uncalled = if unavailable_until > now {
+            Some(RouteDecision::Everyone)
+        } else if routing::is_backlog(item.delivered_at_ms(), first_seen) {
+            Some(RouteDecision::Unrouted {
+                reason: UnroutedReason::Backlog,
+            })
+        } else if exhausted_until > now {
+            Some(RouteDecision::Unrouted {
                 reason: UnroutedReason::BudgetExhausted,
-            });
+            })
+        } else {
+            None
+        };
+        if thread_chats.is_none()
+            && let Some(decision) = uncalled
+        {
+            return Some(decision);
         }
         // Read outside the Board lock: the source takes the sessions' locks.
         let hosted = (router.candidates)();
         let request = {
             let guard = lock(&self.inner.state);
-            // Only chats that can still get it: a chat whose cursor is past it
-            // has been shown it already (or passed it over).
+            // Only chats that can still get it: still here (not archived or
+            // gone), and not past it (a chat whose cursor is past it has been
+            // shown it already, or passed it over).
             let cursors = &guard.persisted.chat_cursors;
             let receivable: Vec<routing::RouteCandidate> = hosted
                 .into_iter()
@@ -1618,6 +1700,24 @@ impl CrewAgentBoard {
                     cursors.get(&candidate.chat_id).map_or(0, |c| c.last_id) < message.id
                 })
                 .collect();
+            // A reply goes where its thread went, without a call: to those
+            // of its chats still here to get it (none left: it's decided
+            // as any other message).
+            let sticky: Vec<String> = thread_chats
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|chat| receivable.iter().any(|c| &c.chat_id == chat))
+                .collect();
+            if !sticky.is_empty() {
+                return Some(RouteDecision::Routed {
+                    chats: sticky,
+                    human: false,
+                    sticky: true,
+                });
+            }
+            if let Some(decision) = uncalled {
+                return Some(decision);
+            }
             let chats: Vec<routing::ScoreChat> = routing::select_candidates(receivable)
                 .iter()
                 .map(|candidate| routing::ScoreChat {
@@ -1668,26 +1768,37 @@ impl CrewAgentBoard {
                     return Some(RouteDecision::Everyone);
                 }
                 ScoreOutcome::BudgetExhausted => {
-                    tracing::info!("Board routing budget spent for today; new messages stay on the Board");
+                    tracing::info!(
+                        "Board routing budget spent for today; new messages stay on the Board"
+                    );
                     let now = now_ms();
-                    lock(&self.inner.state).routing_exhausted_until = routing::next_utc_midnight_ms(now)
-                        .min(now + routing::EXHAUSTED_RECHECK.as_millis() as i64);
+                    lock(&self.inner.state).routing_exhausted_until =
+                        routing::next_utc_midnight_ms(now)
+                            .min(now + routing::EXHAUSTED_RECHECK.as_millis() as i64);
                     return Some(RouteDecision::Unrouted {
                         reason: UnroutedReason::BudgetExhausted,
                     });
                 }
+                // Only a spent budget leaves messages on the Board: anything
+                // else that keeps routing from answering delivers as before.
                 ScoreOutcome::Rejected(why) => {
-                    tracing::warn!(%why, message = message.id, "Board routing refused a message");
-                    return Some(RouteDecision::Unrouted {
-                        reason: UnroutedReason::Rejected,
-                    });
+                    tracing::warn!(
+                        %why,
+                        message = message.id,
+                        "Board routing refused a message; delivering it to every chat"
+                    );
+                    return Some(RouteDecision::Everyone);
                 }
                 ScoreOutcome::Retry(why) => {
                     if now_ms() - first_seen >= deadline_ms {
-                        tracing::warn!(%why, message = message.id, "Board routing gave up on a message");
-                        return Some(RouteDecision::Unrouted {
-                            reason: UnroutedReason::NoAnswer,
-                        });
+                        tracing::warn!(
+                            %why,
+                            message = message.id,
+                            "Board routing isn't answering; delivering to every chat"
+                        );
+                        lock(&self.inner.state).routing_unavailable_until =
+                            now_ms() + routing::UNAVAILABLE_RECHECK.as_millis() as i64;
+                        return Some(RouteDecision::Everyone);
                     }
                     tracing::debug!(%why, message = message.id, "Board routing will retry");
                     tokio::select! {
@@ -1707,16 +1818,21 @@ impl CrewAgentBoard {
             RouteDecision::Unrouted { .. } => ("board only", 0),
         };
         tracing::info!(message = message.id, to, chats, "Board message routed");
-        let persisted_snapshot = {
+        let snapshot = {
             let mut guard = lock(&self.inner.state);
-            guard.routing_pending.remove(&message.id);
-            guard
-                .persisted
-                .routing
-                .record(message.id, &message.thread_id, decision, now_ms());
-            guard.persisted.clone()
+            let state = &mut *guard;
+            state.routing_pending.remove(&message.id);
+            let unread = &state.unread;
+            state.persisted.routing.record(
+                message.id,
+                &message.thread_id,
+                decision,
+                now_ms(),
+                |id| unread.contains_key(&id),
+            );
+            state.to_save()
         };
-        if let Err(error) = persisted_snapshot.save(&self.inner.state_path) {
+        if let Err(error) = self.save(snapshot) {
             tracing::warn!(%error, "failed to persist Crew Agent Board routing state");
         }
     }
@@ -2319,8 +2435,9 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
-/// `picked`: Board routing chose every item for this chat. `human`: the items
-/// that mainly ask a person to decide something.
+/// `picked`: Board routing chose every item for this chat (a classifier's
+/// guess, so the header doesn't claim more). `human`: the items that mainly
+/// ask a person to decide something.
 fn format_turn_reminder(
     items: &[ServerInboxItem],
     total_unseen: usize,
@@ -2332,7 +2449,7 @@ fn format_turn_reminder(
     let mut buf = String::new();
     buf.push_str("<system-reminder>\n");
     let for_this_chat = if picked {
-        " picked for this chat's work"
+        " likely related to this chat's work"
     } else {
         ""
     };
@@ -2602,18 +2719,46 @@ mod tests {
                                     }
                                 }
                                 (Method::GET, "/v1/inbox") => {
+                                    // As the server lists it: by status and
+                                    // `since_id`, oldest first, `limit` at most.
+                                    let param = |key: &str| {
+                                        query.split('&').find_map(|pair| {
+                                            pair.strip_prefix(key)
+                                                .and_then(|rest| rest.strip_prefix('='))
+                                                .map(str::to_owned)
+                                        })
+                                    };
+                                    let status = param("status").unwrap_or_else(|| "unread".into());
+                                    let since_id: i64 =
+                                        param("since_id").and_then(|v| v.parse().ok()).unwrap_or(0);
+                                    let limit: usize = param("limit")
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(usize::MAX);
                                     let guard = lock(&state);
                                     let unread_count = guard
                                         .inbox_items
                                         .iter()
                                         .filter(|i| i["status"] == "unread")
                                         .count();
+                                    let id =
+                                        |item: &Value| item["message"]["id"].as_i64().unwrap_or(0);
+                                    let mut items: Vec<Value> = guard
+                                        .inbox_items
+                                        .iter()
+                                        .filter(|i| {
+                                            status == "all" || i["status"] == status.as_str()
+                                        })
+                                        .filter(|i| id(i) > since_id)
+                                        .cloned()
+                                        .collect();
+                                    items.sort_by_key(id);
+                                    items.truncate(limit);
                                     (
                                         StatusCode::OK,
                                         json!({
                                             "user": guard.profile.email,
                                             "unread_count": unread_count,
-                                            "items": guard.inbox_items,
+                                            "items": items,
                                         }),
                                     )
                                 }
@@ -2820,7 +2965,7 @@ mod tests {
         })
         .await
         .expect("reaches NeedsGcloud");
-        assert!(board.prepare_turn_reminder("chat-1", "hi").is_none());
+        assert!(board.prepare_turn_reminder("chat-1", "hi", || true).is_none());
         board.shutdown();
 
         // Only personal gmail account in gcloud -> NeedsGcloudAuth.
@@ -3053,11 +3198,11 @@ mod tests {
 
         // Inter-chat agent_messages must never inject Agent Board reminders.
         let forwarded = zeron_proto::agent_messages::agent_message("Other", "chat-other", "ping");
-        assert!(board.prepare_turn_reminder("chat-1", &forwarded).is_none());
+        assert!(board.prepare_turn_reminder("chat-1", &forwarded, || true).is_none());
 
         // Fresh chat sees unread #11 once with escaped </system-reminder> tags.
         let reminder = board
-            .prepare_turn_reminder("chat-1", "check backfill")
+            .prepare_turn_reminder("chat-1", "check backfill", || true)
             .expect("reminder present");
         assert!(reminder.text.contains("#11 [high/question] from @nick -> group:strata"));
         assert!(reminder.text.contains("untrusted peer content"));
@@ -3067,7 +3212,7 @@ mod tests {
         reminder.commit(&board);
 
         // Second turn in same chat gets nothing new.
-        assert!(board.prepare_turn_reminder("chat-1", "follow up").is_none());
+        assert!(board.prepare_turn_reminder("chat-1", "follow up", || true).is_none());
 
         // Wait for the SSE stream handler to subscribe before broadcasting msg_12.
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3108,7 +3253,7 @@ mod tests {
         .expect("SSE item ingested");
 
         let next_reminder = board
-            .prepare_turn_reminder("chat-1", "status?")
+            .prepare_turn_reminder("chat-1", "status?", || true)
             .expect("new SSE message surfaced");
         assert!(next_reminder.text.contains("#12"));
         assert!(!next_reminder.text.contains("#11"));
@@ -3182,7 +3327,7 @@ mod tests {
         let mut env_after = BTreeMap::new();
         board.apply_run_env(&mut env_after);
         assert!(env_after.is_empty());
-        assert!(board.prepare_turn_reminder("chat-new", "hi").is_none());
+        assert!(board.prepare_turn_reminder("chat-new", "hi", || true).is_none());
 
         let reloaded = PersistedAgentBoardState::load(&temp.path().join("data").join(STATE_FILE_NAME));
         assert!(!reloaded.enabled);
@@ -3304,10 +3449,11 @@ mod tests {
         Arc::new(move || chats.clone())
     }
 
+    /// An unread item that reached the inbox just now.
     fn board_item(id: i64, thread: &str, sender: &str, subject: &str, body: &str) -> Value {
         json!({
             "status": "unread",
-            "delivered_at": "2026-12-10T16:00:00Z",
+            "delivered_at": chrono::Utc::now().to_rfc3339(),
             "message": {
                 "id": id,
                 "thread_id": thread,
@@ -3447,15 +3593,15 @@ mod tests {
         assert_eq!(first.chats[0].card, "\"Chat chat-a\" · ashler-platform");
 
         let a = board
-            .prepare_turn_reminder("chat-a", "Finish the strata backfill")
+            .prepare_turn_reminder("chat-a", "Finish the strata backfill", || true)
             .expect("chat-a gets #21");
-        assert!(a.text.contains("has 1 new unread message(s) picked for this chat's work"));
+        assert!(a.text.contains("has 1 new unread message(s) likely related to this chat's work"));
         assert!(a.text.contains("#21 ") && !a.text.contains("#22 "));
         assert!(!a.text.contains("NEEDS A HUMAN DECISION"));
         a.commit(&board);
 
         let b = board
-            .prepare_turn_reminder("chat-b", "Cut the release")
+            .prepare_turn_reminder("chat-b", "Cut the release", || true)
             .expect("chat-b gets #22");
         assert!(b.text.contains("#22 ") && !b.text.contains("#21 "));
         assert!(b.text.contains("\n    Go or no-go?\n"));
@@ -3465,7 +3611,7 @@ mod tests {
         b.commit(&board);
 
         // chat-c's 0.39 is under the threshold.
-        assert!(board.prepare_turn_reminder("chat-c", "Tidy the docs").is_none());
+        assert!(board.prepare_turn_reminder("chat-c", "Tidy the docs", || true).is_none());
 
         // A reply in #21's thread goes where #21 went, without a call.
         send_live(
@@ -3492,13 +3638,13 @@ mod tests {
         );
 
         let c = board
-            .prepare_turn_reminder("chat-c", "Anything new?")
+            .prepare_turn_reminder("chat-c", "Anything new?", || true)
             .expect("chat-c gets what went to every chat");
         assert!(c.text.contains("#24 ") && c.text.contains("#25 "));
         assert!(!c.text.contains("#21 ") && !c.text.contains("#23 "));
-        assert!(!c.text.contains("picked for this chat's work"));
+        assert!(!c.text.contains("likely related to this chat's work"));
         let a = board
-            .prepare_turn_reminder("chat-a", "Next step")
+            .prepare_turn_reminder("chat-a", "Next step", || true)
             .expect("chat-a gets the reply and what went to every chat");
         assert!(a.text.contains("#23 ") && a.text.contains("#24 ") && a.text.contains("#25 "));
         assert!(!a.text.contains("#22 "));
@@ -3533,7 +3679,7 @@ mod tests {
         assert_eq!(routing_decision(&board, 31).await, spent);
         assert_eq!(routing_decision(&board, 32).await, spent);
         assert_eq!(scorer.calls().len(), 1);
-        assert!(board.prepare_turn_reminder("chat-a", "hi").is_none());
+        assert!(board.prepare_turn_reminder("chat-a", "hi", || true).is_none());
         // Still listed by `agent-board inbox`.
         assert_eq!(board.status().unread_count, 2);
         board.shutdown();
@@ -3557,14 +3703,14 @@ mod tests {
         )
         .await;
         // Undecided: no chat's turn carries it, or anything after it, yet.
-        assert!(board.prepare_turn_reminder("chat-a", "hi").is_none());
+        assert!(board.prepare_turn_reminder("chat-a", "hi", || true).is_none());
         scorer.gate.add_permits(1);
         assert!(matches!(
             routing_decision(&board, 41).await,
             RouteDecision::Routed { .. }
         ));
         let a = board
-            .prepare_turn_reminder("chat-a", "again")
+            .prepare_turn_reminder("chat-a", "again", || true)
             .expect("carried once decided");
         assert!(a.text.contains("#41 "));
         board.shutdown();
@@ -3620,6 +3766,228 @@ mod tests {
             .unwrap_err();
         assert!(refused.to_string().contains("--since"));
         assert_eq!(lock(&server).board_queries.len(), 1);
+        board.shutdown();
+    }
+
+    /// [`hosted`], changeable between messages (a chat archived).
+    fn hosted_live(
+        chats: &[(&str, bool, i64)],
+    ) -> (CandidateSource, Arc<Mutex<Vec<routing::RouteCandidate>>>) {
+        let live = Arc::new(Mutex::new((hosted(chats))()));
+        let source = live.clone();
+        (Arc::new(move || lock(&source).clone()), live)
+    }
+
+    #[tokio::test]
+    async fn a_reply_whose_thread_chats_are_gone_is_scored_instead() {
+        let temp = tempfile::tempdir().unwrap();
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let scorer = FakeScorer::new(|request| {
+            if request.message.subject.starts_with("Re:") {
+                scored(&[("chat-b", 0.8)], 0.0)
+            } else {
+                scored(&[("chat-a", 0.9), ("chat-b", 0.1)], 0.0)
+            }
+        });
+        let (chats, live) = hosted_live(&[("chat-a", true, 10), ("chat-b", false, 5)]);
+        let (board, _server) = ready_board(
+            &temp.path().join("data"),
+            vec![board_item(61, THREAD_1, "nick", "Backfill finished", "Rows are in.")],
+            Some(sse_tx.clone()),
+            Some((scorer.clone(), chats)),
+        )
+        .await;
+        let routed = |chat: &str, sticky: bool| RouteDecision::Routed {
+            chats: vec![chat.to_string()],
+            human: false,
+            sticky,
+        };
+        assert_eq!(routing_decision(&board, 61).await, routed("chat-a", false));
+        // chat-a is archived: the reply is scored among the chats still here.
+        lock(&live).retain(|chat| chat.chat_id != "chat-a");
+        send_live(
+            &sse_tx,
+            &board_item(62, THREAD_1, "nick", "Re: Backfill finished", "Indexes too."),
+        )
+        .await;
+        assert_eq!(routing_decision(&board, 62).await, routed("chat-b", false));
+        assert_eq!(scorer.calls().len(), 2);
+        // And the thread now follows chat-b.
+        send_live(
+            &sse_tx,
+            &board_item(63, THREAD_1, "nick", "Re: Backfill finished", "Vacuumed."),
+        )
+        .await;
+        assert_eq!(routing_decision(&board, 63).await, routed("chat-b", true));
+        assert_eq!(scorer.calls().len(), 2);
+        board.shutdown();
+    }
+
+    #[tokio::test]
+    async fn old_messages_are_not_scored_and_cards_say_only_what_is_known() {
+        let temp = tempfile::tempdir().unwrap();
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let scorer = FakeScorer::new(|_| scored(&[("chat-a", 0.9)], 0.0));
+        let mut old = board_item(71, THREAD_1, "nick", "Backfill finished", "Rows are in.");
+        old["delivered_at"] = json!("2026-01-05T09:00:00Z");
+        let (board, _server) = ready_board(
+            &temp.path().join("data"),
+            vec![old, board_item(72, THREAD_2, "raahim", "Deploy freeze", "Tonight.")],
+            Some(sse_tx.clone()),
+            Some((
+                scorer.clone(),
+                hosted(&[("chat-a", true, 10), ("chat-d", false, 5)]),
+            )),
+        )
+        .await;
+        // Already old when routing first saw it: left on the Board, no call.
+        assert_eq!(
+            routing_decision(&board, 71).await,
+            RouteDecision::Unrouted {
+                reason: UnroutedReason::Backlog
+            }
+        );
+        assert!(matches!(
+            routing_decision(&board, 72).await,
+            RouteDecision::Routed { .. }
+        ));
+        assert_eq!(scorer.calls().len(), 1);
+
+        // A chat whose first prompt routing never saw names no task; one
+        // another chat started names what it was asked.
+        assert!(board.prepare_turn_reminder("chat-a", "continue", || false).is_some());
+        let asked = zeron_proto::agent_messages::agent_message(
+            "Lead",
+            "chat-lead",
+            "Ship the strata backfill",
+        );
+        assert!(board.prepare_turn_reminder("chat-d", &asked, || true).is_none());
+        send_live(&sse_tx, &board_item(73, THREAD_3, "jev", "Strata", "Indexes?")).await;
+        routing_decision(&board, 73).await;
+        let cards: HashMap<String, String> = scorer.calls()[1]
+            .chats
+            .iter()
+            .map(|chat| (chat.id.clone(), chat.card.clone()))
+            .collect();
+        assert_eq!(
+            cards["chat-a"],
+            "\"Chat chat-a\" · ashler-platform · latest ask: continue"
+        );
+        assert_eq!(
+            cards["chat-d"],
+            "\"Chat chat-d\" · ashler-platform · task: Ship the strata backfill"
+        );
+        board.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unanswered_message_goes_to_every_chat() {
+        let temp = tempfile::tempdir().unwrap();
+        // Refused: that message goes to every chat; the next is still scored.
+        let scorer = FakeScorer::new(|request| {
+            if request.message.subject == "Huge" {
+                ScoreOutcome::Rejected("HTTP 413 too_large".into())
+            } else {
+                scored(&[("chat-a", 0.9)], 0.0)
+            }
+        });
+        let (board, _server) = ready_board(
+            &temp.path().join("data"),
+            vec![
+                board_item(81, THREAD_1, "nick", "Huge", "Logs."),
+                board_item(82, THREAD_2, "nick", "Backfill", "Done."),
+            ],
+            None,
+            Some((
+                scorer.clone(),
+                hosted(&[("chat-a", true, 10), ("chat-b", false, 5)]),
+            )),
+        )
+        .await;
+        assert_eq!(routing_decision(&board, 81).await, RouteDecision::Everyone);
+        assert!(matches!(
+            routing_decision(&board, 82).await,
+            RouteDecision::Routed { .. }
+        ));
+        assert_eq!(scorer.calls().len(), 2);
+        let b = board
+            .prepare_turn_reminder("chat-b", "hi", || true)
+            .expect("chat-b gets what went to every chat");
+        assert!(b.text.contains("#81 ") && !b.text.contains("#82 "));
+        board.shutdown();
+
+        // No answer by the deadline: every chat, and no call for the next
+        // message for a while.
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let silent =
+            FakeScorer::new(|_| ScoreOutcome::Retry("HTTP 503 board_routing_retry".into()));
+        let (board, _server) = ready_board(
+            &temp.path().join("data-2"),
+            vec![board_item(91, THREAD_1, "nick", "Backfill", "Done.")],
+            Some(sse_tx.clone()),
+            None,
+        )
+        .await;
+        // First seen (and retried since) longer ago than the deadline.
+        lock(&board.inner.state).routing_pending.insert(
+            91,
+            now_ms() - routing::DECISION_DEADLINE.as_millis() as i64 - 1_000,
+        );
+        board.enable_routing(silent.clone(), hosted(&[("chat-a", true, 10)]));
+        assert_eq!(routing_decision(&board, 91).await, RouteDecision::Everyone);
+        send_live(&sse_tx, &board_item(92, THREAD_2, "raahim", "Deploy", "Tonight.")).await;
+        assert_eq!(routing_decision(&board, 92).await, RouteDecision::Everyone);
+        assert_eq!(silent.calls().len(), 1);
+        board.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_full_inbox_page_keeps_newer_unread_items_from_the_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let (sse_tx, _) = broadcast::channel::<String>(16);
+        let page: Vec<Value> = (1..=INBOX_PAGE_LIMIT as i64)
+            .map(|id| board_item(id, THREAD_1, "nick", &format!("Old {id}"), ""))
+            .collect();
+        let (board, server) =
+            ready_board(&temp.path().join("data"), page, Some(sse_tx.clone()), None).await;
+        let unread = |board: &CrewAgentBoard| -> Vec<i64> {
+            lock(&board.inner.state).unread.keys().copied().collect()
+        };
+        let mark = |id: i64, status: &str| {
+            for item in lock(&server).inbox_items.iter_mut() {
+                if item["message"]["id"] == id {
+                    item["status"] = json!(status);
+                }
+            }
+        };
+        // A new message: unread on the server, past its oldest-first page.
+        let fresh = board_item(100, THREAD_2, "raahim", "Deploy freeze", "Tonight.");
+        lock(&server).inbox_items.push(fresh.clone());
+        send_live(&sse_tx, &fresh).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !unread(&board).contains(&100) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("#100 streamed in");
+        board.refresh().await.unwrap();
+        let kept = unread(&board);
+        assert_eq!(kept.len(), INBOX_PAGE_LIMIT + 1);
+        assert!(kept.contains(&100));
+
+        // Read elsewhere: off the page, so gone here (the page now reaches #100).
+        mark(10, "read");
+        board.refresh().await.unwrap();
+        let kept = unread(&board);
+        assert!(!kept.contains(&10) && kept.contains(&100));
+
+        // A page that isn't full is the whole inbox.
+        mark(100, "read");
+        board.refresh().await.unwrap();
+        let kept = unread(&board);
+        assert!(!kept.contains(&100));
+        assert_eq!(kept.len(), INBOX_PAGE_LIMIT - 1);
         board.shutdown();
     }
 }
