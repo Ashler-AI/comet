@@ -80,6 +80,12 @@ fn lifecycle_selection_never_recovers_or_replaces_a_machine() {
         assert!(wake_action(&serde_json::to_vec(&value).unwrap(), BOX).is_err());
     }
     assert!(wake_action(b"not JSON", BOX).is_err());
+    // Only a machine still saving is worth waking again later (a send's wake
+    // tries again); a state Boat can't start from isn't.
+    for (state, transient) in [("archiving", true), ("stopping", true), ("error", false), ("unknown", false)] {
+        let bytes = serde_json::to_vec(&serde_json::json!({"sandbox":{"id":BOX,"state":state}})).unwrap();
+        assert_eq!(wake_action(&bytes, BOX).unwrap_err().is_transient(), transient, "{state}");
+    }
 }
 
 #[test]
@@ -123,7 +129,8 @@ fn a_woken_peer_matches_its_row_on_the_capabilities_both_sides_list() {
 #[test]
 fn the_build_selects_the_host_channel() {
     assert_eq!(HostChannel::for_flavor(Some("zgx-canary")), Ok(HostChannel::ZgxCanary));
-    for flavor in [None, Some("zgx-dev"), Some("staging"), Some("")] {
+    assert_eq!(HostChannel::for_flavor(Some("zgx-production")), Ok(HostChannel::ZgxProduction));
+    for flavor in [None, Some("zgx-dev"), Some("staging"), Some("production"), Some("")] {
         assert!(HostChannel::for_flavor(flavor).is_err(), "{flavor:?}");
     }
 }
@@ -135,7 +142,7 @@ fn the_build_selects_the_host_channel() {
 #[tokio::test]
 async fn host_start_runs_the_controller_channel_helper() {
     use std::os::unix::fs::PermissionsExt;
-    for (channel, name) in [(HostChannel::ZgxCanary, "zgx-canary")] {
+    for (channel, name) in [(HostChannel::ZgxCanary, "zgx-canary"), (HostChannel::ZgxProduction, "production")] {
         for (provider, id) in [(DeviceEnvironment::Boat, BOX), (DeviceEnvironment::Namespace, "abcdefgh23456")] {
             let temp = tempfile::tempdir().unwrap();
             let helper = temp.path().join(".local/bin/crew-devbox-autostart");
@@ -155,7 +162,7 @@ async fn host_start_runs_the_controller_channel_helper() {
             std::fs::write(&executable, script).unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
             let stop = CancellationToken::new();
-            prepare_host(&executable, provider, id, channel, &stop, &|| Ok(())).await.unwrap();
+            prepare_host(&ProviderCli::at(&executable), provider, id, channel, &stop, &|| Ok(())).await.unwrap();
             assert_eq!(std::fs::read_to_string(&seen).unwrap(), name, "{provider:?}");
         }
     }
@@ -166,13 +173,13 @@ async fn host_start_runs_the_controller_channel_helper() {
 async fn bounded_cli_capture_surfaces_excess_output_without_retaining_it() {
     let stop = CancellationToken::new();
     let result = run_cli(
-        Path::new("/bin/sh"),
+        &ProviderCli::at("/bin/sh"),
         &["-c", "dd if=/dev/zero bs=1024 count=80 2>/dev/null"],
         Duration::from_secs(5),
         &stop,
     )
     .await;
-    assert!(matches!(result, Err(error) if error.contains("output exceeded")));
+    assert!(matches!(result, Err(error) if error.to_string().contains("output exceeded")));
 }
 
 #[cfg(unix)]
@@ -196,14 +203,14 @@ async fn cancelled_cli_cannot_leave_its_child_running() {
         panic!("fixture child did not start");
     });
     let result = run_cli(
-        Path::new("/bin/sh"),
+        &ProviderCli::at("/bin/sh"),
         &["-c", &script],
         Duration::from_secs(5),
         &stop,
     )
     .await;
     watcher.await.unwrap();
-    assert!(matches!(result, Err(error) if error.contains("cancelled")));
+    assert!(matches!(result, Err(error) if error.to_string().contains("cancelled")));
     let child: libc::pid_t = std::fs::read_to_string(pid_file)
         .unwrap()
         .trim()
@@ -226,8 +233,8 @@ async fn pre_cancelled_cli_never_attempts_to_spawn() {
     let stop = CancellationToken::new();
     stop.cancel();
     let missing = tempfile::tempdir().unwrap();
-    let result = run_cli(&missing.path().join("must-not-be-spawned"), &[], Duration::from_secs(5), &stop).await;
-    assert!(matches!(result, Err(error) if error.contains("cancelled")));
+    let result = run_cli(&ProviderCli::at(missing.path().join("must-not-be-spawned")), &[], Duration::from_secs(5), &stop).await;
+    assert!(matches!(result, Err(error) if error.to_string().contains("cancelled")));
 }
 
 #[tokio::test]
@@ -247,7 +254,8 @@ async fn dropped_cli_future_kills_descendants_without_an_explicit_cancel() {
     let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
     let stop = CancellationToken::new();
     let args = ["-c", script.as_str()];
-    let mut operation = Box::pin(run_cli(Path::new("/bin/sh"), &args, Duration::from_secs(60), &stop));
+    let shell = ProviderCli::at("/bin/sh");
+    let mut operation = Box::pin(run_cli(&shell, &args, Duration::from_secs(60), &stop));
     tokio::select! {
         result = &mut operation => panic!("fixture exited before drop: {result:?}"),
         _ = async {
@@ -295,7 +303,8 @@ async fn wake_deadline_includes_waiting_for_another_wake() {
         _ = tokio::task::yield_now() => {}
     }
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(matches!(operation.await, Err(error) if error.contains("timed out")));
+    // Out of time is worth another try: a send's wake makes one.
+    assert!(matches!(operation.await, Err(error) if error.to_string().contains("timed out") && error.is_transient()));
     core.sessions.shutdown().await;
 }
 
@@ -319,7 +328,7 @@ async fn queued_wake_rejects_a_changed_binding_before_provider_operations() {
     // Removing the binding also keeps the unfixed path provider-free.
     core.workspace.crew_set_device_devbox(&device.id, None).unwrap();
     drop(gate);
-    assert!(matches!(operation.await, Err(error) if error.contains("binding changed")));
+    assert!(matches!(operation.await, Err(error) if error.to_string().contains("binding changed")));
     core.sessions.shutdown().await;
 }
 
@@ -344,7 +353,7 @@ async fn boat_start_supplies_only_a_missing_native_identity() {
         )).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let stop = CancellationToken::new();
-        prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.unwrap();
+        prepare_host(&ProviderCli::at(&executable), DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.unwrap();
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("{expected} zgx-canary"));
     }
     let temp = tempfile::tempdir().unwrap();
@@ -354,7 +363,7 @@ async fn boat_start_supplies_only_a_missing_native_identity() {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let stop = CancellationToken::new();
     let forged = format!("{BOX}\"; touch pwned; \"");
-    assert!(prepare_host(&executable, DeviceEnvironment::Boat, &forged, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.is_err());
+    assert!(prepare_host(&ProviderCli::at(&executable), DeviceEnvironment::Boat, &forged, HostChannel::ZgxCanary, &stop, &|| Ok(())).await.is_err());
     assert!(!invoked.exists(), "an invalid Boat ID must not reach the provider CLI");
 }
 
@@ -375,8 +384,43 @@ async fn provider_preparation_rechecks_authority_between_commands() {
         if inspected.exists() { Err("Controller scope changed".to_owned()) } else { Ok(()) }
     };
     let stop = CancellationToken::new();
-    let result = prepare_host(&executable, DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &authorize).await;
-    assert!(matches!(result, Err(error) if error == "Controller scope changed"));
+    let result = prepare_host(&ProviderCli::at(&executable), DeviceEnvironment::Boat, BOX, HostChannel::ZgxCanary, &stop, &authorize).await;
+    assert!(matches!(result, Err(error) if error.to_string() == "Controller scope changed"));
     assert!(inspected.exists());
     assert!(!mutated.exists(), "revoked authority must not resume or exec the machine");
+}
+
+// Failure mode: a desktop engine runs with its agents' own HOME and a bare
+// PATH, so it never finds the person's Boat CLI, or finds it signed out
+// (Crew.app's agents' home has no Boat sign-in; the canary's has one).
+#[cfg(unix)]
+#[test]
+fn a_desktop_engine_runs_boat_where_the_person_signed_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let (own, account) = (temp.path().join("agents"), temp.path().join("person"));
+    let boat = account.join(".local/bin/boat");
+    std::fs::create_dir_all(boat.parent().unwrap()).unwrap();
+    std::fs::write(&boat, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&boat, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sign_in = |home: &Path| {
+        let config = home.join(BOAT_SIGN_IN);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "{}").unwrap();
+    };
+    let bare = std::ffi::OsString::from("/usr/bin:/bin:/usr/sbin:/sbin");
+    let find = |own: &Path| {
+        ProviderCli::find_in(DeviceEnvironment::Boat, Some(bare.as_os_str()), Some(own), Some(&account)).unwrap()
+    };
+    // Signed in nowhere: found, and run as it was.
+    assert_eq!(find(&own).path, boat);
+    assert_eq!(find(&own).home, None);
+    // Signed in in the account's home only: run there.
+    sign_in(&account);
+    assert_eq!(find(&own).home.as_deref(), Some(account.as_path()));
+    // A devbox, or a shell: its HOME is the account's.
+    assert_eq!(find(&account).home, None);
+    // Signed in in its own HOME too: that sign-in is the one it uses.
+    sign_in(&own);
+    assert_eq!(find(&own).home, None);
 }

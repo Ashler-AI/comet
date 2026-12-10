@@ -376,6 +376,9 @@ struct DocHostInner {
     /// Crew: a Scaffold desktop's sandboxes, which a send to a sandbox host
     /// not connected wakes (`doc_host_delivery`, crew_cloud.rs).
     crew_cloud: OnceLock<std::sync::Weak<crate::crew_cloud::CrewCloud>>,
+    /// Crew: a desktop's wakes for sends to sleeping Boat devboxes
+    /// (`doc_host_delivery`, devbox_send_wake.rs).
+    crew_devboxes: OnceLock<std::sync::Weak<crate::devbox_send_wake::DevboxSendWake>>,
     /// Shared client for sidecar blob PUT/GET (30s timeout, uploads.rs
     /// discipline — diff_sync's untimed client hung on dead links).
     http: reqwest::Client,
@@ -1411,6 +1414,7 @@ impl DocHost {
                 executing: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
                 crew_cloud: OnceLock::new(),
+                crew_devboxes: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
                     .pool_idle_timeout(std::time::Duration::from_secs(10))
@@ -1768,15 +1772,34 @@ impl DocHost {
         let _ = self.inner.crew_cloud.set(Arc::downgrade(crew));
     }
 
-    /// Crew: a send to `chat` found its host `target` not connected; if that
-    /// is a Scaffold sandbox's host, its sandbox is woken (crew_cloud.rs).
-    pub(crate) fn crew_wake(&self, chat: &str, target: &str) {
-        if !crate::crew_cloud::is_sandbox_host(target) {
+    /// Crew: wire a desktop's devbox wakes (engine assembly), which a send to
+    /// a chat on a sleeping Boat devbox asks for.
+    pub(crate) fn set_devbox_send_wake(&self, devboxes: &Arc<crate::devbox_send_wake::DevboxSendWake>) {
+        let _ = self.inner.crew_devboxes.set(Arc::downgrade(devboxes));
+    }
+
+    /// Crew: a send to `chat` reached the Edge for its host `target`, which
+    /// had that host connected (`connected`) or not. A Scaffold sandbox's
+    /// host that wasn't has its sandbox woken (crew_cloud.rs); a Boat
+    /// devbox's is woken, or looked at again if it was (devbox_send_wake.rs).
+    pub(crate) fn crew_wake(&self, chat: &str, target: &str, connected: bool) {
+        if crate::crew_cloud::is_sandbox_host(target) {
+            if !connected && let Some(crew) = self.inner.crew_cloud.get().and_then(std::sync::Weak::upgrade) {
+                crew.wake_for_send(chat);
+            }
             return;
         }
-        if let Some(crew) = self.inner.crew_cloud.get().and_then(std::sync::Weak::upgrade) {
-            crew.wake_for_send(chat);
-        }
+        let Some(devboxes) = self.inner.crew_devboxes.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let host = Arc::downgrade(&self.inner);
+        let waiting_chat = chat.to_owned();
+        let waiting: crate::devbox_send_wake::Waiting = Arc::new(move || {
+            host.upgrade().is_some_and(|inner| {
+                DocHost { inner }.waiting_messages(&waiting_chat).is_ok_and(|messages| !messages.is_empty())
+            })
+        });
+        devboxes.sent(chat, target, connected, waiting);
     }
 
     /// Boot recovery has been through every chat it cut off, and each it means

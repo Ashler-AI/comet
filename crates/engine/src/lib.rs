@@ -50,6 +50,7 @@ pub mod credentials;
 // Crew: devboxes, and the Boat TTL their turns run under (docs/crew/crew-devboxes.md).
 mod boat_lease;
 pub mod devbox;
+mod devbox_send_wake;
 /// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
 pub mod crew_board;
 /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
@@ -251,6 +252,8 @@ pub struct EngineCore {
     crew_board: std::sync::OnceLock<Arc<crew_board::CrewBoard>>,
     /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
     crew_agent_board: std::sync::OnceLock<Arc<crew_agent_board::CrewAgentBoard>>,
+    /// Crew: a desktop's wakes for sends to sleeping Boat devboxes.
+    devbox_send_wake: std::sync::OnceLock<Arc<devbox_send_wake::DevboxSendWake>>,
     /// Exclusive data-dir lock — held for the engine's lifetime (single-instance).
     /// This process's agents, recorded in the data dir so that whatever
     /// a killed engine leaves running is ended by the next one.
@@ -606,6 +609,7 @@ impl EngineCore {
             crew_cloud: std::sync::OnceLock::new(),
             crew_board: std::sync::OnceLock::new(),
             crew_agent_board: std::sync::OnceLock::new(),
+            devbox_send_wake: std::sync::OnceLock::new(),
             viewport_focus,
             _agent_ledger: agent_ledger,
             _instance_lock: lock,
@@ -836,6 +840,14 @@ impl EngineCore {
         }
     }
 
+    /// Crew: attach a desktop's devbox wakes, once: a send to a chat on a
+    /// sleeping Boat devbox wakes it (devbox_send_wake.rs).
+    fn set_devbox_send_wake(&self, devboxes: Arc<devbox_send_wake::DevboxSendWake>) {
+        if self.devbox_send_wake.set(devboxes.clone()).is_ok() {
+            self.doc_host.set_devbox_send_wake(&devboxes);
+        }
+    }
+
     /// Revoke every account-scoped transport before any slower graceful
     /// draining. Connected sockets remain authorized by their handshake, so
     /// clearing credentials alone is not a security boundary.
@@ -915,6 +927,9 @@ impl EngineCore {
         }
         if let Some(board) = self.crew_agent_board.get() {
             board.shutdown();
+        }
+        if let Some(devboxes) = self.devbox_send_wake.get() {
+            devboxes.shutdown();
         }
         self.terminals.shutdown();
         self.commands.shutdown().await;
@@ -1636,6 +1651,13 @@ impl Engine {
                 .set_peer_alive_hook(Arc::new(move |device_id: &str| {
                     links_for_presence.reset_cooldown(device_id);
                 }));
+            // Crew: a send to a chat on a sleeping Boat devbox wakes it
+            // (devbox_send_wake.rs).
+            if let Some(devboxes) =
+                devbox_send_wake::DevboxSendWake::install(config, &auth, core.workspace.clone(), links.clone())
+            {
+                core.set_devbox_send_wake(devboxes);
+            }
             core.set_links(links);
             core.start_host_relay(&edge.url)
         });

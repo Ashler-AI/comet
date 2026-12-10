@@ -12,7 +12,7 @@
 
 use serde::Deserialize;
 use zeron_proto::WorkspaceScope;
-use zeron_rpc::{RpcError, RpcReply, TokenSource as _};
+use zeron_rpc::{RpcError, RpcReply};
 
 use super::EngineRpc;
 
@@ -43,32 +43,10 @@ impl EngineRpc {
             return Err(RpcError::BadParams("Select a registered remote device".into()));
         }
         let auth = self.auth.as_ref().ok_or_else(|| RpcError::Failed("Crew sign-in required".into()))?;
-        // Fence credential replacement or revocation even if a later sign-in
-        // returns to the same visible owner and scope.
-        let authority_epoch =
-            auth.subscribe().ok_or_else(|| RpcError::Failed("Crew authority notifications unavailable".into()))?;
-        let controller = || match auth.state() {
-            crate::auth::AuthState::SignedIn { user, org_id } => Ok((user.id, org_id)),
-            _ => Err("Crew sign-in required".to_owned()),
-        };
-        let signed_in = controller().map_err(RpcError::Failed)?;
         let links = self.links.as_ref().ok_or_else(|| RpcError::Failed("Crew peer routing is unavailable".into()))?;
-        let authorize = || {
-            if authority_epoch.has_changed().unwrap_or(true) {
-                return Err("Crew controller authority changed during wake".to_owned());
-            }
-            if controller()? != signed_in {
-                return Err("Crew controller scope changed during wake".to_owned());
-            }
-            Ok(())
-        };
-        let mut authority_changes = authority_epoch.clone();
-        let device = tokio::select! {
-            biased;
-            _ = authority_changes.changed() => return Err(RpcError::Failed("Crew controller authority changed during wake".into())),
-            result = crate::devbox::wake(&self.workspace, links, &input.device_id, channel, &authorize) => result.map_err(RpcError::Failed)?,
-        };
-        authorize().map_err(RpcError::Failed)?;
+        let device = crate::devbox::wake_signed_in(auth, &self.workspace, links, &input.device_id, channel)
+            .await
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
         let binding = self.workspace.crew_device_devbox(&device.id);
         RpcReply::value(&serde_json::json!({
             "deviceId": device.id,
