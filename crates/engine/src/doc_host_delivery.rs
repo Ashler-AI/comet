@@ -552,6 +552,55 @@ mod tests {
         server.abort();
     }
 
+    /// Crew: what a send's devbox wake waits on. Failure modes: a message
+    /// queued behind a turn on a box that then stopped is never woken for;
+    /// a command past its expiry, which no host will run, wakes a box.
+    #[tokio::test]
+    async fn a_devbox_wake_waits_on_queued_rows_and_unexpired_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let workspace = WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "sender".into(),
+                device_name: "Sender".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace.create_chat("chat", None, Some("box"), None, None).unwrap();
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig { device_id: "sender".into(), default_harness: HarnessId::Mock, edge: None },
+        );
+        host.set_workspace(workspace.clone());
+        assert!(host.messages_for_host("chat").unwrap().is_empty());
+
+        let steer = SessionCommandPayload::Steer { prompt: "hello".into(), message_id: Some("m1".into()) };
+        host.queue_command("chat", steer).unwrap();
+        let row = host.queue_message("chat", "after this turn", Vec::new()).unwrap();
+        let expired = zeron_doc::SessionCommandEntry {
+            id: "old".into(),
+            payload: SessionCommandPayload::Steer { prompt: "stale".into(), message_id: Some("m0".into()) },
+            issued_by: "sender".into(),
+            issued_at: 1,
+            based_on: None,
+            expires_at: Some(2),
+            status: zeron_doc::SessionCommandStatus::Pending,
+            resolution: None,
+        };
+        host.open("chat").unwrap().doc.queue_command(&expired).unwrap();
+        assert_eq!(
+            host.messages_for_host("chat").unwrap(),
+            std::collections::HashSet::from(["m1".to_owned(), row])
+        );
+        host.shutdown_workers().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_remote_wake_survives_row_ack_and_host_restart() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

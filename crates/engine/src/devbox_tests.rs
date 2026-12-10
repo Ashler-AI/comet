@@ -80,12 +80,38 @@ fn lifecycle_selection_never_recovers_or_replaces_a_machine() {
         assert!(wake_action(&serde_json::to_vec(&value).unwrap(), BOX).is_err());
     }
     assert!(wake_action(b"not JSON", BOX).is_err());
-    // Only a machine still saving is worth waking again later (a send's wake
-    // tries again); a state Boat can't start from isn't.
-    for (state, transient) in [("archiving", true), ("stopping", true), ("error", false), ("unknown", false)] {
+    // A machine still saving, or in a state Boat may leave, is worth looking at
+    // again later (a send's wake tries again; looking changes nothing). A
+    // machine Boat didn't confirm is not.
+    for state in ["archiving", "stopping", "error", "unknown"] {
         let bytes = serde_json::to_vec(&serde_json::json!({"sandbox":{"id":BOX,"state":state}})).unwrap();
-        assert_eq!(wake_action(&bytes, BOX).unwrap_err().is_transient(), transient, "{state}");
+        assert!(wake_action(&bytes, BOX).unwrap_err().is_transient(), "{state}");
     }
+    for value in [
+        serde_json::json!({"sandbox":{"id":"bx_abcdefgh","state":"archived"}}),
+        serde_json::json!({"ok":false,"sandbox":{"id":BOX,"state":"ready"}}),
+    ] {
+        assert!(!wake_action(&serde_json::to_vec(&value).unwrap(), BOX).unwrap_err().is_transient());
+    }
+}
+
+// Failure mode: a send's wake gives up on a passing provider error, or tries
+// again for half an hour after the person's sign-in or billing refused it.
+#[test]
+fn only_a_provider_refusal_is_final() {
+    assert!(!provider_failure(b"", b"Error: unauthorized").is_transient());
+    assert!(!provider_failure(b"{\"error\":\"billing_required\"}", b"").is_transient());
+    assert!(provider_failure(b"", b"Error: 502 Bad Gateway").is_transient());
+}
+
+// Failure mode: a send's wake of one box, trying again for up to half an
+// hour, holds up the person's Wake of another.
+#[tokio::test]
+async fn a_device_s_wake_never_waits_for_another_s() {
+    let first = gate("devbox-a");
+    let _held = first.lock().await;
+    assert!(gate("devbox-b").try_lock().is_ok());
+    assert!(gate("devbox-a").try_lock().is_err());
 }
 
 #[test]
@@ -286,7 +312,8 @@ async fn wake_deadline_includes_waiting_for_another_wake() {
         "https://unused.invalid", Arc::new(zeron_rpc::StaticToken("unused".into())),
     ));
     let device = remote_devbox(&core.workspace);
-    let _gate = GATE.lock().await;
+    let gate = gate(&device.id);
+    let _held = gate.lock().await;
     let authorize = || Ok(());
     let operation = wake(&core.workspace, &links, &device.id, HostChannel::ZgxCanary, &authorize);
     tokio::pin!(operation);
@@ -320,14 +347,15 @@ async fn queued_wake_rejects_a_changed_binding_before_provider_operations() {
         "https://unused.invalid", Arc::new(zeron_rpc::StaticToken("unused".into())),
     ));
     let device = remote_devbox(&core.workspace);
-    let gate = GATE.lock().await;
+    let gate = gate(&device.id);
+    let held = gate.lock().await;
     let authorize = || Ok(());
     let operation = wake(&core.workspace, &links, &device.id, HostChannel::ZgxCanary, &authorize);
     tokio::pin!(operation);
     assert!(futures::poll!(operation.as_mut()).is_pending());
     // Removing the binding also keeps the unfixed path provider-free.
     core.workspace.crew_set_device_devbox(&device.id, None).unwrap();
-    drop(gate);
+    drop(held);
     assert!(matches!(operation.await, Err(error) if error.to_string().contains("binding changed")));
     core.sessions.shutdown().await;
 }
@@ -420,7 +448,19 @@ fn a_desktop_engine_runs_boat_where_the_person_signed_in() {
     assert_eq!(find(&own).home.as_deref(), Some(account.as_path()));
     // A devbox, or a shell: its HOME is the account's.
     assert_eq!(find(&account).home, None);
-    // Signed in in its own HOME too: that sign-in is the one it uses.
+    // A copy in the engine's own home, which its agents can write, never
+    // runs with the person's sign-in.
+    let planted = own.join(".local/bin/boat");
+    std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+    std::fs::write(&planted, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(find(&own).path, boat);
+    std::fs::remove_file(&boat).unwrap();
+    let found = ProviderCli::find_in(DeviceEnvironment::Boat, Some(bare.as_os_str()), Some(&own), Some(&account));
+    assert!(found.is_err() || found.is_ok_and(|cli| cli.path != planted));
+    // Signed in in its own HOME too: that sign-in is the one it uses, as can
+    // a copy there.
     sign_in(&own);
     assert_eq!(find(&own).home, None);
+    assert_eq!(find(&own).path, planted);
 }

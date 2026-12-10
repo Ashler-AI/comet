@@ -14,9 +14,10 @@
 //!   `skills/devbox`), and waits for that exact engine to answer. The Wake in
 //!   Settings → Devices asks for it, and so does a send to a chat on a sleeping
 //!   Boat box (`crate::devbox_send_wake`).
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -36,9 +37,19 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(zeron_proto::DEVBOX_WAKE_TIME
 const _: () = assert!(
     CLI_TIMEOUT.as_secs() + 2 * START_TIMEOUT.as_secs() + PEER_TIMEOUT.as_secs() <= WAKE_TIMEOUT.as_secs()
 );
-// One wake at a time (the explicit Wake's or a send's); use per-device gates if
-// parallel wakes are needed.
-static GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Each device's wake gate: one wake of a device at a time (the explicit
+/// Wake's or a send's, which may try again for half an hour), and a wake of
+/// one device never waits for another's.
+static GATES: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+fn gate(device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    // Only gates a wake holds or waits on are kept.
+    gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    gates.entry(device_id.to_owned()).or_default().clone()
+}
+
 /// Where Boat's CLI keeps its sign-in under a home (`boat status` names it).
 const BOAT_SIGN_IN: &str = if cfg!(target_os = "macos") {
     "Library/Application Support/ascii/boat/config.json"
@@ -50,8 +61,10 @@ const BOAT_SIGN_IN: &str = if cfg!(target_os = "macos") {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WakeError {
     message: String,
-    /// The machine was still saving, or a step ran out of time: waiting can
-    /// fix it. Anything else needs a person (a sign-in, billing, the machine).
+    /// Trying again may pass: the machine was still saving or in a state Boat
+    /// may leave, a step ran out of time, a provider command failed. A
+    /// refusal (the sign-in, billing), a changed binding or a missing CLI
+    /// needs a person.
     transient: bool,
 }
 
@@ -178,9 +191,10 @@ impl ProviderCli {
         Self::find_in(provider, std::env::var_os("PATH").as_deref(), own.as_deref(), account.as_deref())
     }
 
-    /// The CLI on `path`, in either home's `.local/bin` (Boat's installer
-    /// puts it there) or Homebrew's; run in the account's home only when
-    /// that's where Boat is signed in.
+    /// The CLI on `path`, in the account's `.local/bin` (Boat's installer
+    /// puts it there), in this engine's own home's, or Homebrew's. It runs in
+    /// the account's home only when that's where Boat is signed in, and then
+    /// never from this engine's own home: its agents can write there.
     fn find_in(
         provider: DeviceEnvironment,
         path: Option<&std::ffi::OsStr>,
@@ -192,6 +206,10 @@ impl ProviderCli {
         } else {
             "devbox"
         };
+        let signed_in = |home: &Path| provider == DeviceEnvironment::Boat && home.join(BOAT_SIGN_IN).is_file();
+        let home = account
+            .filter(|account| Some(*account) != own && !own.is_some_and(signed_in) && signed_in(account))
+            .map(Path::to_path_buf);
         let mut candidates = path
             .map(|path| {
                 std::env::split_paths(path)
@@ -200,7 +218,8 @@ impl ProviderCli {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        candidates.extend(own.into_iter().chain(account).map(|home| home.join(".local/bin").join(name)));
+        let own = own.filter(|_| home.is_none());
+        candidates.extend(account.into_iter().chain(own).map(|home| home.join(".local/bin").join(name)));
         candidates.extend([
             PathBuf::from("/opt/homebrew/bin").join(name),
             PathBuf::from("/usr/local/bin").join(name),
@@ -208,10 +227,6 @@ impl ProviderCli {
         let path = candidates.into_iter().find(|path| is_executable(path)).ok_or_else(|| {
             format!("{name} CLI not found. Install the official CLI and sign in on this controller")
         })?;
-        let signed_in = |home: &Path| provider == DeviceEnvironment::Boat && home.join(BOAT_SIGN_IN).is_file();
-        let home = account
-            .filter(|account| Some(*account) != own && !own.is_some_and(signed_in) && signed_in(account))
-            .map(Path::to_path_buf);
         Ok(Self { path, home })
     }
 
@@ -257,11 +272,14 @@ fn wake_action(output: &[u8], expected: &str) -> Result<WakeAction, WakeError> {
         Some("archived" | "stopped") => Ok(WakeAction::Resume),
         Some("ready" | "running" | "idle" | "restoring" | "provisioning" | "provisioned" | "cloning" | "init") => Ok(WakeAction::Connect),
         Some("archiving" | "stopping") => Err(WakeError::transient("Boat is still saving this machine. Wait for its snapshot to finish before retrying Wake")),
-        _ => Err("Boat cannot start this machine in its current state. Crew will not recover, replace or create a machine".into()),
+        // A state Boat may yet leave by itself; looking again changes nothing.
+        _ => Err(WakeError::transient("Boat cannot start this machine in its current state. Crew will not recover, replace or create a machine")),
     }
 }
 
-fn provider_failure(stdout: &[u8], stderr: &[u8]) -> String {
+/// Why a provider command failed: a refusal (the sign-in, billing) needs a
+/// person; anything else may pass when tried again.
+fn provider_failure(stdout: &[u8], stderr: &[u8]) -> WakeError {
     let contains = |word: &str| {
         [stdout, stderr].iter().any(|bytes| {
             bytes
@@ -293,7 +311,7 @@ fn provider_failure(stdout: &[u8], stderr: &[u8]) -> String {
         "Devbox refused the operation because of billing, usage or permissions. No account change or replacement was attempted".into()
     } else {
         // Provider errors may contain auth URLs, environment values or remote logs.
-        "Devbox command failed. Inspect this machine and its existing crew-devbox-autostart helper; no recovery or replacement was attempted".into()
+        WakeError::transient("Devbox command failed. Inspect this machine and its existing crew-devbox-autostart helper; no recovery or replacement was attempted")
     }
 }
 
@@ -406,7 +424,7 @@ async fn run_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut process =
-        OwnedCommand::spawn(&mut command).map_err(|_| "Could not start Devbox CLI")?;
+        OwnedCommand::spawn(&mut command).map_err(|_| WakeError::transient("Could not start Devbox CLI"))?;
     let stdout = process.child.stdout.take().expect("piped stdout");
     let stderr = process.child.stderr.take().expect("piped stderr");
     let result = tokio::select! {
@@ -423,7 +441,7 @@ async fn run_cli(
                 if out_excess || err_excess { Err("Devbox CLI output exceeded its 64 KiB stream limit".into()) }
                 else { Ok((status, out, err)) }
             }
-            Ok(Err(_)) => Err("Could not read Devbox CLI result".into()),
+            Ok(Err(_)) => Err(WakeError::transient("Could not read Devbox CLI result")),
             Err(_) => Err(WakeError::transient("Devbox operation timed out; inspect its existing state before retrying")),
         }
     };
@@ -447,7 +465,7 @@ pub(crate) async fn run_boat_extend(id: &str, cancel: &CancellationToken) -> Res
     if status.success() {
         Ok(())
     } else {
-        Err(provider_failure(&out, &err))
+        Err(provider_failure(&out, &err).into())
     }
 }
 
@@ -471,7 +489,7 @@ async fn prepare_host(
         return if status.success() {
             Ok(())
         } else {
-            Err(provider_failure(&out, &err).into())
+            Err(provider_failure(&out, &err))
         };
     }
     if !DeviceEnvironment::Boat.valid_devbox_id(id) {
@@ -485,7 +503,7 @@ async fn prepare_host(
     )
     .await?;
     if !status.success() {
-        return Err(provider_failure(&out, &err).into());
+        return Err(provider_failure(&out, &err));
     }
     if wake_action(&out, id)? == WakeAction::Resume {
         authorize()?;
@@ -497,7 +515,7 @@ async fn prepare_host(
         )
         .await?;
         if !status.success() {
-            return Err(provider_failure(&out, &err).into());
+            return Err(provider_failure(&out, &err));
         }
     }
     authorize()?;
@@ -514,7 +532,7 @@ async fn prepare_host(
     if status.success() {
         Ok(())
     } else {
-        Err(provider_failure(&out, &err).into())
+        Err(provider_failure(&out, &err))
     }
 }
 
@@ -688,7 +706,8 @@ async fn wake_inner(
     let binding = workspace
         .crew_device_devbox(device_id)
         .ok_or("The selected device has no valid immutable Devbox binding")?;
-    let _guard = GATE.lock().await;
+    let gate = gate(device_id);
+    let _guard = gate.lock().await;
     // Consent belongs to the original binding and live controller authority,
     // revalidated after gate contention and before every provider command.
     let authorize_host = || {
