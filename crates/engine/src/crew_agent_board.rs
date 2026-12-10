@@ -1782,8 +1782,10 @@ fn select_ashler_account(
     ashler_entries.first().map(|e| e.account.trim().to_string())
 }
 
+/// The account's home from the user database: not `HOME`, which a desktop
+/// engine points at its agents' own home (devbox.rs finds Boat's sign-in here too).
 #[cfg(unix)]
-fn passwd_home_dir() -> Option<PathBuf> {
+pub(crate) fn passwd_home_dir() -> Option<PathBuf> {
     unsafe {
         let uid = libc::getuid();
         let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -1811,7 +1813,7 @@ fn passwd_home_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn passwd_home_dir() -> Option<PathBuf> {
+pub(crate) fn passwd_home_dir() -> Option<PathBuf> {
     None
 }
 

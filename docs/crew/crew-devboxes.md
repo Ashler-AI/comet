@@ -25,11 +25,18 @@ Ported from Crew main (`crates/engine/src/{devbox,boat_lease}.rs`, the device ro
   (`sessions.rs`, `follow_turns_for_boat`) instead of Crew's per-request inference admission.
   Off a Boat devbox none of it runs.
 - **Wake** (`WakeDevice`, local IPC only): the desktop starts a stopped devbox with its own `boat`
-  (or `devbox`) CLI, runs this build's channel there (`crew-devbox-autostart zgx-canary`: the
-  build decides, since the canary shares Crew Staging's deployment), and waits for that exact
-  engine (device, synced scope, binding, capabilities). A sign-out, a new credential or another
-  workspace during the wake stops it before the next provider command. Settings → Devices offers
-  Wake on an away devbox.
+  (or `devbox`) CLI, runs this build's channel there (`crew-devbox-autostart zgx-canary` from the
+  canary, `production` from Crew.app: the build decides, since each signs in with an Edge of its
+  own), and waits for that exact engine (device, synced scope, binding, capabilities). A sign-out,
+  a new credential or another workspace during the wake stops it before the next provider command.
+  Settings → Devices offers Wake on an away devbox, and a send wakes a sleeping Boat box itself
+  ("Wake on send" below).
+- **The provider CLI on a desktop**: a desktop engine runs with its agents' home (`<data dir>/home`)
+  and a bare `PATH`. It looks for the CLI on `PATH`, then in that home's and the account's
+  `~/.local/bin` (where Boat's installer puts it), then in Homebrew's. Boat keeps its sign-in under
+  the home it runs with (`~/Library/Application Support/ascii/boat` on macOS). When only the
+  account's home has one, as with Crew.app, whose agents' home was never signed in to Boat, the CLI
+  runs there.
 - **Sign-in on the box**: the Scaffold sign-in loopback takes `ZERON_CALLBACK_PORT` when it's
   set (the devbox channel's `27661`), so the owner's browser reaches it through a forward set up
   beforehand. `login` needs an interactive terminal (`boat ssh`).
@@ -37,11 +44,38 @@ Ported from Crew main (`crates/engine/src/{devbox,boat_lease}.rs`, the device ro
   keeps it in `crew-runtime.json` (with `ipcPort`, Crew's shape) when it has none, as Crew's
   does; the devbox setup re-attaches the device by it on updates. A kept file is never rewritten.
 
+## Wake on send
+
+A message sent from a desktop to a chat whose host is a sleeping Boat devbox wakes the box
+(`crates/engine/src/devbox_send_wake.rs`), as Crew 0.2's composer did before it sent. Here the send
+goes first: its command is in the chat, and the Edge keeps the host's nudge until the host joins.
+What a sleeping box lacks is someone to start it.
+
+- **When**: the desktop's remote-wake delivery (`doc_host_delivery.rs`) reads the Edge's answer to
+  the send's nudge. `delivered: false` (no host connected), or a 404 from a device room no host has
+  claimed, wakes the box at once. A connected host is looked at again 90 s later, because the Edge
+  counts a silent host live for 75 s. If the message still waits and the device's presence isn't
+  live by then, the box is woken.
+- **Which sends**: a run or a steer the host hasn't taken. An interrupt wakes nothing, and neither
+  does a message the box took in the meantime.
+- **How**: the same wake as Settings → Devices (`wake_signed_in`), with the desktop's own Boat
+  sign-in, one per device at a time.
+  - A failure that waiting can fix is tried again, backing off from 30 s to 5 min, for up to 30 min
+    after the latest send. Examples: Boat still saving the machine after a stop, or a step out of
+    time.
+  - Any other failure is logged (`crew: a send's devbox wasn't woken`), and a later send tries
+    again.
+  - Sends within 30 s of a wake's end leave the box alone, because a send's nudge is retried until
+    its rows reach the Edge.
+- **Who wakes**: a person's desktop on a build with a devbox channel (Crew zgx Canary, Crew.app),
+  signed in to a synced workspace. Never a devbox, a Cloud runner or a sandbox host. A send that no
+  desktop makes, such as one from the phone or the web, wakes nothing.
+
 ## The devbox setup
 
 ashler-platform `skills/devbox` (`master` since #19116): a `zgx-canary` channel (`~/.crew-zgx-canary`, IPC 27959, callback 27661, the
-zgx staging Edge, Scaffold staging), chosen by name only, which may run beside `staging` and no
-other channel. Its engine is the Linux archive's `comet` (`crew-zgx-linux-*` tags), not a source
+zgx staging Edge, Scaffold staging), chosen by name only, which may run beside `production`
+(Crew.app's: `~/.crew-zgx-production`, IPC 27962, callback 27662) and no other channel. Its engine is the Linux archive's `comet` (`crew-zgx-linux-*` tags), not a source
 build. Its agent installs and worktrees stay in its own data dir (`ZERON_ADAPTERS_DIR`,
 `ZERON_WORKTREES_DIR` under `~/.crew-zgx-canary`); Crew Staging's engine keeps `~/.zeron`'s. Agents
 run in the real home, as Crew Staging's do, so both engines see the same saved sessions.
@@ -106,9 +140,8 @@ runtime).
 
 ## Open
 
-- Wake-on-send (Crew wakes a sleeping devbox when a message is sent to it); here, Wake is in
-  Settings → Devices.
-- Namespace devboxes: the binding and wake are ported, Namespace's task markers aren't.
+- Namespace devboxes: the binding and wake are ported, Namespace's task markers aren't, and a send
+  doesn't wake one.
 - Each box still runs Crew Staging's engine beside the canary's. Chats started there after the
   cutoff stay there, by the owner's rule.
 - The `zgx-canary` channel is on ashler-platform `master` (#19116, with #19119's test).

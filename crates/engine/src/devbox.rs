@@ -10,8 +10,10 @@
 //!   box awake while its turns run.
 //! - On a desktop, [`wake`] starts a stopped devbox with the provider's CLI
 //!   (signed in on that desktop), runs this build's channel there
-//!   (`crew-devbox-autostart zgx-canary`, ashler-platform `skills/devbox`), and
-//!   waits for that exact engine to answer.
+//!   (`crew-devbox-autostart zgx-canary` or `production`, ashler-platform
+//!   `skills/devbox`), and waits for that exact engine to answer. The Wake in
+//!   Settings → Devices asks for it, and so does a send to a chat on a sleeping
+//!   Boat box (`crate::devbox_send_wake`).
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
@@ -34,16 +36,68 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(zeron_proto::DEVBOX_WAKE_TIME
 const _: () = assert!(
     CLI_TIMEOUT.as_secs() + 2 * START_TIMEOUT.as_secs() + PEER_TIMEOUT.as_secs() <= WAKE_TIMEOUT.as_secs()
 );
-// One explicit wake at a time; use per-device gates if parallel wakes are needed.
+// One wake at a time (the explicit Wake's or a send's); use per-device gates if
+// parallel wakes are needed.
 static GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Where Boat's CLI keeps its sign-in under a home (`boat status` names it).
+const BOAT_SIGN_IN: &str = if cfg!(target_os = "macos") {
+    "Library/Application Support/ascii/boat/config.json"
+} else {
+    ".config/ascii/boat/config.json"
+};
+
+/// Why a wake didn't finish, and whether the same wake may finish later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WakeError {
+    message: String,
+    /// The machine was still saving, or a step ran out of time: waiting can
+    /// fix it. Anything else needs a person (a sign-in, billing, the machine).
+    transient: bool,
+}
+
+impl WakeError {
+    pub(crate) fn transient(message: &str) -> Self {
+        Self { message: message.to_owned(), transient: true }
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        self.transient
+    }
+}
+
+impl From<String> for WakeError {
+    fn from(message: String) -> Self {
+        Self { message, transient: false }
+    }
+}
+
+impl From<&str> for WakeError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<WakeError> for String {
+    fn from(error: WakeError) -> Self {
+        error.message
+    }
+}
+
+impl std::fmt::Display for WakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// The `crew-devbox-autostart` channel a wake starts on the machine: this
-/// build's own. Crew's controllers pick theirs by deployment, but this build
-/// signs in to Crew Staging's (`ashler-staging`) with an Edge of its own, so
-/// only the build can say which engine the machine must run.
+/// build's own. Crew's controllers pick theirs by deployment, but these builds
+/// sign in with Edges of their own, so only the build can say which engine the
+/// machine must run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostChannel {
     ZgxCanary,
+    /// Crew zgx production (`Crew.app`): the devbox skill's `production`.
+    ZgxProduction,
 }
 
 impl HostChannel {
@@ -54,13 +108,15 @@ impl HostChannel {
     fn for_flavor(flavor: Option<&str>) -> Result<Self, String> {
         match flavor {
             Some("zgx-canary") => Ok(Self::ZgxCanary),
-            _ => Err("This Crew build has no devbox setup. Wake devboxes from Crew zgx Canary".into()),
+            Some("zgx-production") => Ok(Self::ZgxProduction),
+            _ => Err("This Crew build has no devbox setup. Wake devboxes from Crew or Crew zgx Canary".into()),
         }
     }
 
     fn start_helper(self) -> &'static str {
         match self {
             Self::ZgxCanary => "exec \"$HOME/.local/bin/crew-devbox-autostart\" zgx-canary",
+            Self::ZgxProduction => "exec \"$HOME/.local/bin/crew-devbox-autostart\" production",
         }
     }
 }
@@ -105,48 +161,81 @@ fn resolve_host_binding(
     Ok(Some(DevboxBinding { provider: kind, id: id.to_owned() }))
 }
 
-fn executable(provider: DeviceEnvironment) -> Result<PathBuf, String> {
-    let name = if provider == DeviceEnvironment::Boat {
-        "boat"
-    } else {
-        "devbox"
-    };
-    let mut candidates = std::env::var_os("PATH")
-        .map(|path| {
-            std::env::split_paths(&path)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(name))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/bin").join(name));
+/// A provider's CLI on this controller, and the home it runs with.
+#[derive(Debug)]
+pub(crate) struct ProviderCli {
+    path: PathBuf,
+    /// The account's home, when Boat is signed in there and not in this
+    /// engine's `HOME`: a desktop engine runs with its agents' own home
+    /// (`<data dir>/home`), which the person never signed Boat in to.
+    home: Option<PathBuf>,
+}
+
+impl ProviderCli {
+    fn find(provider: DeviceEnvironment) -> Result<Self, String> {
+        let own = std::env::var_os("HOME").map(PathBuf::from);
+        let account = crate::crew_agent_board::passwd_home_dir();
+        Self::find_in(provider, std::env::var_os("PATH").as_deref(), own.as_deref(), account.as_deref())
     }
-    candidates.extend([
-        PathBuf::from("/opt/homebrew/bin").join(name),
-        PathBuf::from("/usr/local/bin").join(name),
-    ]);
-    candidates
-        .into_iter()
-        .find(|path| {
-            path.metadata().is_ok_and(|metadata| {
-                if !metadata.is_file() {
-                    return false;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    metadata.permissions().mode() & 0o111 != 0
-                }
-                #[cfg(not(unix))]
-                {
-                    true
-                }
+
+    /// The CLI on `path`, in either home's `.local/bin` (Boat's installer
+    /// puts it there) or Homebrew's; run in the account's home only when
+    /// that's where Boat is signed in.
+    fn find_in(
+        provider: DeviceEnvironment,
+        path: Option<&std::ffi::OsStr>,
+        own: Option<&Path>,
+        account: Option<&Path>,
+    ) -> Result<Self, String> {
+        let name = if provider == DeviceEnvironment::Boat {
+            "boat"
+        } else {
+            "devbox"
+        };
+        let mut candidates = path
+            .map(|path| {
+                std::env::split_paths(path)
+                    .filter(|directory| directory.is_absolute())
+                    .map(|directory| directory.join(name))
+                    .collect::<Vec<_>>()
             })
-        })
-        .ok_or_else(|| {
+            .unwrap_or_default();
+        candidates.extend(own.into_iter().chain(account).map(|home| home.join(".local/bin").join(name)));
+        candidates.extend([
+            PathBuf::from("/opt/homebrew/bin").join(name),
+            PathBuf::from("/usr/local/bin").join(name),
+        ]);
+        let path = candidates.into_iter().find(|path| is_executable(path)).ok_or_else(|| {
             format!("{name} CLI not found. Install the official CLI and sign in on this controller")
-        })
+        })?;
+        let signed_in = |home: &Path| provider == DeviceEnvironment::Boat && home.join(BOAT_SIGN_IN).is_file();
+        let home = account
+            .filter(|account| Some(*account) != own && !own.is_some_and(signed_in) && signed_in(account))
+            .map(Path::to_path_buf);
+        Ok(Self { path, home })
+    }
+
+    #[cfg(test)]
+    fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), home: None }
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,7 +244,7 @@ enum WakeAction {
     Connect,
 }
 
-fn wake_action(output: &[u8], expected: &str) -> Result<WakeAction, String> {
+fn wake_action(output: &[u8], expected: &str) -> Result<WakeAction, WakeError> {
     let value: serde_json::Value =
         serde_json::from_slice(output).map_err(|_| "Boat returned invalid machine status")?;
     let sandbox = value.get("sandbox").unwrap_or(&value);
@@ -167,7 +256,7 @@ fn wake_action(output: &[u8], expected: &str) -> Result<WakeAction, String> {
     match sandbox.get("state").and_then(serde_json::Value::as_str) {
         Some("archived" | "stopped") => Ok(WakeAction::Resume),
         Some("ready" | "running" | "idle" | "restoring" | "provisioning" | "provisioned" | "cloning" | "init") => Ok(WakeAction::Connect),
-        Some("archiving" | "stopping") => Err("Boat is still saving this machine. Wait for its snapshot to finish before retrying Wake".into()),
+        Some("archiving" | "stopping") => Err(WakeError::transient("Boat is still saving this machine. Wait for its snapshot to finish before retrying Wake")),
         _ => Err("Boat cannot start this machine in its current state. Crew will not recover, replace or create a machine".into()),
     }
 }
@@ -301,13 +390,16 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> std::io::Result<(Vec<u8>
 }
 
 async fn run_cli(
-    executable: &Path,
+    cli: &ProviderCli,
     args: &[&str],
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), WakeError> {
     if cancel.is_cancelled() { return Err("Devbox operation cancelled".into()); }
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&cli.path);
+    if let Some(home) = &cli.home {
+        command.env("HOME", home);
+    }
     command
         .args(args)
         .stdin(Stdio::null())
@@ -319,7 +411,7 @@ async fn run_cli(
     let stderr = process.child.stderr.take().expect("piped stderr");
     let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err("Devbox operation cancelled".to_owned()),
+        _ = cancel.cancelled() => Err(WakeError::from("Devbox operation cancelled")),
         result = tokio::time::timeout(timeout, async {
             tokio::try_join!(async {
                 process.wait_unreaped().await?;
@@ -332,7 +424,7 @@ async fn run_cli(
                 else { Ok((status, out, err)) }
             }
             Ok(Err(_)) => Err("Could not read Devbox CLI result".into()),
-            Err(_) => Err("Devbox operation timed out; inspect its existing state before retrying".into()),
+            Err(_) => Err(WakeError::transient("Devbox operation timed out; inspect its existing state before retrying")),
         }
     };
     if result.is_err() {
@@ -346,7 +438,7 @@ pub(crate) async fn run_boat_extend(id: &str, cancel: &CancellationToken) -> Res
         return Err("Invalid Boat sandbox ID".into());
     }
     let (status, out, err) = run_cli(
-        &executable(DeviceEnvironment::Boat)?,
+        &ProviderCli::find(DeviceEnvironment::Boat)?,
         &["--no-update", "--json", "extend", id, "--ttl", "3600"],
         CLI_TIMEOUT,
         cancel,
@@ -360,17 +452,17 @@ pub(crate) async fn run_boat_extend(id: &str, cancel: &CancellationToken) -> Res
 }
 
 async fn prepare_host(
-    executable: &Path,
+    cli: &ProviderCli,
     provider: DeviceEnvironment,
     id: &str,
     channel: HostChannel,
     cancel: &CancellationToken,
     authorize: &(impl Fn() -> Result<(), String> + Sync),
-) -> Result<(), String> {
+) -> Result<(), WakeError> {
     authorize()?;
     if provider == DeviceEnvironment::Namespace {
         let (status, out, err) = run_cli(
-            executable,
+            cli,
             &["exec", id, "--", "sh", "-c", channel.start_helper()],
             START_TIMEOUT,
             cancel,
@@ -379,33 +471,33 @@ async fn prepare_host(
         return if status.success() {
             Ok(())
         } else {
-            Err(provider_failure(&out, &err))
+            Err(provider_failure(&out, &err).into())
         };
     }
     if !DeviceEnvironment::Boat.valid_devbox_id(id) {
         return Err("Invalid Boat sandbox ID".into());
     }
     let (status, out, err) = run_cli(
-        executable,
+        cli,
         &["--no-update", "--json", "info", id],
         CLI_TIMEOUT,
         cancel,
     )
     .await?;
     if !status.success() {
-        return Err(provider_failure(&out, &err));
+        return Err(provider_failure(&out, &err).into());
     }
     if wake_action(&out, id)? == WakeAction::Resume {
         authorize()?;
         let (status, out, err) = run_cli(
-            executable,
+            cli,
             &["--no-update", "--json", "resume", id, "--ttl", "3600"],
             START_TIMEOUT,
             cancel,
         )
         .await?;
         if !status.success() {
-            return Err(provider_failure(&out, &err));
+            return Err(provider_failure(&out, &err).into());
         }
     }
     authorize()?;
@@ -413,7 +505,7 @@ async fn prepare_host(
     // this exec to `id`, so supply only that missing value; Boat's own wins.
     let start = format!("export BOAT_ID=\"${{BOAT_ID:-{id}}}\"; {}", channel.start_helper());
     let (status, out, err) = run_cli(
-        executable,
+        cli,
         &["--no-update", "--json", "exec", id, "--timeout", "180", &start],
         START_TIMEOUT,
         cancel,
@@ -422,7 +514,7 @@ async fn prepare_host(
     if status.success() {
         Ok(())
     } else {
-        Err(provider_failure(&out, &err))
+        Err(provider_failure(&out, &err).into())
     }
 }
 
@@ -480,10 +572,10 @@ async fn await_peer(
     links: &Arc<LinkCache>,
     device_id: &str,
     binding: &DevboxBinding,
-) -> Result<Device, String> {
+) -> Result<Device, WakeError> {
     let mut devices = workspace.watch_devices();
     let mut online = zeron_sync::wake::subscribe_online();
-    tokio::time::timeout(PEER_TIMEOUT, async {
+    let ready: Result<Result<Device, String>, _> = tokio::time::timeout(PEER_TIMEOUT, async {
         loop {
             devices.borrow_and_update();
             if workspace.crew_device_devbox(device_id).as_ref() != Some(binding) {
@@ -517,7 +609,10 @@ async fn await_peer(
             // The normal registry/presence stream drives readiness; never poll the provider.
             wait_for_readiness_change(&mut devices, &mut online).await?;
         }
-    }).await.map_err(|_| "Devbox started but its exact Crew peer did not become ready; the original draft was not submitted".to_owned())?
+    }).await;
+    ready
+        .map_err(|_| WakeError::transient("Devbox started but its exact Crew peer did not become ready"))?
+        .map_err(WakeError::from)
 }
 
 /// Start the selected device's devbox and wait for its exact engine.
@@ -529,11 +624,49 @@ pub(crate) async fn wake(
     device_id: &str,
     channel: HostChannel,
     authorize: &(impl Fn() -> Result<(), String> + Sync),
-) -> Result<Device, String> {
+) -> Result<Device, WakeError> {
     // This deadline includes gate contention, provider operations and exact-peer
     // readiness. Dropping an in-flight provider future kills only its owned group.
     tokio::time::timeout(WAKE_TIMEOUT, wake_inner(workspace, links, device_id, channel, authorize)).await
-        .map_err(|_| "Devbox wake timed out; inspect its existing state before retrying. The original draft was not submitted".to_owned())?
+        .map_err(|_| WakeError::transient("Devbox wake timed out; inspect its existing state before retrying"))?
+}
+
+/// [`wake`] for this engine's signed-in person: it stops before its next
+/// provider command once that sign-in changes (signed out, another account
+/// or workspace, a replaced credential).
+pub(crate) async fn wake_signed_in(
+    auth: &crate::Auth,
+    workspace: &crate::WorkspaceHost,
+    links: &Arc<LinkCache>,
+    device_id: &str,
+    channel: HostChannel,
+) -> Result<Device, WakeError> {
+    use zeron_rpc::TokenSource as _;
+    // Fence credential replacement or revocation even if a later sign-in
+    // returns to the same visible owner and scope.
+    let authority_epoch = auth.subscribe().ok_or("Crew authority notifications unavailable")?;
+    let controller = || match auth.state() {
+        crate::auth::AuthState::SignedIn { user, org_id } => Ok((user.id, org_id)),
+        _ => Err("Crew sign-in required".to_owned()),
+    };
+    let signed_in = controller()?;
+    let authorize = || {
+        if authority_epoch.has_changed().unwrap_or(true) {
+            return Err("Crew controller authority changed during wake".to_owned());
+        }
+        if controller()? != signed_in {
+            return Err("Crew controller scope changed during wake".to_owned());
+        }
+        Ok(())
+    };
+    let mut authority_changes = authority_epoch.clone();
+    let device = tokio::select! {
+        biased;
+        _ = authority_changes.changed() => return Err("Crew controller authority changed during wake".into()),
+        result = wake(workspace, links, device_id, channel, &authorize) => result?,
+    };
+    authorize()?;
+    Ok(device)
 }
 
 async fn wake_inner(
@@ -542,7 +675,7 @@ async fn wake_inner(
     device_id: &str,
     channel: HostChannel,
     authorize: &(impl Fn() -> Result<(), String> + Sync),
-) -> Result<Device, String> {
+) -> Result<Device, WakeError> {
     if !cfg!(unix) {
         return Err("Devbox wake requires a macOS or Linux controller".into());
     }
@@ -567,7 +700,7 @@ async fn wake_inner(
     };
     authorize_host()?;
     let stop = CancellationToken::new();
-    prepare_host(&executable(binding.provider)?, binding.provider, &binding.id, channel, &stop, &authorize_host).await?;
+    prepare_host(&ProviderCli::find(binding.provider)?, binding.provider, &binding.id, channel, &stop, &authorize_host).await?;
     links.invalidate(device_id);
     await_peer(workspace, links, device_id, &binding).await
 }
