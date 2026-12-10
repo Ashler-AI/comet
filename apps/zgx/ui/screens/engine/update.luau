@@ -10,8 +10,12 @@
 --   Update.Notice()     the chip, above the sidebar's footer (nothing, and
 --                       no room, when there's nothing to say)
 --
--- Busy: a chat working or waiting on an answer, or a terminal open in a
--- panel (starting the engine again ends its shells).
+-- Busy: a chat of this computer's working or waiting on an answer, or a
+-- terminal open in a panel (starting the engine again ends its shells). A
+-- chat on another device (a Cloud machine, a devbox, another computer) runs
+-- on that device's engine, which this restart doesn't touch: it never
+-- counts, or a Crew whose chats are all in Cloud would keep its old engine
+-- for as long as any of them works (production's, 2026-12-07 to 12-10).
 --
 -- The beta also asks whether the engine serves this interface at all
 -- (`engine.interface`: `{ supported }`): an engine from before it (the
@@ -42,8 +46,10 @@ local asked = ui.state("engine_update_asked", false)
 -- Whether anything runs in the engine now.
 local function busy(): boolean
 	local now = sessions.now:get()
+	-- (Until the engine says which device this is, every chat counts.)
+	local here = now.here
 	for _, c in now.chats or {} do
-		if c.status == "working" or c.status == "input" then
+		if (c.status == "working" or c.status == "input") and (here == nil or c.device == here) then
 			return true
 		end
 	end

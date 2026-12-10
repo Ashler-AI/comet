@@ -114,9 +114,10 @@ All on 2026-12-10, each step on the owner's approval.
    - Chats the old engine had already shown a message weren't scored for it.
 4. **Production.** `crew-zgx-edge-production-20261210-1` on `4b5ef5635` (run 48652473495), then the
    key from Infisical `production` `/services/gantry`. A live call got 200 (`jev-1.14.0`: 0.43 and
-   0.03, 702 input tokens), and 413 and 400 as on staging. Production's `Crew.app` routes from
-   `crew-zgx-production-20261210-2` ([zgx-production.md](zgx-production.md)) once Agent Board is on
-   in it.
+   0.03, 702 input tokens), and 413 and 400 as on staging.
+   - Production's `Crew.app` has run `crew-zgx-production-20261210-2` on the owner's Mac since
+     22:57Z, with Agent Board on ([zgx-production.md](zgx-production.md)).
+   - All its open chats are Cloud chats, so it has none to route to ("Not yet").
 
 ## `agent-board board`
 
@@ -129,7 +130,12 @@ and the engine refuses a `beforeId` from an older CLI with a hint to use `--sinc
 - **Replies back to the asking chat.** `agent-board send` doesn't know which chat sent it: the RPC
   carries no chat id and agents get no chat id in their environment. So a reply to a message a chat
   sent goes where the thread's earlier incoming messages went, if anywhere, or is scored like any message.
-- **A "For You" view** per chat in the app, and routing for Cloud-hosted chats (desktop chats only today).
+- **A "For You" view** per chat in the app.
+- **Cloud chats.** Routing scores only the chats on the desktop itself.
+  - A Cloud chat runs in its own sandbox. Agent Board isn't installed there, and the sandbox has no
+    Board sign-in, so the chat gets no Board messages, routed or not.
+  - In production's Crew every open chat is a Cloud chat (35 on 2026-12-10). So there, every new
+    message goes to no chat.
 - **Idle chats.** Someone with fewer than 100 chats has every one scored, however long it's been idle,
   so "active first" changes nothing for them. On the canary, the approval request above went to a chat
   last used a month before, and the thread's replies follow it there.

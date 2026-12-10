@@ -387,9 +387,19 @@ production's `Crew.app` from the canary's commit ([board-routing.md](board-routi
   `0.3.20-zgx.20261210.1` in production's manifest.
 - **What it changes** since `0.3.20-zgx.20261210.1`: #286 and #289 send each Agent Board message only
   to the chats it's about.
-- **Not routing yet.** Production's `Crew.app` on the owner's Mac has no Agent Board state
-  (`crew-agent-board.json`), so it routes nothing until Agent Board is turned on there. At 22:18Z it
-  still ran `0.3.20-zgx.20261207.1`, because it installs a release only on quit.
+- **On the owner's Mac**, at the owner's request to set routing up there too:
+  - The app's 22:50Z update check staged the release, and a relaunch at 22:53Z installed it.
+  - The engine stayed on `0.3.20-zgx.20261207.1`. The app restarts the engine it started only while
+    no chat is working, and it counted Cloud chats too, which run on their own machines. This change
+    makes it count only the Mac's own chats (`apps/zgx/ui/screens/engine/update.luau`).
+  - "Restart to update"'s own call (`StopEngine`) moved the engine at 22:57Z, with nothing running
+    on the Mac.
+- **Agent Board was on** there all along, signed in through `gcloud`, which corrects an earlier note.
+  It had written no state only because no chat on the Mac had run a turn.
+  - The new engine decided the 28 unread in four seconds: the 19 more than a day old stayed on the
+    Board, and 9 went to no chat, with no call.
+  - Every open chat in production's Crew is a Cloud chat, and routing reaches only the desktop's own
+    ([board-routing.md](board-routing.md), "Not yet").
 - **The canary.** Its engine moved to `0.3.20-zgx.20261210.2` at 21:27Z, when the owner restarted it.
   So wake on send (the release above) can now be checked live there.
 
