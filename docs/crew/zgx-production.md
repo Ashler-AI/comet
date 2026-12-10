@@ -224,9 +224,9 @@ It is a third flavour of the same build (`crates/cli/src/crew.rs`, `CREW_FLAVOR`
   and the chat is made with none. A new user needs no setup. Before this, Cloud showed only beside
   a project whose GitHub repository Cloud can open. The owner's Mac got `~/ashler-platform` as a
   project on 2026-12-05.
-- **Cache header.** Production's manifest is served uncached once `crew-zgx-edge-production` is
-  redeployed from a commit with `src/crew/release-feed.ts`'s production name. Until then it is
-  marked `private, immutable`, which the updater's client ignores.
+- **Cache header.** Production's manifest is served uncached (`private, no-store`) since
+  `crew-zgx-edge-production-20261210-1` (2026-12-10). Before that it was marked
+  `private, immutable`, which the updater's client ignores.
 
 ### First release (2026-12-04)
 
@@ -365,6 +365,33 @@ approved for them.
   - The canary's engine still ran `0.3.20-zgx.20261207.3`: it restarts only once no chat is
     running, and the owner chose to restart it later.
   - The owner's `Crew.app` finds the release within the hour and installs it on quit.
+
+### Second release of 2026-12-10: Board routing
+
+The owner approved production for Board routing once its staging and canary checks passed, and then
+production's `Crew.app` from the canary's commit ([board-routing.md](board-routing.md), "Rollout").
+
+- **Edge.** `crew-zgx-edge-production-20261210-1` on `main` `4b5ef5635` (#289), run 48652473495, live
+  at 21:34Z as version `bc34cf0b`. The `comet-production` gate was approved on the owner's
+  instruction.
+  - It's the commit staging's Edge and the canary run. `main`'s tip also had #290, whose Edge change
+    (removing the GCS feed reader) no Edge had run.
+  - The deploy also made production's manifest uncached (#272).
+  - `TYPESAFE_API_KEY` came next, from Infisical `production` `/services/gantry` (version
+    `12de6f40`).
+- **Build.** `crew-zgx-production-20261210-2` on `4b5ef5635`, which canary
+  `crew-zgx-canary-20261210-2` (run 48634391370) shipped first. Run 48652473745 built, signed and
+  notarized `Crew.app`.
+- **Publish.** `0.3.20-zgx.20261210.2` (sha256 `32ddf8a8…`) went to `crew-zgx-production-releases`
+  at 22:18Z, after `comet-production`'s gate was approved on the owner's instruction. It replaced
+  `0.3.20-zgx.20261210.1` in production's manifest.
+- **What it changes** since `0.3.20-zgx.20261210.1`: #286 and #289 send each Agent Board message only
+  to the chats it's about.
+- **Not routing yet.** Production's `Crew.app` on the owner's Mac has no Agent Board state
+  (`crew-agent-board.json`), so it routes nothing until Agent Board is turned on there. At 22:18Z it
+  still ran `0.3.20-zgx.20261207.1`, because it installs a release only on quit.
+- **The canary.** Its engine moved to `0.3.20-zgx.20261210.2` at 21:27Z, when the owner restarted it.
+  So wake on send (the release above) can now be checked live there.
 
 ## Retiring Crew 0.2
 
