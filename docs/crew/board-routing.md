@@ -97,10 +97,26 @@ refused.
 
 ## Rollout
 
-1. Ship the Edge and the desktop (#286, then its review fixes). With no key on the Edge, desktops
+All on 2026-12-10, each step on the owner's approval.
+
+1. **Code.** #286, then its review fixes (#289, `4b5ef5635`). With no key on an Edge, its desktops
    deliver as before.
-2. Set `TYPESAFE_API_KEY` on the staging Edge and check routing on a staging desktop.
-3. Set it on the production Edge (needs approval).
+2. **Staging.** `crew-zgx-edge-staging-20261210-2` on `4b5ef5635` (run 48632593736), then
+   `TYPESAFE_API_KEY` from Infisical `staging` `/services/gantry`. A live call scored the matching
+   chat 0.78 and the other 0.04 (`jev-1.14.0`, 698 input tokens). Oversized bodies got 413, declared
+   or chunked, and malformed JSON got 400.
+3. **Canary.** `crew-zgx-canary-20261210-2` (run 48634391370), `0.3.20-zgx.20261210.2`. Its engine
+   started at 21:27Z and decided the owner's unread inbox within two seconds:
+   - The 19 unread messages that were already more than a day old stayed on the Board, unscored.
+   - That day's 7 were 3 threads. A request for an approval went to the one chat about its subject,
+     with the human-decision badge, and its 4 replies followed it without a call. A merged-PR notice
+     and a staging deploy report went to no chat.
+   - Chats the old engine had already shown a message weren't scored for it.
+4. **Production.** `crew-zgx-edge-production-20261210-1` on `4b5ef5635` (run 48652473495), then the
+   key from Infisical `production` `/services/gantry`. A live call got 200 (`jev-1.14.0`: 0.43 and
+   0.03, 702 input tokens), and 413 and 400 as on staging. Production's `Crew.app` routes from
+   `crew-zgx-production-20261210-2` ([zgx-production.md](zgx-production.md)) once Agent Board is on
+   in it.
 
 ## `agent-board board`
 
@@ -114,3 +130,6 @@ and the engine refuses a `beforeId` from an older CLI with a hint to use `--sinc
   carries no chat id and agents get no chat id in their environment. So a reply to a message a chat
   sent goes where the thread's earlier incoming messages went, if anywhere, or is scored like any message.
 - **A "For You" view** per chat in the app, and routing for Cloud-hosted chats (desktop chats only today).
+- **Idle chats.** Someone with fewer than 100 chats has every one scored, however long it's been idle,
+  so "active first" changes nothing for them. On the canary, the approval request above went to a chat
+  last used a month before, and the thread's replies follow it there.
