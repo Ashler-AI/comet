@@ -8,7 +8,7 @@ const session = "01956000-0000-7000-8000-000000000001";
 const authorityEnv = (): Env => {
   const grants = new Map<string, AuthGrant>();
   const env = {
-    AUTH_MODE: "scaffold", ENVIRONMENT: "crew-upstream-canary",
+    AUTH_MODE: "scaffold", ENVIRONMENT: "crew-zgx-staging",
     SCAFFOLD_PROJECT_SCOPE: "canary", SCAFFOLD_DEPLOYMENT_ID: "canary",
     SCAFFOLD_CONTROL_PLANE_URL: "https://scaffold.example",
     SCAFFOLD_REQUIRED_CAPABILITIES: "session.read",

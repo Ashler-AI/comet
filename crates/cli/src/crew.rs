@@ -5,11 +5,12 @@
 //!
 //! | install                 | data dir                       | IPC port     |
 //! |-------------------------|--------------------------------|--------------|
-//! | Crew 0.2 (`Crew.app`)   | `~/.crew`                      | 27958        |
-//! | Crew Staging            | `~/.crew-staging`              | 27957        |
-//! | Crew Canary (0.2.x)     | `~/.crew-upstream-canary`      | 27954        |
-//! | legacy native profiles  | `~/.comet-native*`             | 27655        |
 //! | Zeron, Zeron staging    | `~/.zeron`, `~/.zeron-staging` | 27654, 27871 |
+//! | legacy native profiles  | `~/.comet-native*`             | 27655        |
+//! | Crew 0.2 (retired)      | `~/.crew`, `~/.crew-staging`   |              |
+//!
+//! Crew 0.2's engines are gone (docs/crew/zgx-production.md, "Retiring Crew
+//! 0.2"), so its ports are no one's, but its stores may still be on disk.
 //!
 //! Its own folders are `.crew-zgx-*`, one per flavour ([`FLAVORS`]), which
 //! `CREW_FLAVOR` picks at build time (any other value doesn't build):
@@ -216,7 +217,6 @@ fn port_refusal_for(this: &Flavor, port: u16) -> Option<String> {
     let whose = match port {
         27654 | 27655 => "Zeron's".to_string(),
         27871 => "Zeron staging's".to_string(),
-        27954..=27958 => "another Crew's".to_string(),
         _ => {
             let that = FLAVORS.iter().find(|that| that.ipc_port == port && apart(this, that))?;
             format!("{}'s", that.product)
@@ -307,7 +307,6 @@ mod tests {
         for name in [
             ".crew",
             ".crew-staging",
-            ".crew-upstream-canary",
             ".crew-staging-mcp-95e5",
             ".comet-native",
             ".comet-native-staging",
@@ -348,7 +347,7 @@ mod tests {
 
     #[test]
     fn other_engines_ports_are_refused() {
-        for port in [27654, 27655, 27871, 27954, 27955, 27956, 27957, 27958] {
+        for port in [27654, 27655, 27871] {
             for flavor in FLAVORS {
                 assert!(port_refusal_for(flavor, port).is_some(), "{port} ({})", flavor.name);
             }
@@ -409,8 +408,9 @@ mod tests {
             assert_eq!(Some(flavor.app_id), flavor.data_dir_name.strip_prefix('.'), "{}", flavor.name);
             // scripts/crew/local-backend's local Edge.
             assert_ne!(flavor.ipc_port, 27961, "{}", flavor.name);
-            // Crew 0.2's apps' and Zeron's schemes (`Crew.app`: `comet`).
-            for theirs in ["comet", "comet-staging", "crew-staging", "crew-upstream-canary", "zeron"] {
+            // Other apps' schemes: Crew 0.2's `Crew.app` (`comet`), which some
+            // Macs may still have, the iOS app's (`comet-staging`), and Zeron's.
+            for theirs in ["comet", "comet-staging", "zeron"] {
                 assert_ne!(flavor.url_scheme, theirs, "{}", flavor.name);
             }
         }

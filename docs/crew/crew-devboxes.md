@@ -87,8 +87,10 @@ ashler-platform `skills/devbox` (`master` since #19116): a `zgx-canary` channel 
 zgx staging Edge, Scaffold staging), chosen by name only, which may run beside `production`
 (Crew.app's: `~/.crew-zgx-production`, IPC 27962, callback 27662) and no other channel. Its engine is the Linux archive's `comet` (`crew-zgx-linux-*` tags), not a source
 build. Its agent installs and worktrees stay in its own data dir (`ZERON_ADAPTERS_DIR`,
-`ZERON_WORKTREES_DIR` under `~/.crew-zgx-canary`); Crew Staging's engine keeps `~/.zeron`'s. Agents
-run in the real home, as Crew Staging's do, so both engines see the same saved sessions.
+`ZERON_WORKTREES_DIR` under `~/.crew-zgx-canary`). Agents run in the real home, as Crew Staging's
+did, so the chats moved from it resume their saved sessions. No box runs Crew Staging's engine any
+more: Crew 0.2 is retired, and on 2026-12-10 `bx_vc229sxz` and `bx_uy93v6ps` had only
+`crew-devbox-zgx-canary` and `crew-devbox-disk-reclaim`, and no Crew 0.2 folders.
 
 - **Boat's own sign-in on the box.** The engine renews the TTL with the box's own `boat` CLI. A
   resume can leave that CLI signed out (seen 2026-12-02: `~/.config/ascii/boat` empty after the
@@ -113,7 +115,8 @@ Chats were migrated one-time with the owner's rule (`createdBefore` `2026-12-02T
   then `import` with the rule). The headless engine runs agents in the real home, so their saved
   sessions are in place and nothing is cloned. Its chats came earlier as history with the Mac's
   copy. Its own copy moves them and their projects onto it, even with unchanged transcripts
-  (`local_import.rs`). Crew Staging's engine on the box keeps running for new work.
+  (`local_import.rs`). Crew Staging's engine on the box kept running for new work until Crew 0.2
+was retired.
 - **A refresh moves a chat only onto the importing device.** A devbox's copy also holds the
   Mac's chats as history. In `0.3.20-zgx.7`, refreshing them set their host to what the copy
   said, which was Crew Staging's own Mac device. That moved three of the Mac's chats in the canary
@@ -152,6 +155,4 @@ runtime).
 
 - Namespace devboxes: the binding and wake are ported, Namespace's task markers aren't, and a send
   doesn't wake one.
-- Each box still runs Crew Staging's engine beside the canary's. Chats started there after the
-  cutoff stay there, by the owner's rule.
 - The `zgx-canary` channel is on ashler-platform `master` (#19116, with #19119's test).

@@ -19,14 +19,7 @@ use super::scaffold::{Attachment, CreateOptions, ScaffoldError, SessionEnvironme
 use super::{Controller, CrewCloud, failed, refused};
 use crate::auth::ScaffoldScope;
 
-const LINK_SCHEMES: &[&str] = &[
-    "crew-zgx-canary",
-    "comet-staging",
-    "comet",
-    "crew-staging",
-    "crew",
-    "crew-upstream-canary",
-];
+const LINK_SCHEMES: &[&str] = &["crew-zgx-canary", "comet-staging", "comet", "crew"];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

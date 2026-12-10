@@ -178,10 +178,6 @@ export interface Env {
   TYPESAFE_MODEL?: string;
   /** Input tokens one person's Board routing may use per UTC day (default 2,000,000). */
   BOARD_ROUTING_DAILY_TOKENS?: string;
-  /** Crew's private release bucket (crew/release-feed.ts), read only with this reader credential. */
-  COMET_RELEASES_GCS_BUCKET?: string;
-  GCP_RELEASE_SERVICE_ACCOUNT_EMAIL?: string;
-  GCP_RELEASE_SERVICE_ACCOUNT_PRIVATE_KEY?: string;
 }
 
 /** APNs settings, when push is set up for this deployment. */

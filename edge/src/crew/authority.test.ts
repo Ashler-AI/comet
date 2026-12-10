@@ -8,7 +8,7 @@ import type { Env } from "../env";
 
 const identity: Verified = { kind: "user", userId: "owner@example.com", email: "owner@example.com", projectScope: "ashler", orgId: "ashler", deploymentId: "staging", capabilities: ["session.read", "session.chat", "session.control", "session.environment", "session.sync.write"], credential: "scaffold" };
 const device: Verified = { ...identity, orgId: undefined, credential: "device", sessionId: "session-a", targetDeviceId: "device-a", capabilities: ["session.read", "session.chat"] };
-const baseConfig = { AUTH_MODE: "scaffold", ENVIRONMENT: "crew-upstream-canary", SCAFFOLD_PROJECT_SCOPE: "ashler", SCAFFOLD_DEPLOYMENT_ID: "staging", SCAFFOLD_CONTROL_PLANE_URL: "https://scaffold.example", SCAFFOLD_REQUIRED_CAPABILITIES: "session.read" };
+const baseConfig = { AUTH_MODE: "scaffold", ENVIRONMENT: "crew-zgx-staging", SCAFFOLD_PROJECT_SCOPE: "ashler", SCAFFOLD_DEPLOYMENT_ID: "staging", SCAFFOLD_CONTROL_PLANE_URL: "https://scaffold.example", SCAFFOLD_REQUIRED_CAPABILITIES: "session.read" };
 const authorityEnv = (overrides: Partial<Env> = {}): Env => {
   const grants = new Map<string, AuthGrant>();
   const env = { ...baseConfig, ...overrides } as Env;

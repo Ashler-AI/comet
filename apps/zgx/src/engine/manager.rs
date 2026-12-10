@@ -541,14 +541,14 @@ mod tests {
     fn a_development_build_refuses_every_other_crew() {
         let home = Path::new("/Users/someone");
         let edge = "https://staging.zeron.sh";
-        for data in ["~/.crew-staging", "~/.crew", "~/.crew-upstream-canary", "~/.crew-staging/profiles/x", "~/.zeron-staging", "/Users/someone/.crew-zgx-dev/../.crew-staging"] {
+        for data in ["~/.crew-staging", "~/.crew", "~/.crew-staging/profiles/x", "~/.zeron-staging", "/Users/someone/.crew-zgx-dev/../.crew-staging"] {
             for production in [None, Some("1")] {
                 let mut vars = vec![("ZERON_ZGX_ENGINE_DATA", data)];
                 vars.extend(production.map(|one| ("ZERON_ZGX_ENGINE_PRODUCTION", one)));
                 assert!(config_of(&vars, home, None, edge).is_err(), "{data} {production:?}");
             }
         }
-        for port in ["27954", "27957", "27958", "27871"] {
+        for port in ["27654", "27655", "27871"] {
             assert!(config_of(&[("ZERON_ZGX_ENGINE_PORT", port)], home, None, edge).is_err(), "{port}");
         }
         // Somewhere of its own is fine, and its home can be named.
