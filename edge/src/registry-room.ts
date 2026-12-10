@@ -29,7 +29,8 @@
  * authority (crew/authority.ts), revalidated before each frame in and out.
  * A Scaffold sandbox host's device credential sees and writes only its own
  * session, device and space, typed by crew/registry-scope.ts and bound to
- * its lifecycle epoch; `/peer-target` answers the typed peer relay.
+ * its lifecycle epoch; `/peer-target` answers the typed peer relay;
+ * `/board-budget` keeps the owner's daily Board routing budget.
  *
  * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
  * auto-response pair; the one alarm does the bookkeeping flush and, daily,
@@ -51,6 +52,7 @@ import { RUNNER_DROP_PATH, type RunnerDrop } from "./runner-revocation";
 import { AUTH_USER_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, apnsConfig, type Env } from "./env";
 import { requestAuthority, socketAuthorized, sendAuthorized, type SocketAuthority } from "./crew/authority";
 import { bindingMatches, registryHost, scopedOps, visibleRow } from "./crew/registry-scope";
+import { BOARD_BUDGET_KEY, applyBoardBudget, parseBoardBudgetChange, parseBoardBudgetState } from "./crew/board-score";
 import { isDeadToken, sendApns, type ApnsEnvironment } from "./apns";
 import { WriteMeter } from "./write-meter";
 import {
@@ -727,6 +729,17 @@ export class RegistryRoom implements DurableObject {
       const target = url.searchParams.get("target");
       if (!ID_RE.test(device) || (chat === null) === (target === null)) return json({ error: "bad_request" }, 400);
       return json(this.admitRunner(device, chat !== null ? { chat } : { target: target! }));
+    }
+
+    // Crew: the owner's daily Board routing budget (crew/board-score.ts),
+    // charged before each scoring call and settled after. Internal only: the
+    // Worker never forwards this path.
+    if (url.pathname === "/board-budget" && request.method === "POST") {
+      const change = parseBoardBudgetChange(await request.json().catch(() => null));
+      if (!change) return json({ error: "bad_request" }, 400);
+      const next = applyBoardBudget(parseBoardBudgetState(this.getMeta(BOARD_BUDGET_KEY)), change);
+      this.setMeta(BOARD_BUDGET_KEY, JSON.stringify(next.state));
+      return json({ allowed: next.allowed, used: next.state.used });
     }
 
     if (url.pathname === "/push" && request.method === "POST") {

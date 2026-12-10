@@ -20,6 +20,7 @@
  *   POST /auth/device-token/refresh   — rotate an unexpired device credential
  *   GET  /session/:id/peer/ws, /device/:id/ws?purpose=peer-reply — typed peer relay
  *   GET  /session/:id/directory-authority — chat2 ownership (session.control)
+ *   POST /board/score                 — which of the caller's chats a Board message is for (board-score.ts)
  *   GET|HEAD /releases/:file, /api/releases/:file, /install.sh — private release feed
  *   *    /session, /tail, /stats, /diff, /snapshot, /append, /workspace — 410
  *   *    /attachments/… — 410
@@ -27,6 +28,7 @@
 import { authenticateResult, type Verified } from "./auth";
 import { handleAuthenticatedAuthRoute, handlePublicAuthRoute } from "./auth-routes";
 import { authorizeRoute, trustedRequest } from "./authority";
+import { BOARD_SCORE_PATH, boardScore } from "./board-score";
 import { peerRoute } from "./peer-route";
 import { fetchReleaseObject } from "./release-feed";
 import type { Env } from "../env";
@@ -91,6 +93,8 @@ export async function crewRoute(request: Request, env: Env): Promise<Response | 
   const peer = await peerRoute(request, env, auth);
   if (peer) return peer;
   if (!authorizeRoute(request, auth)) return json({ error: "forbidden" }, 403);
+  // Answered here from the verified identity; never forwarded.
+  if (url.pathname === BOARD_SCORE_PATH) return boardScore(request, env, auth);
   request = trustedRequest(request, auth);
 
   if (url.pathname === "/install.sh") {
