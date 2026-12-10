@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # What a Crew zgx build is tested against (docs/crew/zgx-thin-port.md):
 # sign-in, and later Agent Auth, from a real Scaffold authority, with every
-# room on an Edge built from this branch. Never a shared Crew Edge: a
-# v0.3 engine there would be a second writer in rooms that 0.2.x Crews use
-# (isolation rule 5).
+# room on an Edge built from this branch: served here, or deployed as
+# crew-zgx-edge-staging.
 #
 #   scripts/crew/local-backend [staging|staging-edge] [canary|dev]
-#     staging        Crew Staging's authority (scaffold-staging, ashler-staging),
+#     staging        Scaffold staging's authority (scaffold-staging, ashler-staging),
 #                    with this branch's Edge served here
 #     staging-edge   the same authority on this branch's deployed staging Edge
 #                    (crew-zgx-edge-staging), with Scaffold sandboxes from the

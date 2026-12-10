@@ -75,10 +75,11 @@ These apply `docs/UPSTREAM-PORT-PLAN.md` §7 from the Crew repository to zgx.
 
 ## Isolation rules
 
-1. Agent shells on this Mac inherit Crew Staging's environment: `ZERON_DATA_DIR=~/.crew-staging`,
-   `ZERON_IPC_PORT=27957`, `ZERON_MANAGED_ENGINE=1`, `ZERON_APP`, and the `COMET_*`,
-   `CREW_*` and `OMP_*` variables (tokens included). Never build, test or run an engine
-   or zgx with that environment: use `scripts/crew/clean-env`.
+1. Agent shells on a Crew machine inherit the running Crew's environment (the canary's:
+   `ZERON_DATA_DIR=~/.crew-zgx-canary`, `ZERON_IPC_PORT=27959`), and with it
+   `ZERON_MANAGED_ENGINE`, `ZERON_APP` and the `COMET_*`, `CREW_*` and `OMP_*` variables
+   (tokens included). Never build, test or run an engine or zgx with that environment: use
+   `scripts/crew/clean-env`.
 2. This build's identity is its own (`crates/cli/src/crew.rs`):
    - A development build uses data `~/.crew-zgx-dev` and IPC port 27960.
    - The packaged canary (`CREW_FLAVOR=zgx-canary` at build time) uses
@@ -89,10 +90,11 @@ These apply `docs/UPSTREAM-PORT-PLAN.md` §7 from the Crew repository to zgx.
      signed out and local until a real Edge is named.
 3. Hard refusals, in the engine and in zgx, whatever the environment says,
    with no variable that allows them:
-   - ports 27654, 27655, 27871 and 27954–27958;
+   - Zeron's ports, 27654, 27655 and 27871 (Crew 0.2's, 27954–27958, were refused too until it
+     was retired);
    - any data dir with a folder on its path named `.crew…`, `.comet…` or `.zeron…`,
      other than `.crew-zgx-…`. Symlinks are resolved and `..` is folded. That covers
-     `~/.crew`, `~/.crew-staging`, `~/.crew-upstream-canary`, `~/.comet-native*`,
+     `~/.crew`, `~/.crew-staging`, `~/.comet-native*`,
      `~/.zeron`, `~/.zeron-staging` and whatever lies inside them.
    - Engines started by zgx or `crates/launch` drop inherited `ZERON_*`, `COMET_*`,
      `CREW_*`, `OMP_*`, `CLAUDE_CODE_*` and the agent session's `ANTHROPIC_*` route
@@ -100,10 +102,11 @@ These apply `docs/UPSTREAM-PORT-PLAN.md` §7 from the Crew repository to zgx.
    - Upstream's `~/.comet-native` → `~/.zeron` data-dir move is removed.
 4. Agents run with a home of their own: `<data>/home` unless `ZERON_ZGX_ENGINE_HOME`
    names another. The real `~/.claude`, `~/.codex` and `~/.zeron` are untouched.
-5. The backend is a local Edge (`wrangler dev`, its own environment) built from this
-   branch. A v0.3.4 engine must never sync through `comet-staging.internal.ashler.com`:
-   it would become a second writer in rooms that v0.2.149 clients use, including
-   registry kinds they do not know (`preferences`, `sidebarPins`, `repositoryLooks`).
+5. The backend is an Edge built from this branch: a local one (`wrangler dev`, its own
+   environment) or a zgx lane's own (`crew-zgx-edge-staging`, `crew-zgx-edge-production`).
+   Never Crew 0.2's: an engine of this build there would have been a second writer in rooms
+   that 0.2 clients used, with registry kinds they did not know. The engine refused those
+   Edges until they were deleted (docs/crew/zgx-production.md, "Retiring Crew 0.2").
 6. No pushes, pull requests, CI runs or deployments without the owner's explicit approval.
 
 ## Slices
@@ -149,8 +152,7 @@ Deferred:
   - The authority comes only from `<data_dir>/crew-runtime.json` (`edgeUrl`, `scaffoldUrl`,
     `projectScope`, optional `deploymentId`), read in `apps/zeron/src/crew_runtime.rs`.
     No environment variable names it. Its `edgeUrl` replaces `ZERON_EDGE_URL`, and an unusable
-    file stops the engine (exit 78). So does an `edgeUrl` that is another Crew's Edge (Crew
-    Staging's, Crew's or Crew Canary's local one): rule 5. Without the file, the engine is unchanged.
+    file stops the engine (exit 78). Without the file, the engine is unchanged.
   - Signed in, `AuthStatus` is `{state: signedIn, user: {id, email, name}, orgId: <projectScope>}`.
     The credential is `<data_dir>/scaffold-session.json` (0600).
   - Sign-in uses a loopback callback on an ephemeral port (`http://127.0.0.1:<port>/callback`),
@@ -275,8 +277,7 @@ Deferred:
     `crew-zgx-local`; for staging Platform sandboxes it is `ashler-staging`.
   - Optional: `SCAFFOLD_DEPLOYMENT_ID`, and `SCAFFOLD_SESSION_FRESH_MS` and
     `SCAFFOLD_SESSION_GRACE_MS`.
-  - The only secrets are the optional release feed's: `COMET_RELEASES_GCS_BUCKET`,
-    `GCP_RELEASE_SERVICE_ACCOUNT_EMAIL` and `GCP_RELEASE_SERVICE_ACCOUNT_PRIVATE_KEY`.
+  - The release feed needs no secret: it reads the Edge's own R2 bucket (`RELEASES`).
 - **Offline:** add `-- --var AUTH_MODE:dev --var ENVIRONMENT:local`. The bearer
   is then `user@crew-zgx-local`, and nothing is verified.
 - **Tests:** `npm run test:unit`, `npm run test:workerd` (upstream's tier) and
@@ -567,8 +568,8 @@ against staging yet.
     authority. `headless --device-bootstrap-file` names a sandbox host
     (`apps/zeron/src/crew_cli.rs`, one call in `engine_config_from_env`).
   - An authority on the command line must be complete. Its origins are https (or loopback
-    http), never another Crew's Edge, never beside `ZERON_EDGE_TOKEN`, and never different
-    from the data dir's `crew-runtime.json`.
+    http), never beside `ZERON_EDGE_TOKEN`, and never different from the data dir's
+    `crew-runtime.json`.
   - The runner's `COMET_DATA_DIR`, `COMET_EDGE_URL` and `COMET_SCAFFOLD_URL` may only
     restate the command line (else exit 78). They never name an authority or a data dir
     themselves (isolation rule 1). The supervisor's own launch (Platform's other path, when
@@ -1227,8 +1228,8 @@ first gap to close after "Use zgx beside Staging".
   - Where: `crew-zgx-edge-staging`'s own R2 bucket, `crew-zgx-staging-releases`
     (binding `RELEASES`).
   - Served by: Crew's authenticated route, `/api/releases/<file>`, to callers with
-    `session.read`. `edge/src/crew/release-feed.ts` reads R2 when the binding is there,
-    and Crew's GCS bucket otherwise.
+    `session.read`. `edge/src/crew/release-feed.ts` reads that bucket; without it, the feed
+    is unavailable (503).
   - Objects:
     - `releases/desktop-zgx-canary-manifest.json`, which is
       `{version, files: {<tarball>: {sha256}}}`;

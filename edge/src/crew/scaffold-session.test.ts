@@ -10,7 +10,7 @@ import {
 
 const ORIGIN = "https://scaffold.example";
 const baseConfig = {
-  AUTH_MODE: "scaffold", ENVIRONMENT: "crew-staging", SCAFFOLD_PROJECT_SCOPE: "ashler", SCAFFOLD_DEPLOYMENT_ID: "staging",
+  AUTH_MODE: "scaffold", ENVIRONMENT: "crew-zgx-staging", SCAFFOLD_PROJECT_SCOPE: "ashler", SCAFFOLD_DEPLOYMENT_ID: "staging",
   SCAFFOLD_CONTROL_PLANE_URL: ORIGIN, SCAFFOLD_REQUIRED_CAPABILITIES: "session.read"
 };
 const FRESH = DEFAULT_SESSION_FRESH_MS;

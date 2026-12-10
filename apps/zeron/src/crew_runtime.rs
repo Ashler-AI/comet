@@ -25,10 +25,6 @@
 //! was: signed out and local, no Edge. A file that can't be used stops the
 //! engine (as another install's data dir does) rather than leave it running
 //! without the authority it names.
-//!
-//! Nor may it name another Crew's Edge, whatever else it says (isolation
-//! rule 5): an engine of this build syncing there would be a second writer
-//! in rooms that other Crew versions use ([`OTHER_EDGES`]).
 
 use std::path::Path;
 
@@ -37,17 +33,6 @@ use zeron_engine::scaffold_auth::{ScaffoldConfig, normalized_origin};
 
 /// The file's name in the data dir.
 pub const FILE: &str = "crew-runtime.json";
-
-/// Other Crews' Edges: Crew Staging's, Crew's (native and legacy), and Crew
-/// Canary's local one. Never this build's.
-pub const OTHER_EDGES: &[&str] = &[
-    "https://comet-staging.internal.ashler.com",
-    "https://crew.internal.ashler.com",
-    "https://comet.internal.ashler.com",
-    "http://127.0.0.1:27941",
-    "http://localhost:27941",
-    "http://[::1]:27941",
-];
 
 /// A data dir's Crew runtime: the Scaffold authority and its Edge.
 #[derive(Debug, Clone)]
@@ -114,9 +99,6 @@ fn parse(value: &serde_json::Value, source: &str) -> Result<CrewRuntime, String>
         })
     };
     let edge_url = origin("edgeUrl")?;
-    if OTHER_EDGES.contains(&edge_url.as_str()) {
-        return Err(invalid(&format!("{edge_url} is another Crew's Edge")));
-    }
     let mut scaffold = ScaffoldConfig::new(origin("scaffoldUrl")?, &edge_url, required("projectScope")?);
     scaffold.deployment_id = text("deploymentId")?;
     // Platform's region names (`^[a-z0-9][a-z0-9-]{0,62}$`).
@@ -248,7 +230,7 @@ mod tests {
     fn config(data_dir: &Path) -> EngineConfig {
         EngineConfig {
             data_dir: data_dir.to_path_buf(),
-            edge_url: "https://comet-staging.internal.example".into(),
+            edge_url: "https://inherited-edge.example".into(),
             edge_token: None,
             ipc_port: 27960,
             default_harness: zeron_engine::HarnessId::Mock,
@@ -265,7 +247,7 @@ mod tests {
         let mut resolved = config(dir.path());
         apply(&mut resolved).unwrap();
         assert!(resolved.scaffold.is_none());
-        assert_eq!(resolved.edge_url, "https://comet-staging.internal.example");
+        assert_eq!(resolved.edge_url, "https://inherited-edge.example");
         assert_eq!(resolved.workos_client_id.as_deref(), Some("client_inherited"));
     }
 
@@ -286,8 +268,6 @@ mod tests {
         assert_eq!(scaffold.deployment_id.as_deref(), Some("ashler-production"));
         assert_eq!(scaffold.sandbox_region.as_deref(), Some("harness"));
         assert!(!dir.path().join(FILE).exists(), "nothing is written");
-        // Never the authority of another Crew (0.2's production Edge).
-        assert!(!OTHER_EDGES.contains(&runtime.edge_url.as_str()));
         write(
             dir.path(),
             r#"{"edgeUrl":"http://127.0.0.1:8787","scaffoldUrl":"https://scaffold.example","projectScope":"ours"}"#,
@@ -306,7 +286,7 @@ mod tests {
         write(
             dir.path(),
             r#"{"edgeUrl":"http://127.0.0.1:8787/","scaffoldUrl":"https://scaffold.example",
-                "projectScope":" project-a ","deploymentId":"deployment-1","ipcPort":27957,
+                "projectScope":" project-a ","deploymentId":"deployment-1","ipcPort":27959,
                 "sandboxRegion":"harness-zgx","scaffoldRuntimeArtifact":{"unknown":"ignored"}}"#,
         );
         let mut resolved = config(dir.path());
@@ -346,12 +326,6 @@ mod tests {
             ("edgeUrl", serde_json::json!("http://edge.example")),
             ("scaffoldUrl", serde_json::json!("https://scaffold.example/oauth")),
             ("scaffoldUrl", serde_json::json!("https://user@scaffold.example")),
-            // Never another Crew's Edge, however it's spelled.
-            ("edgeUrl", serde_json::json!("https://comet-staging.internal.ashler.com")),
-            ("edgeUrl", serde_json::json!("https://Crew.Internal.Ashler.com:443/")),
-            ("edgeUrl", serde_json::json!("https://comet.internal.ashler.com")),
-            ("edgeUrl", serde_json::json!("http://127.0.0.1:27941")),
-            ("edgeUrl", serde_json::json!("http://localhost:27941/")),
         ] {
             let mut file = good.clone();
             file[field] = value;
@@ -372,7 +346,8 @@ mod tests {
     /// Only the data dir's own file counts: not one beside it, above it, or in
     /// the data dir another Crew's environment names — and no `COMET_*`,
     /// `CREW_*` or `ZERON_EDGE_URL` names an authority or its Edge. Checked
-    /// in a child process ([`child`]) given a Crew Staging-like environment.
+    /// in a child process ([`child`]) given another Crew's and a Scaffold
+    /// runner's variables.
     #[test]
     fn only_the_data_dirs_file_counts_whatever_the_environment_says() {
         let root = tempfile::tempdir().unwrap();

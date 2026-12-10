@@ -9,14 +9,7 @@ use zeron_proto::crew::{
 
 use crate::{Client, ClientError, config::Credentials, error::Result};
 
-const SCHEMES: &[&str] = &[
-    "crew-zgx-canary",
-    "crew-upstream-canary",
-    "comet",
-    "comet-staging",
-    "crew",
-    "crew-staging",
-];
+const SCHEMES: &[&str] = &["crew-zgx-canary", "comet", "comet-staging", "crew"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

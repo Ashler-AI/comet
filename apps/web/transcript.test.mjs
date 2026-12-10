@@ -71,8 +71,9 @@ test('a user message folds past five lines or 400 characters (W4)', () => {
 
 test('the page offers the session link of every Crew app Scaffold may send, and nothing else (W5)', () => {
   const ids = 'ashler-production/ashler-production/851d3b3c-0746-4d72-ae62-d39de37380db/rcs_3f38e4bafbd8ff367b7ba8b3';
-  // Crew 0.2's apps, then the zgx apps': production's `crew` and the staging canary's.
-  for (const scheme of ['comet', 'comet-staging', 'crew-upstream-canary', 'crew', 'crew-zgx-canary']) {
+  // Crew 0.2's production links and the iOS app's, then the zgx apps': production's `crew` and
+  // the staging canary's.
+  for (const scheme of ['comet', 'comet-staging', 'crew', 'crew-zgx-canary']) {
     assert.equal(isSessionLink(`${scheme}://scaffold/${ids}`), true, scheme);
   }
   for (const url of [

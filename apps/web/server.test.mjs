@@ -84,8 +84,8 @@ test('only trusted chat2 configuration enables the canonical native bridge', asy
   assert.equal(new CrewRpc(f.config.ipcPort).url, 'ws://127.0.0.1:39400');
   for (const change of [
     { SCAFFOLD_CREW_SYNC_GENERATION: '' }, { SCAFFOLD_CREW_SYNC_GENERATION: 'legacy' },
-    { COMET_IPC_PORT: '27954' }, { COMET_DATA_DIR: '/tmp/shared-data' },
-    { COMET_DATA_DIR: '/tmp/.scaffold/crew-upstream-canary/data' },
+    { COMET_IPC_PORT: '27959' }, { COMET_DATA_DIR: '/tmp/shared-data' },
+    { COMET_DATA_DIR: '/tmp/.scaffold/other-crew/data' },
     { SCAFFOLD_RUNTIME_DIR: 'relative/runtime' },
     { CREW_WEB_AUTH_TOKEN: 'short' }, { CREW_WEB_SESSION_ID: 'another-session' },
     { SCAFFOLD_COMET_RUNTIME_PROFILE_JSON: JSON.stringify({ ...profile, actor: {} }) },

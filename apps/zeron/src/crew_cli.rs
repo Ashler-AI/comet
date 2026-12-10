@@ -13,8 +13,8 @@
 //!
 //! - A command line that names an authority names all of it (the Edge, the
 //!   authority and the project; the deployment if it has one), as https
-//!   origins, never another Crew's Edge, and never with a development bearer
-//!   or a different `crew-runtime.json`. The runner's variables may only say
+//!   origins, and never with a development bearer or a different
+//!   `crew-runtime.json`. The runner's variables may only say
 //!   the same as the command line: they never name an authority or a data dir
 //!   themselves (isolation rule 1).
 //! - The bootstrap is Crew's file, read strictly: private, the owner's, a
@@ -77,9 +77,6 @@ fn apply_with_env(
             })
         };
         let edge = origin(required(&args.edge_url, "--edge-url")?, "--edge-url")?;
-        if crew_runtime::OTHER_EDGES.contains(&edge.as_str()) {
-            return Err(format!("{edge} is another Crew's Edge"));
-        }
         let control = origin(required(&args.scaffold_url, "--scaffold-url")?, "--scaffold-url")?;
         let project = required(&args.project_scope, "--project-scope")?;
         let deployment = match &args.deployment_id {
@@ -394,9 +391,6 @@ mod tests {
             ("edge", Some("http://edge.example")),
             ("edge", Some("https://edge.example/path")),
             ("scaffold", Some("https://user@scaffold.example")),
-            // Never another Crew's Edge.
-            ("edge", Some("https://comet-staging.internal.ashler.com")),
-            ("edge", Some("http://127.0.0.1:27941")),
         ] {
             let mut launch = runner(&data);
             let slot = match field {
@@ -410,7 +404,7 @@ mod tests {
         }
         // The runner's variables naming anything else.
         for var in [
-            ("COMET_EDGE_URL", "https://comet-staging.internal.ashler.com"),
+            ("COMET_EDGE_URL", "https://edge.example"),
             ("COMET_SCAFFOLD_URL", "https://scaffold.example"),
             ("COMET_DATA_DIR", "/elsewhere"),
         ] {

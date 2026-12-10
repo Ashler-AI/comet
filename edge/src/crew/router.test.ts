@@ -46,34 +46,34 @@ const request = (path: string, method = "GET", token = "sc_rc_existing-stage-cli
   });
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); resetIsolateScaffoldSessions(); });
 
-it("keeps existing staging bearer manifest, archive, signature and installer access behind authentication", async () => {
+it("keeps the release feed's manifest, archive and installer behind authentication", async () => {
   authority();
   for (const [path, file, method] of [
-    ["/api/releases/desktop-staging-manifest.json", "desktop-staging-manifest.json", "GET"],
-    ["/api/releases/crew-staging-aarch64-apple-darwin.tar.gz", "crew-staging-aarch64-apple-darwin.tar.gz", "HEAD"],
-    ["/releases/crew-staging-aarch64-apple-darwin.tar.gz.sig", "crew-staging-aarch64-apple-darwin.tar.gz.sig", "GET"],
+    ["/api/releases/desktop-zgx-canary-manifest.json", "desktop-zgx-canary-manifest.json", "GET"],
+    ["/api/releases/crew-zgx-canary-0.3.20-zgx.20261130.1-macos-arm64-app.tar.gz", "crew-zgx-canary-0.3.20-zgx.20261130.1-macos-arm64-app.tar.gz", "HEAD"],
+    ["/releases/crew-zgx-canary-0.3.20-zgx.20261130.1-macos-arm64-app.tar.gz", "crew-zgx-canary-0.3.20-zgx.20261130.1-macos-arm64-app.tar.gz", "GET"],
     ["/install.sh", "install.sh", "GET"],
   ]) {
     expect((await worker.fetch(request(path, method), env)).status).toBe(200);
     expect(fetchReleaseObject).toHaveBeenLastCalledWith(env, file, method);
   }
   vi.mocked(fetchReleaseObject).mockClear();
-  expect((await worker.fetch(request("/api/releases/desktop-staging-manifest.json", "GET", ""), env)).status).toBe(401);
+  expect((await worker.fetch(request("/api/releases/desktop-zgx-canary-manifest.json", "GET", ""), env)).status).toBe(401);
   expect(fetchReleaseObject).not.toHaveBeenCalled();
 });
 
 it("fails closed for other authority resources, insufficient scopes, unavailable authority and cross-scope feed requests", async () => {
   for (const resource of ["https://other-scaffold.example", "https://scaffold-canary.example"]) {
     authority(resource);
-    expect((await worker.fetch(request("/api/releases/desktop-staging-manifest.json"), env)).status).toBe(503);
+    expect((await worker.fetch(request("/api/releases/desktop-zgx-canary-manifest.json"), env)).status).toBe(503);
   }
   authority(undefined, ["remote_code:read"]);
-  expect((await worker.fetch(request("/api/releases/desktop-staging-manifest.json"), env)).status).toBe(503);
+  expect((await worker.fetch(request("/api/releases/desktop-zgx-canary-manifest.json"), env)).status).toBe(503);
   authority();
   vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
-  expect((await worker.fetch(request("/api/releases/desktop-staging-manifest.json"), env)).status).toBe(503);
+  expect((await worker.fetch(request("/api/releases/desktop-zgx-canary-manifest.json"), env)).status).toBe(503);
   authority();
-  for (const path of ["/api/releases/desktop-staging-manifest.json?projectId=ashler-production", "/install.sh?deploymentId=production"]) {
+  for (const path of ["/api/releases/desktop-zgx-canary-manifest.json?projectId=ashler-production", "/install.sh?deploymentId=production"]) {
     expect((await worker.fetch(request(path), env)).status).toBe(403);
   }
   expect(fetchReleaseObject).not.toHaveBeenCalled();
@@ -113,7 +113,7 @@ it("allows read-scoped device release access without granting legacy workspace a
     kind: "user" as const, userId: "owner", email: "owner@example.com", projectScope: "ashler-staging", deploymentId: "ashler-staging",
     credential: "device" as const, capabilities: ["session.read"], sessionId: "session", targetDeviceId: "device",
   };
-  for (const path of ["/install.sh", "/api/releases/desktop-staging-manifest.json"]) {
+  for (const path of ["/install.sh", "/api/releases/desktop-zgx-canary-manifest.json"]) {
     expect(authorizeRoute(request(path), identity)).toBe(true);
     expect(authorizeRoute(request(path, "POST"), identity)).toBe(false);
     expect(authorizeRoute(request(path), { ...identity, capabilities: [] })).toBe(false);

@@ -27,7 +27,7 @@ fn a_sign_in_not_lent_says_why() {
 #[test]
 fn only_https_or_a_loopback_authoritys_sign_in_page_opens() {
     for url in [
-        "https://scaffold-upstream-canary.internal.ashler.com/oauth/authorize?x=1",
+        "https://scaffold-staging.internal.ashler.com/oauth/authorize?x=1",
         "http://127.0.0.1:41234/oauth/authorize",
         "http://localhost:9/authorize",
         "http://[::1]:8080/authorize",

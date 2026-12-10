@@ -158,8 +158,8 @@ export function userFolds(text) {
 }
 
 // The session link "Open in Crew" may open: `<scheme>://scaffold/<project>/<deployment>/<session>/
-// <sandbox>`, the scheme a Crew desktop app's (`crew` or `comet`, or a channel of either:
-// `crew-zgx-canary`, `comet-staging`, `crew-upstream-canary`). Scaffold's Worker answers
+// <sandbox>`, the scheme a Crew app's (`crew` or `comet`, or a channel of either:
+// `crew-zgx-canary`, `comet-staging`). Scaffold's Worker answers
 // `api/native-open` for harness sessions itself, in the scheme of the app its Edge serves, by this
 // same rule, so the page takes any link the Worker may send. Here rather than in app.js, so it is
 // tested without a DOM, from a module both of the page's servers already serve (server.mjs and
