@@ -52,6 +52,34 @@ test("stale, this app's and busy: offered, restarted only when asked", function(
 	end)).to_be(true)
 end)
 
+-- A Cloud machine's chat runs on its own engine: restarting this one doesn't
+-- touch it, so it doesn't hold the restart (production Crew, whose chats
+-- were all in Cloud, kept a three-day-old engine while any of them worked).
+test("stale, this app's, only another device's chat working: started again at once", function()
+	local app = open()
+	app:set_state("test_engine_chats", {
+		{ id = "c1", title = "Cloud", device = "comet-scaffold-rcs_1-e1", status = "working", updated = 1, created = 1 },
+		{ id = "c2", title = "Devbox", device = "devbox", status = "input", updated = 1, created = 1 },
+	})
+	app:frames(5)
+	app:set_state("engine.update", { stale = true, ours = true })
+	expect(eventually(app, function(): boolean
+		return app:state("test_engine_restarts") == 1
+	end)).to_be(true)
+	app:frames(10)
+	expect(app:has("#engine-update")).to_be(false)
+end)
+
+test("stale, this app's, a chat working before the engine says which device this is: offered", function()
+	local app = open()
+	app:set_state("test_engine_here", "")
+	app:set_state("test_engine_chats", { { id = "c1", title = "Cloud", device = "comet-scaffold-rcs_1-e1", status = "working", updated = 1, created = 1 } })
+	app:frames(5)
+	app:set_state("engine.update", { stale = true, ours = true })
+	expect(app:wait('role:button "Restart to update"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:state("test_engine_restarts")).to_be(0)
+end)
+
 test("stale, someone else's: noted, never restarted", function()
 	local app = open()
 	app:set_state("engine.update", { stale = true, ours = false })

@@ -16,10 +16,20 @@ Update.call_restart = function(): any
 	return { after = function() end }
 end
 
--- The chats, as the engine's sessions would have them.
+-- The chats, as the engine's sessions would have them, and this computer's
+-- device (`test_engine_here`; "" while the engine hasn't said).
 local chats = ui.state("test_engine_chats", {} :: { any })
+local here = ui.state("test_engine_here", "mac")
 ui.effect(function()
-	sessions.now:set({ state = "ready", chats = chats:get(), archived = {}, devices = {}, projects = {} })
+	local device = here:get()
+	sessions.now:set({
+		state = "ready",
+		here = if device == "" then nil else device,
+		chats = chats:get(),
+		archived = {},
+		devices = {},
+		projects = {},
+	})
 end)
 
 return ui.column {
