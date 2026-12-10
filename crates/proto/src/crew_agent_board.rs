@@ -119,8 +119,13 @@ pub struct AgentBoardInboxParams {
 pub struct AgentBoardListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// Refused: Agent Board's feed has no "before" filter. Kept so an older
+    /// CLI's request reads as that refusal, not as unknown input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<i64>,
+    /// Only messages after this id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

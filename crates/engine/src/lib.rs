@@ -55,6 +55,7 @@ mod devbox_send_wake;
 pub mod crew_board;
 /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
 pub mod crew_agent_board;
+pub mod crew_board_routing;
 /// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
 pub mod crew_cloud;
 /// Crew: managed inference on Agent Auth (slice 5).
@@ -1405,6 +1406,15 @@ impl Engine {
         }
         // Crew: native Ashler Agent Board (desktop Crew only; suppressed on sandbox/cloud).
         if let Some(board) = crew_agent_board::CrewAgentBoard::install(config, &auth) {
+            // Each message to the chats it's about, scored on the Crew Edge
+            // (crew_board_routing.rs); an Edge that doesn't route answers so,
+            // and every chat gets it as before.
+            if edge_enabled {
+                board.enable_routing(
+                    Arc::new(crew_board_routing::EdgeBoardScorer::new(auth.clone())),
+                    crew_board_routing::chat_candidates(core.workspace.clone(), core.sessions.clone()),
+                );
+            }
             core.set_crew_agent_board(board);
         }
         // Agents' commits credit Zeron (always on Cloud, else per the

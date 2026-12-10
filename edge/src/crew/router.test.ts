@@ -119,4 +119,13 @@ it("allows read-scoped device release access without granting legacy workspace a
     expect(authorizeRoute(request(path), { ...identity, capabilities: [] })).toBe(false);
   }
   expect(authorizeRoute(request("/workspace/ashler-staging/ws"), identity)).toBe(false);
+  expect(authorizeRoute(request("/board/score", "POST"), identity)).toBe(false);
+});
+
+it("answers Board scoring itself, behind authentication, and reads as unavailable without a TypeSafe key", async () => {
+  authority();
+  const response = await worker.fetch(request("/board/score", "POST"), env);
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: "board_routing_unavailable" });
+  expect((await worker.fetch(request("/board/score", "POST", ""), env)).status).toBe(401);
 });

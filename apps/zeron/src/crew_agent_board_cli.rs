@@ -109,14 +109,15 @@ pub async fn run(
             kind,
             priority,
             thread_id,
-            before_id,
+            since_id,
             limit,
             include_expired,
             compact,
         } => {
             let params = AgentBoardListParams {
                 limit,
-                before_id,
+                before_id: None,
+                since_id,
                 sender,
                 group,
                 kind,

@@ -337,8 +337,9 @@ pub enum AgentBoardCommand {
         priority: Option<String>,
         #[arg(long = "thread")]
         thread_id: Option<String>,
-        #[arg(long = "before", alias = "since")]
-        before_id: Option<i64>,
+        /// Only messages after this id.
+        #[arg(long = "since")]
+        since_id: Option<i64>,
         #[arg(long)]
         limit: Option<u64>,
         #[arg(long)]

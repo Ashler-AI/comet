@@ -169,6 +169,15 @@ export interface Env {
   /** Optional reuse bounds for a verified Scaffold session (ms, clamped; see crew/scaffold-session.ts). */
   SCAFFOLD_SESSION_FRESH_MS?: string;
   SCAFFOLD_SESSION_GRACE_MS?: string;
+  /** TypeSafe API key (secret) for Board routing (crew/board-score.ts). Unset ⇒
+   * /board/score answers 503 and desktops deliver Board messages to every chat. */
+  TYPESAFE_API_KEY?: string;
+  /** Default `https://api.typesafe.ai`. */
+  TYPESAFE_BASE_URL?: string;
+  /** The Jev model Board routing asks (default `jev-latest`). */
+  TYPESAFE_MODEL?: string;
+  /** Input tokens one person's Board routing may use per UTC day (default 2,000,000). */
+  BOARD_ROUTING_DAILY_TOKENS?: string;
   /** Crew's private release bucket (crew/release-feed.ts), read only with this reader credential. */
   COMET_RELEASES_GCS_BUCKET?: string;
   GCP_RELEASE_SERVICE_ACCOUNT_EMAIL?: string;
