@@ -1,9 +1,9 @@
 name: Crew zgx Edge (production)
 
 # main's Edge as production's zgx Worker, `crew-zgx-edge-production` on
-# workers.dev (docs/crew/zgx-production.md). It shares nothing with Crew 0.2's
-# production Edge (ashler-crew-edge-production, crew.internal.ashler.com):
-# its own Durable Objects and buckets, no routes. Deployed only when a
+# workers.dev (docs/crew/zgx-production.md). It shared nothing with Crew 0.2's
+# production Edge (ashler-crew-edge-production, crew.internal.ashler.com,
+# deleted 2026-12-07): its own Durable Objects and buckets, no routes. Deployed only when a
 # `crew-zgx-edge-production-*` tag on a commit of main is pushed, and only
 # after the comet-production environment's reviewers approve the run:
 #

@@ -1,7 +1,7 @@
 // Crew zgx's production Edge (docs/crew/zgx-production.md): main's Edge as a
 // Worker of its own for production Scaffold's zgx sessions, sharing nothing
 // with Crew 0.2's production Edge (ashler-crew-edge-production,
-// crew.internal.ashler.com), whose rooms colleagues' sandboxes use daily.
+// crew.internal.ashler.com), which was deleted on 2026-12-07.
 // It has its own name, Durable Objects (one migration of its own) and buckets,
 // no routes, no crons, services or workflows. Deployed only by
 // .github/workflows/crew-zgx-edge-production.yml, behind the comet-production
@@ -55,7 +55,8 @@
     "AUTH_MODE": "scaffold",
     "ENVIRONMENT": "crew-zgx-production",
     // Crew production's authority: production Platform, project and
-    // deployment ashler-production (release/0.2's edge/wrangler.jsonc).
+    // deployment ashler-production, as Crew 0.2's was (edge/wrangler.jsonc at
+    // tag archive/crew-0.2).
     "SCAFFOLD_CONTROL_PLANE_URL": "https://scaffold.internal.ashler.com",
     "SCAFFOLD_PROJECT_SCOPE": "ashler-production",
     "SCAFFOLD_DEPLOYMENT_ID": "ashler-production",
