@@ -3,6 +3,7 @@ import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, type Env } from "../env";
 import {
   BOARD_SCORE_MAX_CHATS,
+  type BoardBudgetState,
   applyBoardBudget,
   boardScore,
   boardScoreQuestions,
@@ -23,8 +24,9 @@ const chats = [
 ];
 
 /** Registry rooms that keep the budget as RegistryRoom's `/board-budget` does. */
-function rooms(fail = false) {
+function rooms(fail = false, kept?: BoardBudgetState) {
   const stored = new Map<string, string>();
+  if (kept) stored.set("reg1/ashler-staging/owner", JSON.stringify(kept));
   const calls: Array<{ room: string; user: string | null; body: unknown }> = [];
   const namespace = {
     idFromName: (name: string) => name,
@@ -37,12 +39,13 @@ function rooms(fail = false) {
         if (!change) return Response.json({ error: "bad_request" }, { status: 400 });
         const next = applyBoardBudget(parseBoardBudgetState(stored.get(room)), change);
         stored.set(room, JSON.stringify(next.state));
-        return Response.json({ allowed: next.allowed, used: next.state.used });
+        return Response.json({ allowed: next.allowed, used: next.state.used, day: next.state.day });
       }
     })
   };
-  const used = () => parseBoardBudgetState(stored.get("reg1/ashler-staging/owner"))?.used ?? 0;
-  return { namespace: namespace as unknown as DurableObjectNamespace, calls, used };
+  const state = () => parseBoardBudgetState(stored.get("reg1/ashler-staging/owner"));
+  const used = () => state()?.used ?? 0;
+  return { namespace: namespace as unknown as DurableObjectNamespace, calls, used, state };
 }
 
 const config = (registry: ReturnType<typeof rooms>, extra: Partial<Env> = {}) =>
@@ -85,6 +88,23 @@ it("scores every chat and the human decision in one call and charges the owner w
   expect(sent.questions.chat_0.instructions).toContain(chats[0]!.card);
   expect(registry.used()).toBe(700);
   expect(registry.calls.every((call) => call.user === "owner" && call.room === "reg1/ashler-staging/owner")).toBe(true);
+});
+
+it("settles on the day the charge went to, even when that's past midnight", async () => {
+  // The room's day is already ahead of the Worker's clock: the charge goes to
+  // the room's day, so the settle must too.
+  const registry = rooms(false, { day: "2999-01-01", used: 100 });
+  typesafe(() => Response.json({ answers: {}, usage: { input_tokens: 700 } }));
+  expect((await boardScore(post({ message, chats }), config(registry), owner)).status).toBe(200);
+  expect(registry.state()).toEqual({ day: "2999-01-01", used: 800 });
+});
+
+it("takes the largest request the engine sends, in any script", async () => {
+  const registry = rooms();
+  typesafe(() => Response.json({ answers: {}, usage: { input_tokens: 1 } }));
+  const wide = Array.from({ length: BOARD_SCORE_MAX_CHATS }, (_, i) => ({ id: `chat-${i}`, card: "🙂".repeat(1_100) }));
+  const big = { message: { ...message, body: "🙂".repeat(6_000) }, chats: wide };
+  expect((await boardScore(post(big), config(registry), owner)).status).toBe(200);
 });
 
 it("refuses once the day's budget is spent, without asking TypeSafe", async () => {
@@ -155,6 +175,10 @@ it("rejects malformed requests before charging anything", async () => {
   ]) {
     expect((await boardScore(post(body), config(registry), owner)).status).toBe(400);
   }
+  // Read no further than the cap.
+  const huge = await boardScore(post("x".repeat(512 * 1024 + 1)), config(registry), owner);
+  expect(huge.status).toBe(413);
+  expect(await huge.json()).toEqual({ error: "too_large" });
   expect(fetchMock).not.toHaveBeenCalled();
   expect(registry.calls).toEqual([]);
 });
@@ -181,7 +205,13 @@ it("keeps a UTC day's budget: refuses past the limit, settles past it, starts ov
   budget = applyBoardBudget(budget.state, { day, tokens: 500, limit: 1_000, settle: true });
   expect(budget).toEqual({ state: { day, used: 1_100 }, allowed: true });
   expect(applyBoardBudget(budget.state, { day, tokens: -5_000, limit: 1_000, settle: true }).state.used).toBe(0);
-  expect(applyBoardBudget(budget.state, { day: "2026-12-11", tokens: 900, limit: 1_000 })).toEqual({ state: { day: "2026-12-11", used: 900 }, allowed: true });
+  const next = applyBoardBudget(budget.state, { day: "2026-12-11", tokens: 900, limit: 1_000 });
+  expect(next).toEqual({ state: { day: "2026-12-11", used: 900 }, allowed: true });
+  // The day never goes back: a late charge counts toward the new day, and a
+  // late settle (its day's count is gone) changes nothing.
+  expect(applyBoardBudget(next.state, { day, tokens: 50, limit: 1_000 })).toEqual({ state: { day: "2026-12-11", used: 950 }, allowed: true });
+  expect(applyBoardBudget(next.state, { day, tokens: 200, limit: 1_000 })).toEqual({ state: { day: "2026-12-11", used: 900 }, allowed: false });
+  expect(applyBoardBudget(next.state, { day, tokens: -900, limit: 1_000, settle: true })).toEqual({ state: { day: "2026-12-11", used: 900 }, allowed: true });
   expect(parseBoardBudgetChange({ day: "12/10", tokens: 1, limit: 1 })).toBeUndefined();
   expect(parseBoardBudgetChange({ day, tokens: 1.5, limit: 1 })).toBeUndefined();
   expect(parseBoardBudgetState("{bad")).toBeUndefined();

@@ -12,10 +12,13 @@
  * does with each answer:
  *   503 board_routing_unavailable       no TYPESAFE_API_KEY: deliver as before routing
  *   429 board_routing_budget_exhausted  spent for the UTC day: deliver nothing new
- *   502 board_routing_upstream, 503 board_routing_retry: try again later
+ *   502 board_routing_upstream, 503 board_routing_retry: try again later (past
+ *                                       a deadline: deliver as before routing)
+ *   400, 413                            deliver that message as before routing
  */
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, type Env } from "../env";
+import { readCapped } from "../read-capped";
 
 export const BOARD_SCORE_PATH = "/board/score";
 /** Most chats one message is scored against. */
@@ -24,7 +27,8 @@ export const BOARD_SCORE_MAX_CHATS = 100;
 export const BOARD_ROUTING_DEFAULT_DAILY_TOKENS = 2_000_000;
 export const BOARD_BUDGET_KEY = "boardRoutingBudget";
 
-const MAX_REQUEST_CHARS = 256 * 1024;
+/** Room for 100 cards and a message at their caps, in UTF-8. */
+const MAX_REQUEST_BYTES = 512 * 1024;
 const MAX_CARD_CHARS = 1_200;
 const MAX_SUBJECT_CHARS = 300;
 const MAX_BODY_CHARS = 6_000;
@@ -144,16 +148,23 @@ export function boardScoreQuestions(chats: readonly BoardScoreChat[]): Record<st
 export const estimateTokens = (state: unknown, questions: unknown): number =>
   Math.ceil((JSON.stringify(state).length + JSON.stringify(questions).length) / 3);
 
-/** The budget after `change`, and whether a new charge fits. Days are UTC. */
+/**
+ * The budget after `change`, and whether a new charge fits. Days are UTC, and
+ * the kept day never goes back: a charge from a request that began before
+ * midnight counts toward the new day, and a settle for a day that's over
+ * changes nothing (its count is gone with it).
+ */
 export function applyBoardBudget(
   state: BoardBudgetState | undefined,
   change: BoardBudgetChange
 ): { state: BoardBudgetState; allowed: boolean } {
-  const used = state && state.day === change.day ? state.used : 0;
+  const day = state && state.day > change.day ? state.day : change.day;
+  const used = state && state.day === day ? state.used : 0;
+  if (change.settle && change.day !== day) return { state: { day, used }, allowed: true };
   if (!change.settle && change.tokens > 0 && used + change.tokens > change.limit) {
-    return { state: { day: change.day, used }, allowed: false };
+    return { state: { day, used }, allowed: false };
   }
-  return { state: { day: change.day, used: Math.max(0, used + change.tokens) }, allowed: true };
+  return { state: { day, used: Math.max(0, used + change.tokens) }, allowed: true };
 }
 
 /** The stored budget, or undefined when there is none or it can't be read (a fresh day). */
@@ -188,8 +199,12 @@ const dailyLimit = (env: Env): number => {
   return Number.isSafeInteger(configured) && configured >= 0 ? configured : BOARD_ROUTING_DEFAULT_DAILY_TOKENS;
 };
 
-/** Charge (or settle) the caller's budget in their own registry room. */
-async function chargeBudget(env: Env, auth: Verified, change: BoardBudgetChange): Promise<boolean> {
+/** Charge (or settle) the caller's budget in their own registry room: whether it fit, and the day it went to. */
+async function chargeBudget(
+  env: Env,
+  auth: Verified,
+  change: BoardBudgetChange
+): Promise<{ allowed: boolean; day: string }> {
   const room = env.REGISTRY_ROOMS.get(env.REGISTRY_ROOMS.idFromName(`reg1/${auth.projectScope}/${auth.userId}`));
   const response = await room.fetch(new Request("https://registry.internal/board-budget", {
     method: "POST",
@@ -197,8 +212,8 @@ async function chargeBudget(env: Env, auth: Verified, change: BoardBudgetChange)
     body: JSON.stringify(change)
   }));
   if (!response.ok) throw new Error(`board budget ${response.status}`);
-  const body = await response.json() as { allowed?: unknown };
-  return body.allowed === true;
+  const body = await response.json() as { allowed?: unknown; day?: unknown };
+  return { allowed: body.allowed === true, day: typeof body.day === "string" ? body.day : change.day };
 }
 
 const probability = (answer: unknown): number | undefined => {
@@ -216,9 +231,10 @@ export async function boardScore(request: Request, env: Env, auth: Verified): Pr
 
   let parsed: BoardScoreRequest | undefined;
   try {
-    const body = await request.text();
-    if (body.length > MAX_REQUEST_CHARS) return json({ error: "too_large" }, 413);
-    parsed = parseBoardScoreRequest(JSON.parse(body));
+    // Read no further than the cap: a refused body costs no more than that.
+    const bytes = await readCapped(request, MAX_REQUEST_BYTES);
+    if (!bytes) return json({ error: "too_large" }, 413);
+    parsed = parseBoardScoreRequest(JSON.parse(new TextDecoder().decode(bytes)));
   } catch {
     parsed = undefined;
   }
@@ -227,17 +243,18 @@ export async function boardScore(request: Request, env: Env, auth: Verified): Pr
   const state = { board_message: parsed.message };
   const questions = boardScoreQuestions(parsed.chats);
   const estimate = estimateTokens(state, questions);
-  const day = utcDay();
   const limit = dailyLimit(env);
+  let charged: { allowed: boolean; day: string };
   try {
-    if (!await chargeBudget(env, auth, { day, tokens: estimate, limit })) {
-      return json({ error: "board_routing_budget_exhausted" }, 429);
-    }
+    charged = await chargeBudget(env, auth, { day: utcDay(), tokens: estimate, limit });
   } catch {
     return json({ error: "board_routing_retry" }, 503);
   }
+  if (!charged.allowed) return json({ error: "board_routing_budget_exhausted" }, 429);
+  // Settled on the day the charge went to (past midnight: that day's over, so nothing).
+  const day = charged.day;
   const settle = (tokens: number) =>
-    chargeBudget(env, auth, { day, tokens, limit, settle: true }).catch(() => false);
+    chargeBudget(env, auth, { day, tokens, limit, settle: true }).catch(() => undefined);
 
   let answer: { model?: unknown; answers?: Record<string, unknown>; usage?: { input_tokens?: unknown } };
   try {

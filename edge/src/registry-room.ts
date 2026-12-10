@@ -739,7 +739,7 @@ export class RegistryRoom implements DurableObject {
       if (!change) return json({ error: "bad_request" }, 400);
       const next = applyBoardBudget(parseBoardBudgetState(this.getMeta(BOARD_BUDGET_KEY)), change);
       this.setMeta(BOARD_BUDGET_KEY, JSON.stringify(next.state));
-      return json({ allowed: next.allowed, used: next.state.used });
+      return json({ allowed: next.allowed, used: next.state.used, day: next.state.day });
     }
 
     if (url.pathname === "/push" && request.method === "POST") {
@@ -776,7 +776,8 @@ export class RegistryRoom implements DurableObject {
       // from its local rows with their ORIGINAL clocks (registry-core
       // rowToSeedOp) — the ws4 repair recipe, built in.
       this.sql.exec("DELETE FROM rows");
-      this.sql.exec("DELETE FROM meta");
+      // Not the Board routing budget: a wipe isn't a fresh day's budget.
+      this.sql.exec("DELETE FROM meta WHERE key <> ?", BOARD_BUDGET_KEY);
       this.unflushedOutcomes.clear();
       this.flushAt = undefined;
       for (const ws of this.ctx.getWebSockets()) {
