@@ -947,6 +947,10 @@ together changed under the port:
   - Staging's Edge has the fix since `crew-zgx-edge-staging-20261211-1` (run 48703273953,
     03:07Z). The registry room ran the old code for about 7 minutes after the deploy. From
     03:14Z the resumed test chat's row named its `-e3` host, and `wait_for_turn` saw its turn end.
+  - Production's Edge has it since `crew-zgx-edge-production-20261211-1` (run 48707412282,
+    version `4fd57b64`, 03:41Z). At 05:33Z the owner's test chat resumed on a send, and its row
+    passed to the `-e3` host, reading working and then idle
+    ([zgx-production.md](zgx-production.md), "Crew updates since").
 - **Verified on staging (2026-11-24):**
   - Deployed: this branch's Edge (`crew-zgx-edge-staging-20261124-1`), and harness-zgx
     revision 6. That revision's image is `…@sha256:f5900f55…`, with the Linux archive

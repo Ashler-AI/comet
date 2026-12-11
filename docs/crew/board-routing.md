@@ -119,8 +119,9 @@ chose to have the desktop deliver to them.
   its sandbox. A Cloud chat used only from another device or the web is scored on its title, repo,
   branch and latest reply.
 - **Limits.** Only while the desktop is on: it does the deciding. A message read or answered on the
-  Board after it's handed still reaches the chat. Only an engine with this change shows handed messages,
-  so a sandbox shows them once the harness pool runs it; until then they wait, and go after 3 days.
+  Board after it's handed still reaches the chat. Only an engine with this change shows handed messages.
+  The `harness` pool runs it on staging and production (zgx.15). A sandbox on an older runtime leaves
+  them waiting, and they go after 3 days.
 
 ## Settings (Crew Edge Worker)
 
@@ -167,11 +168,20 @@ Each step on the owner's approval: steps 1–4 on 2026-12-10, step 5 on 2026-12-
      fixed it, and it's been on staging since `crew-zgx-edge-staging-20261211-1`
      ([zgx-thin-port.md](zgx-thin-port.md), "Scaffold sandboxes").
    - **Canary.** `crew-zgx-canary-20261211-1` (run 48680932489) put `0.3.20-zgx.20261211.1` in the
-     feed at 03:30Z, on the third attempt: the first two stalled on GitHub's macOS runner. The
-     canary's engine still runs `0.3.20-zgx.20261210.2` until it's restarted, and the canary has
-     only one open Cloud chat. So no message has been handed over live yet.
-   - **Production** waits on the owner: `Crew.app` from the canary's commit, the Edge with #296, and
-     the `harness` pool on zgx.15 ([zgx-production.md](zgx-production.md), "Crew updates since").
+     feed at 03:30Z, on the third attempt: the first two stalled on GitHub's macOS runner. The owner
+     restarted the canary onto it. From about 03:58Z its engine ran Agent Board ready, re-routed none
+     of the 28 messages already decided, and logged no Board warnings.
+   - **Production**, on the owner's approval
+     ([zgx-production.md](zgx-production.md), "Release of 2026-12-11"):
+     - **Edge** with #296 since 03:41Z.
+     - **`Crew.app`** `0.3.20-zgx.20261211.1` on the owner's Mac since 05:22Z, with its engine.
+     - **`harness` pool** on zgx.15 since Platform #23349, merged at 04:56:50Z. The owner's test chat
+       ran a turn on it, paused, resumed on a send and stopped. Its status row followed the resumed
+       sandbox (#296).
+   - **Not yet seen live:** a message handed to a Cloud chat. On both desktops every unread message
+     had been decided before the restart, and a decided message isn't scored again. The first
+     hand-off logs "Board message handed to a Cloud chat" on the desktop, and the sandbox logs
+     "handed Board messages joined a turn".
 
 ## `agent-board board`
 
