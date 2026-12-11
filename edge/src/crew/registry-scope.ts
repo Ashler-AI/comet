@@ -32,6 +32,14 @@ export function bindingMatches(chat: Row | undefined, a: SocketAuthority): boole
     source.lifecycle_epoch === a.lifecycleEpoch && source.lifecycle !== "stopped";
 }
 
+/** `deviceId` is an earlier lifecycle epoch's host of this same sandbox. */
+export function earlierEpochHost(deviceId: FieldValue | undefined, a: SocketAuthority): boolean {
+  const prefix = `comet-scaffold-${a.sandboxId}-e`;
+  if (typeof deviceId !== "string" || !deviceId.startsWith(prefix)) return false;
+  const epoch = deviceId.slice(prefix.length);
+  return /^(0|[1-9][0-9]*)$/.test(epoch) && Number(epoch) < a.lifecycleEpoch!;
+}
+
 export function visibleRow(row: Row, a: SocketAuthority): boolean {
   if (row.kind === "chats" || row.kind === "sessions") return row.id === a.sessionId &&
     (row.deleted || row.fields.deviceId === a.deviceId);
@@ -72,7 +80,16 @@ export function scopedOps(ops: Op[], a: SocketAuthority, load: (kind: string, id
     if ((op.kind === "chats" || op.kind === "sessions") && op.id !== a.sessionId ||
         op.kind === "devices" && op.id !== a.deviceId) return undefined;
     const before = get(op.kind, op.id);
-    if (before?.deleted || before?.fields.deviceId != null && before.fields.deviceId !== a.deviceId) return undefined;
+    // A paused sandbox resumes as a new device, a later lifecycle epoch, and
+    // its chat's status row passes to it once the controller has bound the
+    // chat to it (hostAuthorized has refused any epoch older than the newest
+    // to write here). The write must name this host, or the row check below
+    // refuses it.
+    const inherits = op.kind === "sessions" && earlierEpochHost(before?.fields.deviceId, a) &&
+      get("chats", a.sessionId!)?.fields.deviceId === a.deviceId;
+    if (before?.deleted || before?.fields.deviceId != null && before.fields.deviceId !== a.deviceId && !inherits) {
+      return undefined;
+    }
     const set = { ...op.set };
     for (const [key, value] of Object.entries(set)) {
       if (!Object.hasOwn(registryColumns[op.kind], key) || !validValue(value, registryColumns[op.kind][key])) return undefined;

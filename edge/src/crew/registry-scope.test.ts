@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { authorizeRoute, type SocketAuthority } from "./authority";
 import type { Verified } from "./auth";
-import type { FieldValue, Op } from "../registry-core";
+import type { FieldValue, Op, Row } from "../registry-core";
 import { registryColumns, scopedOps } from "./registry-scope";
 
 it("only opens typed registry transports for an epoch-bound Scaffold writer", () => {
@@ -83,4 +83,40 @@ it("allows every column the native registry writes", () => {
   for (const field of ["deviceId", "childKind", "backgroundTasks", "icon"]) expect(written).toContain(field);
   const allowed = new Set(Object.values(registryColumns).flatMap(kind => Object.keys(kind)));
   expect([...written].filter(field => !allowed.has(field)).sort()).toEqual([]);
+});
+
+// Failure mode (2026-12-11): a paused sandbox resumes as a new device
+// (comet-scaffold-box-e1, then -e3), and while the first epoch's status row
+// stood every status write of the resumed host was refused: its chat read idle
+// with a stale last turn, and the refused batches replayed on every reconnect.
+it("passes a chat's status row to its sandbox's newer epoch, and to nothing else", () => {
+  const row = (kind: string, id: string, fields: Record<string, FieldValue>, clock = "1794527000000-000001-comet-scaffold-box-e1"): Row =>
+    ({ kind, id, seq: 1, deleted: false, fields, clocks: Object.fromEntries(Object.keys(fields).map(key => [key, clock])) });
+  const status = row("sessions", "chat-1", { chatId: "chat-1", deviceId: "comet-scaffold-box-e1", status: "idle", updatedAt: 1 });
+  const bound = row("chats", "chat-1", { id: "chat-1", deviceId: host.deviceId! });
+  const stored = (...rows: Row[]) => (kind: string, id: string) => rows.find(r => r.kind === kind && r.id === id);
+  const turn = op("sessions", "chat-1", { chatId: "chat-1", deviceId: host.deviceId!, status: "working", updatedAt: 2 });
+  expect(scopedOps([turn], host, stored(status, bound))).toHaveLength(1);
+  expect(scopedOps([turn], host, stored({ ...status, fields: { ...status.fields, deviceId: "comet-scaffold-box-e0" } }, bound)))
+    .toHaveLength(1);
+  // Not while the chat is bound elsewhere,
+  expect(scopedOps([turn], host, stored(status, { ...bound, fields: { ...bound.fields, deviceId: "comet-scaffold-box-e1" } })))
+    .toBeUndefined();
+  expect(scopedOps([turn], host, stored(status))).toBeUndefined();
+  // nor from another device's row: another sandbox, a newer epoch, a desktop,
+  for (const deviceId of ["comet-scaffold-other-e1", "comet-scaffold-boxx-e1", "comet-scaffold-box-e3",
+    "comet-scaffold-box-e01", "comet-scaffold-box-e1x", "comet-scaffold-box-e", "desktop"]) {
+    expect(scopedOps([turn], host, stored({ ...status, fields: { ...status.fields, deviceId } }, bound))).toBeUndefined();
+  }
+  // nor by a write that leaves the row naming the earlier host,
+  expect(scopedOps([op("sessions", "chat-1", { chatId: "chat-1", status: "working", updatedAt: 2 })], host, stored(status, bound)))
+    .toBeUndefined();
+  expect(scopedOps([turn], host, stored(row("sessions", "chat-1", status.fields, "1794529000000-000001-comet-scaffold-box-e1"), bound)))
+    .toBeUndefined();
+  // nor the earlier epoch's other rows.
+  expect(scopedOps([op("devices", "comet-scaffold-box-e1", { id: "comet-scaffold-box-e1", name: "box" })], host, stored(status, bound)))
+    .toBeUndefined();
+  const space = row("spaces", "space-1", { id: "space-1", deviceId: "comet-scaffold-box-e1", path: "/workspace/repo" });
+  expect(scopedOps([op("spaces", "space-1", { id: "space-1", deviceId: host.deviceId!, path: "/workspace/repo" })], host,
+    stored(status, bound, space))).toBeUndefined();
 });
