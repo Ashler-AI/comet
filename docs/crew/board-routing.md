@@ -9,7 +9,8 @@ turn). With routing, a chat's turn carries only the messages decided for it.
 
 ## Shape
 
-- **One decision per message, on the desktop that hosts the chats.** The engine's Board inbox (live
+- **One decision per message, on the person's desktop**, for its own chats and the person's Cloud
+  chats ([below](#cloud-chats)). The engine's Board inbox (live
   stream plus a reconcile every 2 minutes) is the input. Agent Board lists the inbox oldest first, so the
   reconcile reads the oldest 50 unread; when that page is full, the newer unread messages the stream
   brought are kept past it (up to 200), so a long inbox never drops what just arrived. For each unread
@@ -38,7 +39,8 @@ turn). With routing, a chat's turn carries only the messages decided for it.
 
 ## What one message is scored against
 
-- **Candidates:** this desktop's own chats, not archived and not subagents. Chats with work in flight
+- **Candidates:** this desktop's own chats and the person's Cloud chats, not archived and not
+  subagents. Chats with work in flight
   (a turn running, a question waiting on the person, live background work) come first, then the most
   recently used; at most 100. A chat whose cursor is already past the message isn't scored: it was shown
   the message already, or passed it over. When no chat is left, the decision is "no chat", without a call.
@@ -84,6 +86,42 @@ That's what leaves the desktop: the Edge forwards it to TypeSafe and keeps none 
 A reminder only says "likely related to this chat's work" when every message in it was routed to that
 chat: a score is the classifier's guess, and the wording says so.
 
+## Cloud chats
+
+Asked the same day for production's Crew, whose open chats are all Cloud chats (35). A Cloud chat runs
+in its own Scaffold sandbox, where Agent Board isn't installed and there's no Board sign-in. The owner
+chose to have the desktop deliver to them.
+
+- **Scored like the desktop's own.** A Cloud chat (hosted by a `comet-scaffold-…` sandbox) is a
+  candidate unless its sandbox has failed or been stopped: it never takes another turn. It counts as
+  having work in flight while its host's session row says working or waiting on the person, and the
+  host still stamps it (a row 45 seconds old counts for nothing, as in the sidebar). Chats on a
+  devbox or another computer aren't candidates.
+- **Handed over in the chat's doc.** For each message routed to a Cloud chat, the desktop writes it into
+  the chat's session doc: the root `board` map, one entry per message id (`crates/doc/src/board.rs`).
+  It's a plain doc write. It syncs like any other and starts no sandbox: a paused one finds it when
+  it next runs. A Cloud chat holding a message counts as past it, as a chat shown it does. Only a
+  pick is handed (scored, or following its thread): a message that goes to every chat because routing
+  isn't answering stays off Cloud chats. A chat whose doc can't be opened or written is logged and
+  passed over, as a full one is.
+- **Shown at the chat's next turn** by whichever engine hosts it (`crates/engine/src/crew_board_handed.rs`):
+  the oldest 3 waiting, ahead of the words sent and never in the transcript. They're marked shown in the
+  doc only once the turn has them: the mark goes in a map of its own (`boardShown`) and the entry
+  goes. A desktop that hands the message over again before it has synced the mark rewrites only the
+  entry, so it isn't shown twice. The reminder tells the agent it can't reply on or acknowledge the
+  Board from there, and to tell the person what to send instead.
+- **Bounded.** At most 15 wait per chat; past that, a message stays on the Board for that chat. A
+  message no turn carried within 3 days is dropped unshown. A shown mark is kept 7 days, longer than
+  any desktop decides a message (a day), so a late copy isn't shown again. Bodies are cut at 1,200
+  characters, as a reminder cuts them. Each hand-over also drops what's past its time, so a chat whose
+  host never shows them holds no more than that.
+- **Its card** learns its prompts only from what's sent from this desktop: a Cloud chat's turns start in
+  its sandbox. A Cloud chat used only from another device or the web is scored on its title, repo,
+  branch and latest reply.
+- **Limits.** Only while the desktop is on: it does the deciding. A message read or answered on the
+  Board after it's handed still reaches the chat. Only an engine with this change shows handed messages,
+  so a sandbox shows them once the harness pool runs it; until then they wait, and go after 3 days.
+
 ## Settings (Crew Edge Worker)
 
 - `TYPESAFE_API_KEY` (secret): unset means `/board/score` answers 503 `board_routing_unavailable`, and
@@ -117,7 +155,7 @@ All on 2026-12-10, each step on the owner's approval.
    0.03, 702 input tokens), and 413 and 400 as on staging.
    - Production's `Crew.app` has run `crew-zgx-production-20261210-2` on the owner's Mac since
      22:57Z, with Agent Board on ([zgx-production.md](zgx-production.md)).
-   - All its open chats are Cloud chats, so it has none to route to ("Not yet").
+   - All its open chats are Cloud chats, so it had none to route to until [Cloud chats](#cloud-chats).
 
 ## `agent-board board`
 
@@ -131,11 +169,8 @@ and the engine refuses a `beforeId` from an older CLI with a hint to use `--sinc
   carries no chat id and agents get no chat id in their environment. So a reply to a message a chat
   sent goes where the thread's earlier incoming messages went, if anywhere, or is scored like any message.
 - **A "For You" view** per chat in the app.
-- **Cloud chats.** Routing scores only the chats on the desktop itself.
-  - A Cloud chat runs in its own sandbox. Agent Board isn't installed there, and the sandbox has no
-    Board sign-in, so the chat gets no Board messages, routed or not.
-  - In production's Crew every open chat is a Cloud chat (35 on 2026-12-10). So there, every new
-    message goes to no chat.
+- **Replies from Cloud chats.** A Cloud chat's sandbox has no Board sign-in, so it can't reply on or
+  acknowledge the Board: its reminder has the agent tell the person what to send.
 - **Idle chats.** Someone with fewer than 100 chats has every one scored, however long it's been idle,
   so "active first" changes nothing for them. On the canary, the approval request above went to a chat
   last used a month before, and the thread's replies follow it there.

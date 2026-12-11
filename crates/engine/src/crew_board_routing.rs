@@ -1,6 +1,8 @@
 //! Board routing (docs/crew/board-routing.md): which of this desktop's chats
 //! an Agent Board message is for, so a chat's next turn carries the messages
-//! about its own work instead of the whole inbox.
+//! about its own work instead of the whole inbox. The person's Cloud chats
+//! are scored too: one routed to them is handed to the chat's sandbox in its
+//! doc ([`HandOff`], zeron_doc's board.rs), for the chat's next turn there.
 //!
 //! The Crew Edge scores one message against at most [`MAX_CANDIDATES`] chat
 //! cards with TypeSafe's Jev (`POST /board/score`, edge/src/crew/board-score.ts);
@@ -21,7 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use zeron_proto::{Chat, ChildKind};
+use zeron_doc::board::{BoardNotice, Handoff};
+use zeron_proto::view::Indicator;
+use zeron_proto::{Chat, ChildKind, Session};
 
 use crate::auth::Auth;
 
@@ -80,10 +84,31 @@ pub struct RouteCandidate {
     /// A turn in flight, a question waiting on the person, or background work live.
     pub active: bool,
     pub last_activity_ms: i64,
+    /// A Cloud chat: what's routed to it is handed to its sandbox ([`HandOff`]).
+    pub cloud: bool,
 }
 
-/// The chats this desktop hosts, as candidates (unsorted, uncapped).
+/// The chats this desktop hosts and the person's Cloud chats, as candidates
+/// (unsorted, uncapped).
 pub type CandidateSource = Arc<dyn Fn() -> Vec<RouteCandidate> + Send + Sync>;
+
+/// Hands a routed message to a Cloud chat: into its doc, where its sandbox's
+/// host finds it at the chat's next turn.
+pub type HandOff = Arc<dyn Fn(&str, &BoardNotice) -> Result<Handoff, String> + Send + Sync>;
+
+/// [`HandOff`] through this engine's copies of the chats' docs. A plain doc
+/// write, which syncs as any other and starts no sandbox: only a send
+/// resumes a paused one (the room's wake for a reader just nudges a host
+/// that's up), and the host finds it then.
+pub fn doc_hand_off(docs: crate::doc_host::DocHost) -> HandOff {
+    Arc::new(move |chat_id, notice| {
+        let handle = docs.open(chat_id).map_err(|error| error.to_string())?;
+        handle
+            .doc()
+            .hand_board_notice(notice)
+            .map_err(|error| error.to_string())
+    })
+}
 
 /// The Edge's chat id rule (board-score.ts `CHAT_ID_RE`).
 fn valid_chat_id(id: &str) -> bool {
@@ -146,10 +171,11 @@ pub fn candidate_from_chat(chat: &Chat, active: bool) -> RouteCandidate {
             .last_message_at
             .unwrap_or(chat.created_at)
             .timestamp_millis(),
+        cloud: false,
     }
 }
 
-/// This desktop's chats: hosted here, not archived, not an agent's subagent.
+/// This desktop's chats and the person's Cloud chats ([`candidates_among`]).
 pub fn chat_candidates(
     workspace: crate::workspace_host::WorkspaceHost,
     sessions: crate::sessions::SessionsEngine,
@@ -162,18 +188,59 @@ pub fn chat_candidates(
                 return Vec::new();
             }
         };
-        let active: HashSet<String> = sessions.chats_with_work().into_iter().collect();
-        let device = workspace.device_id();
-        chats
-            .iter()
-            .filter(|chat| {
-                chat.device_id == device
-                    && !chat.archived
-                    && !matches!(chat.child_kind, Some(ChildKind::Subagent))
-            })
-            .map(|chat| candidate_from_chat(chat, active.contains(&chat.id)))
-            .collect()
+        let at_work: HashSet<String> = sessions.chats_with_work().into_iter().collect();
+        let rows = workspace.read_sessions().unwrap_or_default();
+        candidates_among(
+            &chats,
+            workspace.device_id(),
+            &at_work,
+            &rows,
+            chrono::Utc::now(),
+            |chat| crate::crew_cloud::sandbox_retired(&workspace, &chat.id, &chat.device_id),
+        )
     })
+}
+
+/// The candidates among `chats`: this desktop's (`device`; at work when in
+/// `at_work`) and the person's Cloud chats (at work by their hosts' session
+/// rows at `now`, a row its host stopped stamping counting for nothing),
+/// none archived nor an agent's subagent. A Cloud chat whose sandbox is
+/// `retired` (failed or stopped) is left out: it never takes another turn.
+pub fn candidates_among(
+    chats: &[Chat],
+    device: &str,
+    at_work: &HashSet<String>,
+    sessions: &[Session],
+    now: chrono::DateTime<chrono::Utc>,
+    retired: impl Fn(&Chat) -> bool,
+) -> Vec<RouteCandidate> {
+    let at_work_in_cloud: HashSet<(&str, &str)> = sessions
+        .iter()
+        .filter(|session| {
+            matches!(
+                zeron_proto::view::effective_indicator(Some(session), now),
+                Indicator::Working | Indicator::AwaitingInput
+            )
+        })
+        .map(|session| (session.chat_id.as_str(), session.device_id.as_str()))
+        .collect();
+    chats
+        .iter()
+        .filter(|chat| !chat.archived && !matches!(chat.child_kind, Some(ChildKind::Subagent)))
+        .filter_map(|chat| {
+            if chat.device_id == device {
+                return Some(candidate_from_chat(chat, at_work.contains(&chat.id)));
+            }
+            if !crate::crew_cloud::is_sandbox_host(&chat.device_id) || retired(chat) {
+                return None;
+            }
+            let at_work = at_work_in_cloud.contains(&(chat.id.as_str(), chat.device_id.as_str()));
+            Some(RouteCandidate {
+                cloud: true,
+                ..candidate_from_chat(chat, at_work)
+            })
+        })
+        .collect()
 }
 
 /// Whitespace runs as single spaces.
@@ -655,6 +722,7 @@ mod tests {
             preview: None,
             active,
             last_activity_ms: last,
+            cloud: false,
         }
     }
 
@@ -742,6 +810,83 @@ mod tests {
         let made = candidate_from_chat(&chat, false);
         assert_eq!(made.repo.as_deref(), Some("ashler-platform"));
         assert_eq!(made.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn cloud_chats_are_candidates_until_their_sandbox_retires() {
+        let chat = |id: &str, device: &str, archived: bool| -> Chat {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": device, "title": id, "archived": archived,
+                "cwd": "/workspace/ashler-platform", "branch": "master", "checkoutId": null,
+                "config": null, "lastMessagePreview": null,
+                "lastMessageAt": null, "createdAt": "2026-12-01T10:00:00Z"
+            }))
+            .unwrap()
+        };
+        let session = |chat: &str, device: &str, status: &str, updated: &str| -> Session {
+            serde_json::from_value(serde_json::json!({
+                "chatId": chat, "deviceId": device, "status": status,
+                "startedAt": null, "updatedAt": updated
+            }))
+            .unwrap()
+        };
+        let mut subagent = chat("sub", "comet-scaffold-rcs_s-e1", false);
+        subagent.child_kind = Some(ChildKind::Subagent);
+        let chats = [
+            chat("here", "mac", false),
+            chat("here-idle", "mac", false),
+            chat("cloud-busy", "comet-scaffold-rcs_a-e2", false),
+            chat("cloud-asking", "comet-scaffold-rcs_e-e1", false),
+            chat("cloud-idle", "comet-scaffold-rcs_b-e1", false),
+            chat("cloud-gone-quiet", "comet-scaffold-rcs_f-e1", false),
+            chat("cloud-stopped", "comet-scaffold-rcs_c-e1", false),
+            chat("cloud-archived", "comet-scaffold-rcs_d-e1", true),
+            chat("devbox", "bx_vc229sxz", false),
+            chat("other-mac", "mac-2", false),
+            subagent,
+        ];
+        let fresh = "2026-12-10T10:00:00Z";
+        let rows = [
+            session("cloud-busy", "comet-scaffold-rcs_a-e2", "working", fresh),
+            session(
+                "cloud-asking",
+                "comet-scaffold-rcs_e-e1",
+                "awaitingInput",
+                fresh,
+            ),
+            // Its last epoch's row says nothing of the host it has now.
+            session("cloud-idle", "comet-scaffold-rcs_b-e0", "working", fresh),
+            // A host that stopped stamping its row (it died mid-turn).
+            session(
+                "cloud-gone-quiet",
+                "comet-scaffold-rcs_f-e1",
+                "working",
+                "2026-12-10T09:00:00Z",
+            ),
+            session("devbox", "bx_vc229sxz", "working", fresh),
+        ];
+        let now = "2026-12-10T10:00:20Z".parse().unwrap();
+        let at_work = HashSet::from(["here".to_string()]);
+        let made = candidates_among(&chats, "mac", &at_work, &rows, now, |chat| {
+            chat.id == "cloud-stopped"
+        });
+        let said: Vec<(&str, bool, bool)> = made
+            .iter()
+            .map(|c| (c.chat_id.as_str(), c.active, c.cloud))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("here", true, false),
+                ("here-idle", false, false),
+                ("cloud-busy", true, true),
+                ("cloud-asking", true, true),
+                ("cloud-idle", false, true),
+                ("cloud-gone-quiet", false, true),
+            ]
+        );
+        assert_eq!(made[2].repo.as_deref(), Some("ashler-platform"));
+        assert_eq!(made[2].branch.as_deref(), Some("master"));
     }
 
     #[test]

@@ -1206,6 +1206,37 @@ impl EngineRpc {
             })
     }
 
+    /// Board routing: what's sent from here to a Cloud chat goes on its
+    /// routing card. Its turns start in its sandbox, so this is how a
+    /// desktop learns what it's asked (crew_agent_board.rs `note_sent_prompt`).
+    fn note_cloud_prompt(&self, chat_id: &str, prompt: &str) {
+        let Some(board) = self.sessions.crew_agent_board() else {
+            return;
+        };
+        let cloud = self
+            .workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| crate::crew_cloud::is_sandbox_host(&chat.device_id));
+        if !cloud {
+            return;
+        }
+        board.note_sent_prompt(chat_id, prompt, || {
+            // The chat's first prompt while its transcript has no word from
+            // the person yet.
+            self.doc_host
+                .open(chat_id)
+                .ok()
+                .and_then(|handle| handle.doc().read_entries_shared().ok())
+                .is_some_and(|entries| {
+                    !entries
+                        .iter()
+                        .any(|entry| entry.role == zeron_doc::MessageRole::User)
+                })
+        });
+    }
+
     /// A deleted Cloud chat takes its machine with it (and whatever is
     /// uncommitted there): otherwise the sandbox outlives every way to reach
     /// it. Best-effort and in the background — the chat is already gone. A
@@ -4106,6 +4137,11 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_COMMAND => {
                 let p: QueueCommandParams = parse_params(params)?;
+                let sent = match &p.command {
+                    SessionCommandPayload::Run { request, .. } => Some(request.prompt.clone()),
+                    SessionCommandPayload::Steer { prompt, .. } => Some(prompt.clone()),
+                    _ => None,
+                };
                 let command_id = self
                     .doc_host
                     .queue_command_named(
@@ -4116,6 +4152,9 @@ impl RpcService for EngineRpc {
                         p.expected_turn_id.as_deref(),
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if let Some(prompt) = sent {
+                    self.note_cloud_prompt(&p.chat_id, &prompt);
+                }
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
             }
             // Crew: a command by its id (crew_commands.rs).
@@ -4512,6 +4551,7 @@ impl RpcService for EngineRpc {
                         p.config,
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                self.note_cloud_prompt(&p.chat_id, &p.text);
                 RpcReply::value(&serde_json::json!({ "id": id }))
             }
             methods::UPDATE_QUEUED_MESSAGE => {
