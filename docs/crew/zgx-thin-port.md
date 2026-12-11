@@ -931,6 +931,22 @@ together changed under the port:
     `CREW_FLAVOR=zgx-canary` and `ZIG` as `package-zgx-app` sets them. It is a debug
     build, so the full suite takes about an hour, and it carries the app's `i18n`, so
     `thousands archived …` fails on "2,037" (Status, slice 6).
+- **Found and fixed (2026-12-11): a resumed sandbox's status never reached the registry.**
+  - A chat's status row (`sessions`, keyed by the chat id) names the device that wrote it. A
+    resumed sandbox is a new device, the next epoch's `comet-scaffold-<sandbox>-e<epoch>`.
+    The Edge's host scope (`scopedOps` in `edge/src/crew/registry-scope.ts`) refused any write
+    to a row another device had written. So it refused every status write from a resumed host,
+    together with the rest of its batch. The sandbox's `zeron-headless.log` reads
+    `server rejected a frame code="forbidden" outside typed host registry scope`.
+  - The chat then read idle, with the last turn from before the pause. `wait_for_turn` never saw
+    a turn end, and Board routing never saw the chat at work. The refused batches stay in the
+    host's queue and replay on every reconnect. The scope has worked this way since 2026-11-13.
+  - With #296 the row passes to a later epoch of the same sandbox, once the chat row names that
+    host. Still refused: a write that doesn't name the host, another sandbox's row, and the
+    earlier epoch's device and space rows.
+  - Staging's Edge has the fix since `crew-zgx-edge-staging-20261211-1` (run 48703273953,
+    03:07Z). The registry room ran the old code for about 7 minutes after the deploy. From
+    03:14Z the resumed test chat's row named its `-e3` host, and `wait_for_turn` saw its turn end.
 - **Verified on staging (2026-11-24):**
   - Deployed: this branch's Edge (`crew-zgx-edge-staging-20261124-1`), and harness-zgx
     revision 6. That revision's image is `…@sha256:f5900f55…`, with the Linux archive
