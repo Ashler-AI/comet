@@ -1408,10 +1408,8 @@ impl SessionsEngine {
                 bootstrap =
                     self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
-                board_reminder = self.inner.crew_agent_board.get().and_then(|b| {
-                    b.prepare_turn_reminder(chat_id, &request.prompt, || {
-                        self.is_first_prompt(chat_id, &user_id)
-                    })
+                board_reminder = self.turn_board(chat_id, &request.prompt, || {
+                    self.is_first_prompt(chat_id, &user_id)
                 });
                 let harness_ready = if harness_id == HarnessId::Opencode {
                     delivered.to_owned()
@@ -1478,10 +1476,11 @@ impl SessionsEngine {
                 handle.write_user_message(&user_id, &request.prompt, now_ms())?;
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
-                    if let (Some(board), Some(reminder)) =
-                        (self.inner.crew_agent_board.get(), board_reminder.take())
-                    {
-                        reminder.commit(board);
+                    if let Some(reminder) = board_reminder.take() {
+                        reminder.commit(
+                            self.crew_agent_board().map(|board| &**board),
+                            Some(handle.doc()),
+                        );
                     }
                     if bootstrap.is_some() {
                         history_sent.store(true, std::sync::atomic::Ordering::Release);
@@ -1950,6 +1949,28 @@ impl SessionsEngine {
         )
     }
 
+    /// The Board text a turn of `chat_id` carries (crew_board_handed.rs).
+    fn turn_board(
+        &self,
+        chat_id: &str,
+        raw_prompt: &str,
+        first_prompt: impl FnOnce() -> bool,
+    ) -> Option<crate::crew_board_handed::TurnBoard> {
+        let handle = self.doc_handle(chat_id).ok();
+        crate::crew_board_handed::TurnBoard::prepare(
+            self.crew_agent_board().map(|board| &**board),
+            handle.as_deref().map(|handle| handle.doc()),
+            chat_id,
+            raw_prompt,
+            first_prompt,
+        )
+    }
+
+    /// Crew: the desktop's Agent Board, when it has one.
+    pub(crate) fn crew_agent_board(&self) -> Option<&Arc<crate::crew_agent_board::CrewAgentBoard>> {
+        self.inner.crew_agent_board.get()
+    }
+
     /// [`first_prompt_in`] `chat_id`'s transcript.
     fn is_first_prompt(&self, chat_id: &str, message_id: &str) -> bool {
         self.doc_handle(chat_id)
@@ -2017,9 +2038,8 @@ impl SessionsEngine {
             request.attachments = attachments.clone();
             Box::new(request)
         });
-        let board_reminder = self.inner.crew_agent_board.get().and_then(|b| {
-            b.prepare_turn_reminder(chat_id, prompt, || self.is_first_prompt(chat_id, &user_id))
-        });
+        let board_reminder =
+            self.turn_board(chat_id, prompt, || self.is_first_prompt(chat_id, &user_id));
         let harness_ready = if harness_id == HarnessId::Opencode {
             delivered.to_owned()
         } else {
@@ -2065,10 +2085,11 @@ impl SessionsEngine {
             self.note_turn_start(chat_id, &request.cwd);
         }
         if self.is_live(chat_id, &run_id) {
-            if let (Some(board), Some(reminder)) =
-                (self.inner.crew_agent_board.get(), board_reminder)
-            {
-                reminder.commit(board);
+            if let Some(reminder) = board_reminder {
+                reminder.commit(
+                    self.crew_agent_board().map(|board| &**board),
+                    Some(handle.doc()),
+                );
             }
             if bootstrap.is_some() {
                 history_sent.store(true, std::sync::atomic::Ordering::Release);
@@ -5345,11 +5366,13 @@ async fn drive_run(
                 match prepared {
                     Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
                     Ok(()) => {
-                        let board_reminder = inner.crew_agent_board.get().and_then(|b| {
-                            b.prepare_turn_reminder(&chat_id, &user_prompt, || {
-                                first_prompt_in(&doc, &resume_state.user_message_id)
-                            })
-                        });
+                        let board_reminder = crate::crew_board_handed::TurnBoard::prepare(
+                            inner.crew_agent_board.get().map(|board| &**board),
+                            Some(&*doc),
+                            &chat_id,
+                            &user_prompt,
+                            || first_prompt_in(&doc, &resume_state.user_message_id),
+                        );
                         if let Some(reminder) = &board_reminder {
                             wire_request.prompt = reminder.prepend_to(&wire_request.prompt);
                         }
@@ -5361,10 +5384,12 @@ async fn drive_run(
                             None => harness.run(wire_request, controls).await,
                         };
                         if started.is_ok()
-                            && let (Some(board), Some(reminder)) =
-                                (inner.crew_agent_board.get(), board_reminder)
+                            && let Some(reminder) = board_reminder
                         {
-                            reminder.commit(board);
+                            reminder.commit(
+                                inner.crew_agent_board.get().map(|board| &**board),
+                                Some(&*doc),
+                            );
                         }
                         started
                     }

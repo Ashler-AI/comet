@@ -55,6 +55,7 @@ mod devbox_send_wake;
 pub mod crew_board;
 /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
 pub mod crew_agent_board;
+pub mod crew_board_handed;
 pub mod crew_board_routing;
 /// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
 pub mod crew_cloud;
@@ -1414,6 +1415,10 @@ impl Engine {
                     Arc::new(crew_board_routing::EdgeBoardScorer::new(auth.clone())),
                     crew_board_routing::chat_candidates(core.workspace.clone(), core.sessions.clone()),
                 );
+                // What goes to the person's Cloud chats is handed to their
+                // sandboxes, in the chats' docs (crew_board_handed.rs).
+                board
+                    .enable_cloud_delivery(crew_board_routing::doc_hand_off(core.doc_host.clone()));
             }
             core.set_crew_agent_board(board);
         }

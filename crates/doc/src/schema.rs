@@ -9,6 +9,10 @@
 //!   id, kind, payload(json), issuedBy, issuedAt, basedOn?, expiresAt?, status, resolution? }
 //! - `queue`:    LoroMovableList of LoroMap {
 //!   id, text, attachments?, issuedBy, issuedAt, editedAt? }        (any device writes)
+//! - `board`:    LoroMap { <Board message id>: json string }        (any device writes;
+//!   Board messages handed to a Cloud chat, board.rs)
+//! - `boardShown`: LoroMap { <Board message id>: number (ms) }      (any device writes;
+//!   when a turn carried each, board.rs)
 //!
 //! Part maps: { id, kind: "text"|"reasoning"|"tool"|"input"|"error"|"image", text?: LoroText,
 //! reasoning?: LoroText, call?: json, isError?, questions?: json, resolved?, message? }.
