@@ -172,6 +172,24 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
     behind IAP, and the owner chose to skip that check. Production's app opened the same link
     shape for the Codex check's session ("Second release"), and Platform's tests cover the page
     that builds it.
+- **2026-12-11: `0.3.20-zgx.15`**, main `67e622554`. It adds #295: a sandbox shows the Agent Board
+  messages that the desktop handed its chat ([board-routing.md](board-routing.md), "Cloud chats").
+  It also carries the rest of `main` since zgx.14, most of which acts on desktops. Board routing
+  itself (#286, #289) and wake on send (#284, #285) run only there.
+  - **Archive.** Tag `crew-zgx-linux-0.3.20-zgx.15` (run 48680933726) built it (sha256
+    `04e51918c7a2d3670156b53abf11b5476fac4315ed09e62e2e08190d709e108b`). It went to the staging
+    bucket only.
+  - **Staging.** Platform's candidate (run 48683847501, session image `98412353`) has had the
+    `harness` pool on it since about 01:45Z. A fresh session was ready in about 9 s. It answered
+    turns, paused, resumed on a send and stopped.
+  - **Edge.** #296 (`bd1658c92`) lets a resumed sandbox write its chat's status row
+    ([zgx-thin-port.md](zgx-thin-port.md), "Scaffold sandboxes"). It's been on staging since
+    `crew-zgx-edge-staging-20261211-1` (run 48703273953). Production's Edge
+    (`crew-zgx-edge-production-20261210-1`, on `4b5ef5635`) doesn't have it yet. A deploy from
+    `bd1658c92` would also bring #290's removal of the Edge's GCS feed reader.
+  - **Production** waits on the owner's approval. The `harness` pool needs the archive, unchanged,
+    in the production bucket, an image from `master` with it, and a values PR that changes only
+    `imageRef`.
 
 ## The desktop app
 

@@ -135,7 +135,7 @@ refused.
 
 ## Rollout
 
-All on 2026-12-10, each step on the owner's approval.
+Each step on the owner's approval: steps 1–4 on 2026-12-10, step 5 on 2026-12-11.
 
 1. **Code.** #286, then its review fixes (#289, `4b5ef5635`). With no key on an Edge, its desktops
    deliver as before.
@@ -156,6 +156,22 @@ All on 2026-12-10, each step on the owner's approval.
    - Production's `Crew.app` has run `crew-zgx-production-20261210-2` on the owner's Mac since
      22:57Z, with Agent Board on ([zgx-production.md](zgx-production.md)).
    - All its open chats are Cloud chats, so it had none to route to until [Cloud chats](#cloud-chats).
+5. **Cloud chats** (2026-12-11):
+   - **Code.** #295 (`67e622554`).
+   - **Staging's sandboxes** have run it since about 01:45Z: archive `crew-zgx-linux-0.3.20-zgx.15`
+     (run 48680933726), on the `harness` pool through Platform's candidate 48683847501 (session
+     image `98412353`). A test chat's sandbox was ready in about 9 s on zgx.15. It answered turns,
+     paused, resumed on a send and stopped.
+   - **Found on the way.** After the resume, the test chat read idle: the Edge refused a resumed
+     sandbox's status rows, so routing could never see such a chat at work. #296 (`bd1658c92`)
+     fixed it, and it's been on staging since `crew-zgx-edge-staging-20261211-1`
+     ([zgx-thin-port.md](zgx-thin-port.md), "Scaffold sandboxes").
+   - **Canary.** `crew-zgx-canary-20261211-1` (run 48680932489) put `0.3.20-zgx.20261211.1` in the
+     feed at 03:30Z, on the third attempt: the first two stalled on GitHub's macOS runner. The
+     canary's engine still runs `0.3.20-zgx.20261210.2` until it's restarted, and the canary has
+     only one open Cloud chat. So no message has been handed over live yet.
+   - **Production** waits on the owner: `Crew.app` from the canary's commit, the Edge with #296, and
+     the `harness` pool on zgx.15 ([zgx-production.md](zgx-production.md), "Crew updates since").
 
 ## `agent-board board`
 
