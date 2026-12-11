@@ -178,18 +178,43 @@ Staging's `harness` pool takes the same archive first. The Edges are redeployed 
   itself (#286, #289) and wake on send (#284, #285) run only there.
   - **Archive.** Tag `crew-zgx-linux-0.3.20-zgx.15` (run 48680933726) built it (sha256
     `04e51918c7a2d3670156b53abf11b5476fac4315ed09e62e2e08190d709e108b`). It went to the staging
-    bucket only.
+    bucket, then unchanged to the production bucket: md5, crc32c and size match.
   - **Staging.** Platform's candidate (run 48683847501, session image `98412353`) has had the
     `harness` pool on it since about 01:45Z. A fresh session was ready in about 9 s. It answered
     turns, paused, resumed on a send and stopped.
   - **Edge.** #296 (`bd1658c92`) lets a resumed sandbox write its chat's status row
     ([zgx-thin-port.md](zgx-thin-port.md), "Scaffold sandboxes"). It's been on staging since
-    `crew-zgx-edge-staging-20261211-1` (run 48703273953). Production's Edge
-    (`crew-zgx-edge-production-20261210-1`, on `4b5ef5635`) doesn't have it yet. A deploy from
-    `bd1658c92` would also bring #290's removal of the Edge's GCS feed reader.
-  - **Production** waits on the owner's approval. The `harness` pool needs the archive, unchanged,
-    in the production bucket, an image from `master` with it, and a values PR that changes only
-    `imageRef`.
+    `crew-zgx-edge-staging-20261211-1` (run 48703273953).
+    - On the owner's approval, production's Edge has run it since
+      `crew-zgx-edge-production-20261211-1` (run 48707412282, version `4fd57b64`, 03:41Z).
+    - That deploy also brought #290's removal of the Edge's GCS feed reader. Production's
+      manifest and archive still answered afterwards.
+  - **Production pool**, on the owner's approval with auto-merge (2026-12-11):
+    - **Image.** `scaffold-session@sha256:6f992114…` (Scaffold Sandbox Images run 48714022310,
+      `master` `59ef344c`). Its labels differ from zgx.14's `582b4aba` only in Crew's version and
+      sha256.
+    - **Two failed attempts came first.**
+      - Platform's CI sign-in to Google Cloud now refuses a dispatch from a personal branch
+        (run 48708056462), so builds run on `master`'s tip.
+      - The first `master` build (run 48709833693, `dc717824`) failed because Platform #23315 and
+        #23317 had left the action catalog stale. The build regenerates the catalog, so the image's
+        reset to its source commit couldn't find the committed blobs. Platform #23340 regenerated
+        it.
+    - **Values PR.** Platform #23349 (merge `e3d25344`, 04:56:50Z) changed `imageRef`,
+      `sourceRevision` and the comment. Pod 1 rolled by 05:19:45Z and pod 0 by 05:43:14Z, with no
+      restarts, and Argo read Synced and Healthy.
+      - Of the resident sessions, 7 were adopted.
+      - A colleague's session wasn't adopted: its save was cut at shutdown, and the reopen got
+        409, as in the 2026-12-04 roll.
+    - **Test session.** A first try with Claude Code on `claude-opus-5-5` failed at once: none of
+      the owner's Claude accounts had Opus usage left. The second, `rcs_aec8ffc9…` (OMP,
+      `openai-codex/gpt-5.6-terra`):
+      - was ready about 10 s after it was made, and answered a turn;
+      - paused in about 8 s;
+      - resumed on a send in about 7 s (epoch 3), and its status row passed to the resumed host
+        (#296);
+      - reported `0.3.20-zgx.15` with the archive's sha256 in `.scaffold/crew/runtime-ready`;
+      - stopped at once.
 
 ## The desktop app
 
@@ -420,6 +445,32 @@ production's `Crew.app` from the canary's commit ([board-routing.md](board-routi
     ([board-routing.md](board-routing.md), "Not yet").
 - **The canary.** Its engine moved to `0.3.20-zgx.20261210.2` at 21:27Z, when the owner restarted it.
   So wake on send (the release above) can now be checked live there.
+
+### Release of 2026-12-11: Board messages for Cloud chats
+
+On 2026-12-11 the owner approved production for #295, after a canary check
+([board-routing.md](board-routing.md), "Rollout"). The same approval covered the Edge (#296) and the
+`harness` pool's zgx.15 ("Crew updates since", `0.3.20-zgx.15`).
+
+- **Canary check.** The owner restarted the canary onto `0.3.20-zgx.20261211.1` (`67e622554`). Its
+  engine came up at about 03:58Z with Agent Board ready, and it re-routed none of the 28 unread
+  messages it had already decided. It logged no Board warnings.
+- **Build.** `crew-zgx-production-20261211-1` on `67e622554`, the canary's commit. Run 48710060500
+  built, signed and notarized `Crew.app` by 04:45:55Z.
+- **Publish.** `0.3.20-zgx.20261211.1` replaced `0.3.20-zgx.20261210.2` in production's manifest at
+  04:47Z, after `comet-production`'s gate was approved on the owner's instruction.
+- **What it changes** since `0.3.20-zgx.20261210.2`:
+  - #295 makes the person's Cloud chats routing candidates and hands their messages over in the
+    chat's doc.
+  - #294 lets the app restart its engine when only other devices' chats are working.
+  - #290 deletes Crew 0.2's last leftovers.
+- **On the owner's Mac:**
+  - The app's update check staged the release at 05:22Z, and a relaunch at 05:22:26Z installed it.
+  - The engine moved with the app at 05:22:33Z, as #294 intends: every open chat there is a Cloud
+    chat.
+  - Agent Board came up ready, with 29 unread. The old engine had decided all of them, the last
+    (#205, at 04:19Z) to no chat, since Cloud chats weren't candidates yet. A decided message isn't
+    scored again, so the first hand-off waits for the next message about one of them.
 
 ## Retiring Crew 0.2
 
