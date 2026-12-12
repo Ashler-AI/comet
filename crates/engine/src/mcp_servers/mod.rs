@@ -144,6 +144,10 @@ pub struct McpServers {
     answering: Mutex<std::collections::HashSet<String>>,
     windows: Arc<std::sync::atomic::AtomicUsize>,
     pool: std::sync::OnceLock<Arc<pool::McpClientPool>>,
+    /// Crew: a Scaffold profile's servers stay on this device, with no vault
+    /// (Crew's Edge has none), and agents ask for no change (a Crew build
+    /// shows no Settings → MCP to answer one in).
+    crew: bool,
 }
 
 impl McpServers {
@@ -158,7 +162,9 @@ impl McpServers {
         let local_store = LocalStore::open(local_store::store_path_for(profile, data_dir));
         let presets = presets::default_presets();
 
+        let crew = profile.managed_scaffold();
         let vault_client = if profile.scope() != WorkspaceScope::Local
+            && !crew
             && !crate::runner::is_cloud_platform()
             && let Some(edge) = edge
         {
@@ -207,6 +213,7 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            crew,
         });
 
         manager.publish_snapshot();
@@ -252,13 +259,14 @@ impl McpServers {
             answering: Mutex::default(),
             windows: Arc::default(),
             pool: std::sync::OnceLock::new(),
+            crew: false,
         });
         manager.publish_snapshot();
         manager
     }
 
     pub fn attach_auth(self: &Arc<Self>, auth: Auth) {
-        if self.scope == WorkspaceScope::Local {
+        if self.scope == WorkspaceScope::Local || self.crew {
             return;
         }
         let edge_url = self
@@ -1118,6 +1126,10 @@ impl McpServers {
                     .map_err(RpcError::Failed)?;
                 to_unary(&snap)
             }
+            // Crew: no Settings → MCP to answer it in (`crew`).
+            methods::REQUEST_MCP_CHANGE if self.crew => Err(RpcError::Failed(
+                "Crew doesn't offer MCP servers yet, so nobody can allow this change.".into(),
+            )),
             methods::REQUEST_MCP_CHANGE => {
                 let req: zeron_proto::RequestMcpChangeParams = parse_params(params)?;
                 let view = self.request_change(req).await.map_err(RpcError::Failed)?;

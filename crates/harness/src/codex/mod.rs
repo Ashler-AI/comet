@@ -312,6 +312,8 @@ impl CodexHarness {
         let exe = self.resolve_executable()?;
         let mut cmd = Command::new(&exe);
         cmd.arg("app-server");
+        // Crew: a managed engine probes as a managed run launches.
+        crate::crew_inference::managed_probe(HarnessId::Codex, &mut cmd)?;
         crate::compose_child_path(&mut cmd, &exe);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -985,6 +987,8 @@ struct AppServer {
 fn spawn_app_server(exe: &Path, request: &RunRequest) -> Result<AppServer, HarnessError> {
     let mut cmd = Command::new(exe);
     cmd.arg("app-server");
+    // Crew: a managed run's `crew` model provider, never the ChatGPT login.
+    cmd.args(crate::crew_inference::codex_config_args(&request.env)?);
     crate::compose_child_path(&mut cmd, exe);
     crate::apply_run_env(&mut cmd, &request.env);
     if !request.cwd.is_empty() {
@@ -1353,6 +1357,8 @@ async fn run_session(session: Session) {
         interrupt,
         turn,
     } = controls;
+    // Crew: voice would use the ChatGPT login, so a managed run has none.
+    let realtime = realtime.filter(|_| !crate::crew_inference::managed(&request.env));
     let request_input = Arc::new(request_input);
 
     let (approval_policy, sandbox) = permissions(run_access(&request), title_only);
@@ -1449,6 +1455,8 @@ async fn run_session(session: Session) {
         if let Some(tier) = &start_tier {
             p.insert("serviceTier".into(), Value::String(tier.clone()));
         }
+        // Crew: a managed thread stays on the `crew` provider, resumed too.
+        crate::crew_inference::codex_thread_params(&request.env, &mut p);
         p
     };
 

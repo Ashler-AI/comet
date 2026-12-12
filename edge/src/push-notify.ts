@@ -64,12 +64,28 @@ export const parsePrefs = (raw: unknown): PushPrefs => {
   };
 };
 
-export const apnsPayload = (chatId: string, title: string, category: Category) => ({
+/** APNs tap routing is account/project/deployment bound in Crew; scope comes
+ * only from the registry's verified authority, never chat rows or phone
+ * registration. */
+export interface PushScope {
+  userId: string;
+  projectScope: string;
+  deploymentId: string;
+}
+
+export const apnsPayload = (chatId: string, title: string, category: Category, scope?: PushScope) => ({
   aps: {
     alert: { title, body: bodyFor(category) },
     sound: "default",
     "thread-id": chatId
   },
   chatId,
-  category
+  category,
+  ...(scope
+    ? {
+        userId: scope.userId,
+        projectScope: scope.projectScope,
+        deploymentId: scope.deploymentId
+      }
+    : {})
 });

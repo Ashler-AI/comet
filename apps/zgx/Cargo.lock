@@ -6961,7 +6961,6 @@ dependencies = [
 [[package]]
 name = "zgx-desktop"
 version = "0.1.10"
-source = "git+https://github.com/zeronsh/zgx?rev=72036e0f9f52f0042011cc0a363ab40b304dac0c#72036e0f9f52f0042011cc0a363ab40b304dac0c"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -7161,7 +7160,6 @@ dependencies = [
 [[package]]
 name = "zgx-text"
 version = "0.1.10"
-source = "git+https://github.com/zeronsh/zgx?rev=72036e0f9f52f0042011cc0a363ab40b304dac0c#72036e0f9f52f0042011cc0a363ab40b304dac0c"
 dependencies = [
  "fontconfig-parser",
  "rustc-hash 2.1.3",

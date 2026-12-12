@@ -178,6 +178,37 @@ export interface Env {
   BROWSER?: Fetcher;
   /** Cloudflare Workers Static Assets binding (`public/card/*`, `public/admin/*`). */
   ASSETS?: Fetcher;
+
+  // ── Crew (docs/crew/zgx-thin-port.md): Scaffold identities and scoped
+  //    device grants in place of WorkOS (src/crew). AUTH_MODE is "scaffold",
+  //    or "dev" with ENVIRONMENT "local" (bearer `user[@projectScope]`).
+  /** Device grants, and one Scaffold verification coordinator per token and
+   * configuration (crew/auth-routes.ts AuthGrant). */
+  AUTH_GRANTS: DurableObjectNamespace;
+  /** The grant epoch fence (crew/native-grant-epoch.ts): the AuthGrant
+   * namespace again. Declared but unbound ⇒ grant routes answer 503. */
+  NATIVE_GRANT_EPOCHS?: DurableObjectNamespace;
+  /** Names this deployment in Scaffold verification keys; "local" admits dev auth. */
+  ENVIRONMENT: string;
+  /** The Scaffold origin whose `/api/code-sandboxes/auth/session` decides `sc_rc_` bearers. */
+  SCAFFOLD_CONTROL_PLANE_URL: string;
+  /** Every identity's project (its `orgId`, and the registry's `{orgId}`). */
+  SCAFFOLD_PROJECT_SCOPE: string;
+  SCAFFOLD_DEPLOYMENT_ID: string;
+  /** Space-separated capabilities a Scaffold bearer must carry (crew/auth.ts). */
+  SCAFFOLD_REQUIRED_CAPABILITIES: string;
+  /** Optional reuse bounds for a verified Scaffold session (ms, clamped; see crew/scaffold-session.ts). */
+  SCAFFOLD_SESSION_FRESH_MS?: string;
+  SCAFFOLD_SESSION_GRACE_MS?: string;
+  /** TypeSafe API key (secret) for Board routing (crew/board-score.ts). Unset ⇒
+   * /board/score answers 503 and desktops deliver Board messages to every chat. */
+  TYPESAFE_API_KEY?: string;
+  /** Default `https://api.typesafe.ai`. */
+  TYPESAFE_BASE_URL?: string;
+  /** The Jev model Board routing asks (default `jev-latest`). */
+  TYPESAFE_MODEL?: string;
+  /** Input tokens one person's Board routing may use per UTC day (default 2,000,000). */
+  BOARD_ROUTING_DAILY_TOKENS?: string;
 }
 
 /** APNs settings, when push is set up for this deployment. */

@@ -43,6 +43,34 @@ const SIDE_CHATS_ONLY: &str = "\n\n\
 Your own subagent tools are turned off in Zeron's settings: where you would start a \
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
+/// Crew: appended where the agent leads boards (`Origin::board`): when to
+/// reach for Scaffold's Board, whose tools Claude Code loads only once it
+/// searches for them, so their own descriptions can't say it.
+pub const BOARD_INSTRUCTIONS: &str = "\n\n\
+Your chat leads Scaffold's Board. When the person asks for a swarm, or for several, parallel or \
+separate agents (in those words or others) on work in Ashler-AI/ashler-platform, start them with \
+`board_start`, not your own subagent tool (Agent, Task): each runs as its own agent in a \
+Scaffold session, as the person, in a fresh checkout of master, and you follow them with \
+`board_wait`. Keep your own subagents for help you decide on yourself, and for work outside \
+Ashler-AI/ashler-platform.";
+
+/// [`instructions`] for this server's agent, with the Board's rule where
+/// it leads boards.
+pub(crate) fn instructions_for(tools: &Tools) -> std::borrow::Cow<'static, str> {
+    let base = instructions_for_mode(
+        tools.waits_on_background(),
+        tools.side_chats_only(),
+        tools.delegation(),
+        &tools.external_server_names(),
+        tools.is_compact_bridge(),
+        tools.allows_external_pool_calls(),
+    );
+    if tools.leads_boards() {
+        return format!("{base}{BOARD_INSTRUCTIONS}").into();
+    }
+    base
+}
+
 pub fn cli_instructions(
     waits: bool,
     side_chats_only: bool,
@@ -392,14 +420,7 @@ pub(crate) async fn handle_request_with_context(
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions_for_mode(
-                        tools.waits_on_background(),
-                        tools.side_chats_only(),
-                        tools.delegation(),
-                        &tools.external_server_names(),
-                        tools.is_compact_bridge(),
-                        tools.allows_external_pool_calls(),
-                    ),
+                    "instructions": instructions_for(&tools),
                 }),
             )
         }
@@ -762,6 +783,20 @@ mod tests {
         progress.abort();
         tokio::time::sleep(PROGRESS_EVERY * 2).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_an_agent_that_leads_boards_is_told_when_to_reach_for_the_board() {
+        let tools = |origin: Origin| Tools::new(Arc::new(Zeron::with_client(memory_client(Arc::new(Watching)), origin)));
+        let lead = Origin { chat_id: Some("c".into()), board: true, ..Default::default() };
+        let told = instructions_for(&tools(lead));
+        assert!(told.starts_with(INSTRUCTIONS));
+        assert!(told.contains("`board_start`, not your own subagent tool"), "{told}");
+        assert!(told.contains("a swarm") && told.contains("parallel"), "{told}");
+        // A sandbox host's agent, or no chat: no Board rule.
+        for origin in [Origin { chat_id: Some("c".into()), ..Default::default() }, Origin { board: true, ..Default::default() }] {
+            assert!(!instructions_for(&tools(origin)).contains("board_start"));
+        }
     }
 
     #[test]

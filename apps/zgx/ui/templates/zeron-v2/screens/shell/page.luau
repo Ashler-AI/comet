@@ -8,11 +8,73 @@ local sessions = require("@account/sessions")
 local appearance = require("@app/screens/shell/appearance")
 local art = require("@app/screens/shell/art")
 local boundary = require("@app/screens/shell/boundary")
+local crew_agent_board_banner = require("@app/screens/shell/crew_agent_board_banner")
 
 export type Props = {
 	files: State<boolean>,
 	width: () -> number,
 }
+
+-- Crew: the Board button on a chat's head (docs/crew/crew-board.md, "The
+-- page"). While the chat shown leads a board this device follows
+-- (src/crew_board.rs's shared `boards`), it says how far the board is and
+-- opens its live page in the chat's browser panel, so the chat itself stays
+-- free to talk in.
+local boards = ui.shared("boards", {} :: { any })
+local function board_of_shown(): any
+	local s = route.session:get()
+	if not s then
+		return nil
+	end
+	for _, row in (boards:get() or {}) :: { any } do
+		if row.chat == s.id and row.page then
+			return row
+		end
+	end
+	return nil
+end
+local function board_button(): Node
+	local status = require("@ds/status")
+	local Links = require("@ds/links")
+	return ui.show(function(): boolean
+		return board_of_shown() ~= nil
+	end, function(): Node
+		return ui.div {
+			id = "board-button",
+			pointer_events = "auto",
+			ds.Button {
+				tone = "secondary",
+				size = "xs",
+				shape = "pill",
+				label = "Board",
+				on_click = function()
+					local row = board_of_shown()
+					if row then
+						Links.panel(row.page)
+					end
+				end,
+				-- (Crew's glyph for the board: working while it runs, asking
+				-- while an agent waits on an answer, done once nothing's open.)
+				status.CrewState {
+					cur = function(): { status: any }
+						local row = board_of_shown()
+						local kind = if row and row.asks > 0 then "input" elseif row and row.open then "working" else "done"
+						return { status = kind }
+					end,
+				},
+				"Board",
+				ui.text {
+					function(): string
+						local row = board_of_shown()
+						return if row then `{row.done}/{row.total}` else ""
+					end,
+					tabular = true,
+					color = "$text.secondary",
+				},
+			},
+		}
+	end)
+end
 
 local TITLE_H = 38
 local TITLE_TOP, TITLE_RIGHT = 4, 64
@@ -110,7 +172,10 @@ return function(props: Props): Node
 		opacity = function(): number
 			return if on_plugin() then 0 else 1
 		end,
-		view,
+		crew_agent_board_banner(function(): boolean
+			return not on_plugin()
+		end),
+		ui.column { grow = 1, min_h = 0, w_full = true, view },
 	})
 	local chat_screen = boundary.load("@app/screens/chat")
 	if chat_screen and chat_screen.Composer then
@@ -220,6 +285,8 @@ return function(props: Props): Node
 						color = "$zeron.title",
 					},
 				},
+				-- (Crew: its board's live page, a click away.)
+				board_button(),
 			}
 		)
 	)

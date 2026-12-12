@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
-    resolve_data_dir(|name| std::env::var_os(name))
+    // Crew: `--data-dir` first (crate::crew_args).
+    crate::crew_args::data_dir().unwrap_or_else(|| resolve_data_dir(|name| std::env::var_os(name)))
 }
 
 pub fn resolve_data_dir(mut env: impl FnMut(&str) -> Option<OsString>) -> PathBuf {
@@ -24,15 +25,10 @@ pub fn resolve_data_dir(mut env: impl FnMut(&str) -> Option<OsString>) -> PathBu
     }
     #[cfg(not(windows))]
     {
+        // Crew: its own folder (crate::crew), never Zeron's `~/.zeron`, and
+        // no adopting `~/.comet-native` (another install's, kept as it is).
         let home = PathBuf::from(env("HOME").expect("HOME not set"));
-        let dir = home.join(".zeron");
-        if !dir.exists() {
-            let old = home.join(".comet-native");
-            if old.exists() && std::fs::rename(&old, &dir).is_ok() {
-                eprintln!("migrated data dir {} -> {}", old.display(), dir.display());
-            }
-        }
-        dir
+        home.join(crate::crew::DATA_DIR_NAME)
     }
 }
 

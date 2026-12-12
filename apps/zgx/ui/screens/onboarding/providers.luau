@@ -2,6 +2,7 @@ local ds = require("@ds")
 local agents = require("@account/agents")
 local toast = require("@ds/toast")
 local state = require("./state")
+local crew = require("@account/crew")
 local Onboarding = ds.Onboarding
 
 export type Props = { step: number?, count: number?, on_back: () -> (), on_continue: () -> () }
@@ -10,10 +11,12 @@ local function now(): agents.Now
 	return agents.now:get() :: agents.Now
 end
 
+-- The agents shown: those with a mark (every one Zeron runs but a test rig);
+-- in a Crew build, those it runs alone.
 local function shown(): { agents.Agent }
 	local out = {}
 	for _, a in now().list do
-		if a.mark then
+		if a.mark and not crew.hides(a.id) then
 			table.insert(out, a)
 		end
 	end
@@ -141,6 +144,10 @@ local function card(row: State<agents.Agent>): Node
 				agents.remove(id, acc.id)
 			end
 		end,
+		-- (A Crew build signs it in itself.)
+		managed = if crew.managed(id)
+			then { label = ui.t("crew.providers.managed"), description = ui.t("crew.providers.managed_hint") }
+			else nil,
 	}
 end
 
@@ -222,6 +229,15 @@ return function(props: Props): Node
 					return ui.t("onboarding.providers.unavailable"):get()
 				elseif k == "install" then
 					return ui.t("onboarding.providers.none"):get()
+				elseif crew.managed_inference then
+					-- (Those on its shared accounts: Antigravity's is this computer's own login.)
+					local n = 0
+					for _, a in installed() do
+						if crew.managed(a.id) then
+							n += 1
+						end
+					end
+					return ui.t("crew.providers.found", { n = n }):get()
 				end
 				return ui.t("onboarding.providers.found", { n = #installed() }):get()
 			end,

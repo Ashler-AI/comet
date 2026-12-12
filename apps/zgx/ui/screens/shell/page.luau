@@ -21,6 +21,7 @@ local DropOverlay = require("@ds/drop_overlay")
 local Dock = require("@app/screens/chat/dock")
 local control = require("@ds/control")
 local Glass = require("@ds/glass")
+local crew_agent_board_banner = require("@app/screens/shell/crew_agent_board_banner")
 
 export type Props = {
 	files: State<boolean>,
@@ -28,6 +29,67 @@ export type Props = {
 	away: (() -> boolean)?,
 	settings: (() -> Node)?,
 }
+
+-- Crew: the Board button on a chat's head (docs/crew/crew-board.md, "The
+-- page"). While the chat shown leads a board this device follows
+-- (src/crew_board.rs's shared `boards`), it says how far the board is and
+-- opens its live page in the chat's browser panel, so the chat itself stays
+-- free to talk in.
+local boards = ui.shared("boards", {} :: { any })
+local function board_of_shown(): any
+	local s = route.session:get()
+	if not s then
+		return nil
+	end
+	for _, row in (boards:get() or {}) :: { any } do
+		if row.chat == s.id and row.page then
+			return row
+		end
+	end
+	return nil
+end
+local function board_button(): Node
+	local status = require("@ds/status")
+	local Links = require("@ds/links")
+	return ui.show(function(): boolean
+		return board_of_shown() ~= nil
+	end, function(): Node
+		return ui.div {
+			id = "board-button",
+			pointer_events = "auto",
+			ds.Button {
+				tone = "secondary",
+				size = "xs",
+				shape = "pill",
+				label = "Board",
+				on_click = function()
+					local row = board_of_shown()
+					if row then
+						Links.panel(row.page)
+					end
+				end,
+				-- (Crew's glyph for the board: working while it runs, asking
+				-- while an agent waits on an answer, done once nothing's open.)
+				status.CrewState {
+					cur = function(): { status: any }
+						local row = board_of_shown()
+						local kind = if row and row.asks > 0 then "input" elseif row and row.open then "working" else "done"
+						return { status = kind }
+					end,
+				},
+				"Board",
+				ui.text {
+					function(): string
+						local row = board_of_shown()
+						return if row then `{row.done}/{row.total}` else ""
+					end,
+					tabular = true,
+					color = "$text.secondary",
+				},
+			},
+		}
+	end)
+end
 
 local TITLE_H = 38
 local function top_bar(): number
@@ -204,9 +266,12 @@ return function(props: Props): Node
 		opacity = function(): number
 			return if on_plugin() then 0 else 1
 		end,
+		crew_agent_board_banner(function(): boolean
+			return not grouped() and not on_plugin()
+		end),
 		ui.show(function(): boolean
 			return not grouped()
-		end, view),
+		end, ui.column { grow = 1, min_h = 0, w_full = true, view }),
 	})
 	local chat_store = require("@app/screens/chat/store")
 	ui.effect(function()
@@ -430,6 +495,9 @@ return function(props: Props): Node
 						text_size = "$font.size.sm",
 					},
 				},
+				-- (Crew: its board's live page, a click away, at the head's end.)
+				ui.div { grow = 1 },
+				board_button(),
 			}
 		)
 	)

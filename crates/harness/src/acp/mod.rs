@@ -1,7 +1,10 @@
+//! Crew routes permission questions and form elicitations through the engine's input bridge.
+
 mod antigravity_eligibility;
 mod antigravity_paths;
 mod ccpa_thoughts;
 mod devin_models;
+mod elicitation;
 mod hermes_names;
 const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 mod normalize;
@@ -470,6 +473,75 @@ fn antigravity_archive() -> Option<crate::archive_install::ArchivePin> {
     })
 }
 
+fn antigravity_legacy_1_5_22_archive() -> Option<crate::archive_install::ArchivePin> {
+    let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/darwin-arm/cli_mac_arm64.tar.gz",
+            "antigravity",
+            "0c48778d90b3e30b90d037e5049b359f4b74c90b63bf080d68f3362808a948aaf09e5476ad114b962c0135a5a6c91a1490228266bf406d5b5d3d0aee423e2f80",
+        )
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/darwin-x64/cli_mac_x64.tar.gz",
+            "antigravity",
+            "abc9a0c92e8df23b5635fb61bd08e947d0fa333f1cc5719e24e195b54f0fae769984c4ba41607dd6c9db5c92dda2c43725daaabdf2b0b7d6fd410c42cdd18e11",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64-musl/cli_linux_x64_musl.tar.gz",
+            "antigravity",
+            "7132d26c34b69040f63a5e73416c747a21426a7fc8b63ffd8b0c48c9b15aa01865a4e34087cbee3440f778e3c63e64fd0e9ff8a2aa7bf116c841f8eb37eda2dc",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64/cli_linux_x64.tar.gz",
+            "antigravity",
+            "eeaee801572073a8fa8c1b9faaac62fd2d7e9b76e8b9bd27d5f14707cfa5c64ee8661e08e57ebba8a25efe0714c5fe9d029a29e0412c352eb6714c9699d1fb35",
+        )
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "musl"
+    )) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm-musl/cli_linux_arm64_musl.tar.gz",
+            "antigravity",
+            "12e6f0980b8a60e7af070297667f97f0874340eb4c35593cc3a82229bcfe7ea7680c628aa3619ce71e4ec7c3877242dcdeda4a8c77675d61b437478994267314",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm/cli_linux_arm64.tar.gz",
+            "antigravity",
+            "c42f8dbf045f4041634155bcc42ad8297cbe34bf6c3e08da87cb31d9b857556496dc6bb06c57ada81e6010457c750008bacd7a4d6d599b3c951870681a857f2b",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/windows-x64/cli_windows_x64.exe",
+            "antigravity.exe",
+            "635c1024383e3779f3590a0e4462bc9ff1585c2eec4d6090f60ae5652f3a3b72d176449fbb064ec303e8c5df8785f8c7296fa85744ec929af334075b55f9b824",
+        )
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        (
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/windows-arm/cli_windows_arm64.exe",
+            "antigravity.exe",
+            "95f28846a86383372c2315832e38270ad51a998f38f01ba232bea42b075c221e114a825e4bd8b9f0a00b42ddf5d8117af4800a3b0190fb8ab58264f2fc74b676",
+        )
+    } else {
+        return None;
+    };
+    Some(crate::archive_install::ArchivePin {
+        name: "antigravity-acp",
+        version: "1.5.22",
+        url,
+        entry,
+        sha512,
+    })
+}
+
 fn antigravity_legacy_1_5_15_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
@@ -780,6 +852,7 @@ fn antigravity_manifest_target() -> Option<&'static str> {
 fn trusted_antigravity_installs() -> Vec<(semver::Version, PathBuf)> {
     let pins: Vec<_> = [
         antigravity_archive(),
+        antigravity_legacy_1_5_22_archive(),
         antigravity_legacy_1_5_15_archive(),
         antigravity_legacy_1_5_0_archive(),
         antigravity_previous_archive(),
@@ -2213,6 +2286,55 @@ impl AcpHarness {
                 .is_some_and(|path| is_unified_antigravity_cli(&path))
     }
 
+    /// The unified CLI's own quota report (`antigravity usage --json`): its
+    /// `command.data` (`groups`, each with `buckets` carrying `window`,
+    /// `remaining_fraction` and `reset_time`), for the login the CLI finds
+    /// on its own: on macOS since 1.5.16, the login Keychain's, which no
+    /// token file holds. Nothing secret passes through here.
+    pub async fn antigravity_usage_report(&self, gemini_home: &Path) -> Result<Value, HarnessError> {
+        use tokio::io::AsyncReadExt;
+        let (exe, _) = self.resolve_program(false).await?;
+        let mut cmd = Command::new(&exe);
+        cmd.args(["usage", "--json"]);
+        crate::compose_child_path(&mut cmd, &exe);
+        self.configure_adapter_environment(&mut cmd, &exe);
+        if let Some(home) = crate::executable::home_dir() {
+            cmd.current_dir(home);
+        }
+        cmd.env("GEMINI_HOME", gemini_home)
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
+        })?;
+        let mut out = Vec::new();
+        let read = match child.stdout.take() {
+            Some(mut stdout) => {
+                tokio::time::timeout(Duration::from_secs(30), stdout.read_to_end(&mut out)).await
+            }
+            None => Ok(Ok(0)),
+        };
+        shutdown_child(&mut child, self.kill_grace).await;
+        match read {
+            Err(_) => return Err(HarnessError::Protocol("Antigravity's usage report timed out".into())),
+            Ok(Err(error)) => return Err(HarnessError::Io(error)),
+            Ok(Ok(_)) => {}
+        }
+        let report: Value = serde_json::from_slice(&out)
+            .map_err(|_| HarnessError::Protocol("Antigravity's usage report wasn't JSON".into()))?;
+        if report.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+            return Err(HarnessError::Protocol("Antigravity couldn't report its usage".into()));
+        }
+        report
+            .pointer("/command/data")
+            .filter(|data| data.get("groups").is_some_and(Value::is_array))
+            .cloned()
+            .ok_or_else(|| HarnessError::Protocol("Antigravity's usage report has no limits".into()))
+    }
+
     pub async fn start_antigravity_paste_login(
         &self,
         gemini_home: &Path,
@@ -3301,6 +3423,7 @@ impl AcpHarness {
         enable_thoughts_proxy: bool,
         access: Option<AccessMode>,
     ) -> Result<Spawned, HarnessError> {
+        crate::crew_inference::validate(self.spec.id, run_env)?;
         let (exe, args) = self.resolve_program(block_on_install).await?;
         let mut cmd = Command::new(&exe);
         cmd.args(args);
@@ -4362,8 +4485,20 @@ fn initialize_params(harness: HarnessId) -> Value {
     })
 }
 
+/// `initialize` params for a run under `access`. Live runs advertise form
+/// elicitation (`clientCapabilities.elicitation.form`) so agents such as
+/// Antigravity route `ask_question` through Crew's input card rather than
+/// falling back to plain chat text. Grok in Auto is also told its
+/// client is an `extension`: a client type that can show a prompt is what
+/// turns the actions its classifier blocks into `session/request_permission`
+/// (carrying `_meta.autoReview` with the verdict and why) instead of a
+/// refusal. Only Auto: in full access nothing is asked, and any other client
+/// type is not wanted there. Verified on grok 1.0.89: with no client type
+/// or `cli` a blocked action is a failed tool call ("Auto mode blocked this
+/// action"), never a request.
 fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
     let mut params = initialize_params(harness);
+    params["clientCapabilities"]["elicitation"] = json!({ "form": {} });
     if harness == HarnessId::Grok && access == AccessMode::Auto {
         params["_meta"] = json!({ "clientType": "extension" });
     }
@@ -4996,6 +5131,12 @@ impl PromptInput {
     }
 }
 
+/// Answer a server→client request with full access. Permission requests are
+/// auto-accepted with the agent's preferred allow option — parity with the
+/// claude harness's bypassPermissions and the codex harness's approvalPolicy
+/// "never". Everything else (fs, terminal, unexpected elicitation) was not
+/// enabled for unattended calls, so a stray request gets method-not-found
+/// rather than wedging the agent.
 fn handle_server_request(
     client: &RpcClient,
     id: Value,
@@ -5041,9 +5182,29 @@ fn is_user_question(options: &[Value]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum PendingKind {
+    Permission,
+    Elicitation,
+}
+
+impl PendingKind {
+    fn cancelled_response(self) -> Value {
+        match self {
+            Self::Permission => json!({ "outcome": { "outcome": "cancelled" } }),
+            Self::Elicitation => elicitation::cancel(),
+        }
+    }
+}
+
+/// Question-shaped permission requests and form elicitations still waiting on
+/// the user. ACP requires the client to answer every pending request
+/// cancelled (`outcome: cancelled` for permissions, `action: cancel` for
+/// elicitations) once it cancels the prompt, so a stop or interrupt answers
+/// them here instead of leaving the agent waiting on a dialog nobody sees.
 #[derive(Default)]
 struct PendingQuestions {
-    unanswered: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    unanswered: std::sync::Arc<std::sync::Mutex<Vec<(Value, PendingKind)>>>,
     tasks: tokio::task::JoinSet<()>,
 }
 
@@ -5052,27 +5213,29 @@ impl PendingQuestions {
         &mut self,
         client: RpcClient,
         id: Value,
+        kind: PendingKind,
         answer: impl std::future::Future<Output = Value> + Send + 'static,
     ) {
         while self.tasks.try_join_next().is_some() {}
-        self.lock().push(id.clone());
+        self.lock().push((id.clone(), kind));
         let unanswered = std::sync::Arc::clone(&self.unanswered);
         self.tasks.spawn(async move {
             let result = answer.await;
             let mut unanswered = unanswered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = unanswered.iter().position(|pending| *pending == id) {
+            if let Some(index) = unanswered.iter().position(|(pending, _)| *pending == id) {
                 unanswered.remove(index);
                 client.respond(&id, result);
             }
         });
     }
 
+    /// Answer every waiting question or elicitation cancelled and drop its dialog.
     fn cancel_all(&mut self, client: &RpcClient) {
         self.tasks.abort_all();
-        for id in std::mem::take(&mut *self.lock()) {
-            client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+        for (id, kind) in std::mem::take(&mut *self.lock()) {
+            client.respond(&id, kind.cancelled_response());
         }
     }
 
@@ -5080,13 +5243,17 @@ impl PendingQuestions {
         self.lock().is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Value>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Value, PendingKind)>> {
         self.unanswered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
+/// [`handle_server_request`] where no one can be asked (setup, a control
+/// call). A run that is not in full access is allowed only what its mode
+/// covers; any other permission is refused, never allowed silently, and any
+/// stray elicitation is declined.
 fn handle_server_request_unattended(
     client: &RpcClient,
     id: Value,
@@ -5094,6 +5261,10 @@ fn handle_server_request_unattended(
     params: &Value,
     access: AccessMode,
 ) -> Vec<AgentEvent> {
+    if method == "elicitation/create" {
+        client.respond(&id, elicitation::decline());
+        return Vec::new();
+    }
     if method != "session/request_permission" || access.is_full_access() {
         return handle_server_request(client, id, method, params);
     }
@@ -5111,6 +5282,11 @@ fn permission_options(params: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Question-shaped permission requests and form elicitations
+/// (`elicitation/create`, mapped by [`elicitation`]) block on the engine's
+/// input bridge. Either waits in a subtask so the message loop keeps
+/// flowing, and a dropped resolver degrades to a refusal or cancel — never
+/// a silent allow.
 #[allow(clippy::too_many_arguments)]
 fn handle_server_request_live(
     client: &RpcClient,
@@ -5128,7 +5304,32 @@ fn handle_server_request_live(
         .and_then(Value::as_str)
         .is_some_and(|id| id != session_id)
     {
-        client.respond(&id, json!({"outcome": {"outcome": "cancelled"}}));
+        let reply = if method == "elicitation/create" {
+            elicitation::cancel()
+        } else {
+            json!({"outcome": {"outcome": "cancelled"}})
+        };
+        client.respond(&id, reply);
+        return Vec::new();
+    }
+    if method == "elicitation/create" {
+        let Some(form) = elicitation::form(params) else {
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+            tracing::debug!(
+                target: "zeron_harness::acp",
+                mode,
+                "declining an ACP elicitation Zeron can't ask"
+            );
+            client.respond(&id, elicitation::decline());
+            return Vec::new();
+        };
+        let request_input = std::sync::Arc::clone(request_input);
+        questions.spawn(client.clone(), id, PendingKind::Elicitation, async move {
+            let answers = (request_input)(form.questions.clone())
+                .await
+                .unwrap_or_default();
+            form.response(&answers)
+        });
         return Vec::new();
     }
     if method != "session/request_permission" {
@@ -5145,7 +5346,7 @@ fn handle_server_request_live(
         }
         let question = permission::question(agent_name, params);
         let request_input = std::sync::Arc::clone(request_input);
-        questions.spawn(client.clone(), id, async move {
+        questions.spawn(client.clone(), id, PendingKind::Permission, async move {
             let answers = (request_input)(vec![question.clone()])
                 .await
                 .unwrap_or_default();
@@ -5178,7 +5379,7 @@ fn handle_server_request_live(
         multi_select: false,
     };
     let request_input = std::sync::Arc::clone(request_input);
-    questions.spawn(client.clone(), id, async move {
+    questions.spawn(client.clone(), id, PendingKind::Permission, async move {
         let answers = (request_input)(vec![question.clone()])
             .await
             .unwrap_or_default();
@@ -7387,6 +7588,7 @@ async fn run_session(session: Session) {
                             None
                         };
                     }
+                    // Cancel outstanding input requests with the preempted prompt.
                     if preempt_pending
                         && !preempt_sent
                         && turn.is_some()
@@ -7402,13 +7604,18 @@ async fn run_session(session: Session) {
                 Some(Incoming::Request { id, method, params }) => {
                     prompt_stall_deadline = None;
                     if (preempt_sent || stopping || interrupted)
-                        && method == "session/request_permission"
+                        && matches!(method.as_str(), "session/request_permission" | "elicitation/create")
                         && params
                             .get("sessionId")
                             .and_then(Value::as_str)
                             .is_none_or(|sid| sid == session_id)
                     {
-                        client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+                        let kind = if method == "elicitation/create" {
+                            PendingKind::Elicitation
+                        } else {
+                            PendingKind::Permission
+                        };
+                        client.respond(&id, kind.cancelled_response());
                     } else {
                         let req_tool_id = params
                             .get("toolCall")
@@ -9558,15 +9765,43 @@ mod tests {
         let auto = run_initialize_params(HarnessId::Grok, AccessMode::Auto);
         assert_eq!(auto["_meta"], json!({ "clientType": "extension" }));
         for access in [AccessMode::FullAccess, AccessMode::Supervised] {
-            assert_eq!(
-                run_initialize_params(HarnessId::Grok, access),
-                initialize_params(HarnessId::Grok)
+            assert!(
+                run_initialize_params(HarnessId::Grok, access)
+                    .get("_meta")
+                    .is_none()
             );
         }
-        for harness in [HarnessId::Hermes, HarnessId::Devin, HarnessId::Cursor] {
+        for harness in [
+            HarnessId::Hermes,
+            HarnessId::Devin,
+            HarnessId::Cursor,
+            HarnessId::Antigravity,
+        ] {
+            assert!(
+                run_initialize_params(harness, AccessMode::Auto)
+                    .get("_meta")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn run_initialize_params_advertises_form_elicitation() {
+        for harness in [
+            HarnessId::Antigravity,
+            HarnessId::Grok,
+            HarnessId::Devin,
+            HarnessId::Hermes,
+        ] {
+            assert!(
+                initialize_params(harness)["clientCapabilities"]
+                    .get("elicitation")
+                    .is_none()
+            );
+            let run_init = run_initialize_params(harness, AccessMode::FullAccess);
             assert_eq!(
-                run_initialize_params(harness, AccessMode::Auto),
-                initialize_params(harness)
+                run_init["clientCapabilities"]["elicitation"],
+                json!({ "form": {} })
             );
         }
     }

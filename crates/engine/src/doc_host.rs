@@ -307,6 +307,12 @@ struct DocHostInner {
     connectivity_grace: Mutex<DegradeGrace>,
     executing: Mutex<HashSet<String>>,
     links: OnceLock<Arc<zeron_rpc::LinkCache>>,
+    /// Crew: a Scaffold desktop's sandboxes, which a send to a sandbox host
+    /// not connected wakes (`doc_host_delivery`, crew_cloud.rs).
+    crew_cloud: OnceLock<std::sync::Weak<crate::crew_cloud::CrewCloud>>,
+    /// Crew: a desktop's wakes for sends to sleeping Boat devboxes
+    /// (`doc_host_delivery`, devbox_send_wake.rs).
+    crew_devboxes: OnceLock<std::sync::Weak<crate::devbox_send_wake::DevboxSendWake>>,
     http: reqwest::Client,
     held_active: Mutex<HashSet<String>>,
     held_gate: Mutex<()>,
@@ -1716,6 +1722,8 @@ impl DocHost {
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
+                crew_cloud: OnceLock::new(),
+                crew_devboxes: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
                     .pool_idle_timeout(std::time::Duration::from_secs(10))
@@ -2006,6 +2014,43 @@ impl DocHost {
         let _ = self.inner.links.set(links);
     }
 
+    /// Crew: wire a Scaffold desktop's sandboxes (engine assembly), which a
+    /// send to an unconnected sandbox host wakes.
+    pub fn set_crew_cloud(&self, crew: &Arc<crate::crew_cloud::CrewCloud>) {
+        let _ = self.inner.crew_cloud.set(Arc::downgrade(crew));
+    }
+
+    /// Crew: wire a desktop's devbox wakes (engine assembly), which a send to
+    /// a chat on a sleeping Boat devbox asks for.
+    pub(crate) fn set_devbox_send_wake(&self, devboxes: &Arc<crate::devbox_send_wake::DevboxSendWake>) {
+        let _ = self.inner.crew_devboxes.set(Arc::downgrade(devboxes));
+    }
+
+    /// Crew: a send to `chat` reached the Edge for its host `target`, which
+    /// had that host connected (`connected`) or not. A Scaffold sandbox's
+    /// host that wasn't has its sandbox woken (crew_cloud.rs); a Boat
+    /// devbox's is woken, or looked at while the chat's messages wait if it
+    /// was (devbox_send_wake.rs).
+    pub(crate) fn crew_wake(&self, chat: &str, target: &str, connected: bool) {
+        if crate::crew_cloud::is_sandbox_host(target) {
+            if !connected && let Some(crew) = self.inner.crew_cloud.get().and_then(std::sync::Weak::upgrade) {
+                crew.wake_for_send(chat);
+            }
+            return;
+        }
+        let Some(devboxes) = self.inner.crew_devboxes.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let host = Arc::downgrade(&self.inner);
+        let waiting_chat = chat.to_owned();
+        let waiting: crate::devbox_send_wake::Waiting = Arc::new(move || {
+            host.upgrade()
+                .and_then(|inner| DocHost { inner }.messages_for_host(&waiting_chat).ok())
+                .unwrap_or_default()
+        });
+        devboxes.sent(chat, target, connected, waiting);
+    }
+
     pub fn boot_recovery_finished(&self) {
         self.inner.boot_recovery_finished.store(true, Ordering::Release);
         self.kick_drains();
@@ -2157,6 +2202,13 @@ impl DocHost {
 
     pub fn device_id(&self) -> &str {
         &self.inner.config.device_id
+    }
+
+    /// Whether `chat_id`'s doc is open here (a handle is held): its store
+    /// rows are then the handle's to write (a Crew import's refresh leaves
+    /// such a chat for another run, local_import.rs).
+    pub fn is_open(&self, chat_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(chat_id)
     }
 
     pub fn open(&self, chat_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {
@@ -3738,6 +3790,7 @@ impl DocHost {
             let http = self.inner.http.clone();
             let edge_tail = edge.clone();
             let chat = chat_id.clone();
+            let host = self.clone();
             self.spawn_worker(async move {
                 let Ok(bearer) = edge_tail.bearer().await else {
                     return;
@@ -3753,6 +3806,11 @@ impl DocHost {
                 else {
                     return;
                 };
+                // Crew: once reachability is revoked (a stop, a sign-out), an
+                // older tail must not land after a stop's final one (crew_final_tail).
+                if host.inner.edge_disconnected.load(Ordering::Acquire) {
+                    return;
+                }
                 let _ = http
                     .put(&url)
                     .bearer_auth(&bearer)
@@ -5369,6 +5427,12 @@ impl DocHost {
                 return;
             };
             if !transfers.is_empty() && !host.deliver_attachments(&chat, &transfers).await {
+                return;
+            }
+            // Crew: a sandbox's host takes no relayed command (Crew main #231,
+            // crew_cloud::relay_admitted). The doc is its only road, and the
+            // command's bytes have landed.
+            if host.workspace().is_some_and(|workspace| !crate::crew_cloud::relay_admitted(workspace, &chat)) {
                 return;
             }
             let mut wake = zeron_sync::wake::subscribe();
@@ -9170,6 +9234,17 @@ mod sync_lifecycle_tests;
 
 #[path = "doc_host_delivery.rs"]
 mod remote_delivery;
+
+// Crew: a hosted chat's final tail before a graceful stop (Crew main #243).
+#[path = "crew_final_tail.rs"]
+mod crew_final_tail;
+pub use crew_final_tail::FinalTails;
+
+// Crew: a command queued under its caller's own id, and read back by it
+// (Scaffold's Board runner).
+#[path = "crew_commands.rs"]
+mod crew_commands;
+pub use crew_commands::READ_COMMAND;
 
 #[path = "doc_host_attachments.rs"]
 mod attachment_store;

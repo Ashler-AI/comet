@@ -42,6 +42,21 @@ pub mod commands;
 pub mod commit_credit;
 pub mod delegation;
 pub mod credentials;
+// Crew: devboxes, and the Boat TTL their turns run under (docs/crew/crew-devboxes.md).
+mod boat_lease;
+pub mod devbox;
+mod devbox_send_wake;
+/// Crew: Scaffold's Board, led from a chat (docs/crew/crew-board.md).
+pub mod crew_board;
+/// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+pub mod crew_agent_board;
+pub mod crew_board_handed;
+pub mod crew_board_routing;
+/// Crew: Scaffold sandboxes behind the Cloud RPCs (slice 6).
+pub mod crew_cloud;
+/// Crew: managed inference on Agent Auth (slice 5).
+pub mod crew_inference;
+pub mod crew_sandbox;
 pub mod deferred;
 pub mod desktop_notify;
 pub mod device_stats;
@@ -92,8 +107,11 @@ mod worktree_settings;
 
 pub use agent_accounts::{AgentAccounts, AgentAccountsConfig};
 pub use auth::{
-    Auth, AuthConfig, AuthState, AuthUser, OrgMembership, ScreenHint, SignInOptions,
+    Auth, AuthConfig, AuthState, AuthUser, DeviceGrantAuthority, OrgMembership, ProfileTokens,
+    ScreenHint, SignInOptions,
 };
+/// Crew: Scaffold sign-in's configuration and credential types.
+pub use zeron_sync::scaffold_auth;
 pub use change_requests::{ChangeRequestCacheKey, CheckoutChangeRequests};
 pub use diff_sync::{
     CheckoutDiffSync, DiffFileTextPair, DiffSidecar, DiffSnapshot, TreeSnapshot, TurnSnapshot,
@@ -162,7 +180,15 @@ pub struct EngineConfig {
     pub ipc_port: u16,
     pub default_harness: HarnessId,
     pub org_id: Option<String>,
+    /// WorkOS client id — enables real auth; `None` = dev mode (bearer =
+    /// `edge_token`) when that's set (Crew), signed out otherwise.
     pub workos_client_id: Option<String>,
+    /// Crew: the Scaffold authority (`<data_dir>/crew-runtime.json`), which
+    /// replaces WorkOS and dev mode.
+    pub scaffold: Option<scaffold_auth::ScaffoldConfig>,
+    /// Crew: a sandbox host's one-use device grant (never a user credential),
+    /// and the bootstrap file it came in (crew_sandbox.rs).
+    pub device: Option<crew_sandbox::DeviceLaunch>,
 }
 
 pub struct EngineCore {
@@ -194,6 +220,14 @@ pub struct EngineCore {
     updater: std::sync::Mutex<Option<zeron_update::Updater>>,
     updater_wake: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     cloud: std::sync::Mutex<Option<runner::CloudRunner>>,
+    /// Crew: a Scaffold desktop's sandboxes behind the Cloud RPCs.
+    crew_cloud: std::sync::OnceLock<Arc<crew_cloud::CrewCloud>>,
+    /// Crew: the boards a Scaffold desktop's chats lead.
+    crew_board: std::sync::OnceLock<Arc<crew_board::CrewBoard>>,
+    /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+    crew_agent_board: std::sync::OnceLock<Arc<crew_agent_board::CrewAgentBoard>>,
+    /// Crew: a desktop's wakes for sends to sleeping Boat devboxes.
+    devbox_send_wake: std::sync::OnceLock<Arc<devbox_send_wake::DevboxSendWake>>,
     _agent_ledger: zeron_harness::process::registry::Attachment,
     _instance_lock: InstanceLock,
 }
@@ -248,7 +282,11 @@ impl EngineCore {
         let agent_ledger = zeron_harness::process::registry::attach(data_dir);
         zeron_harness::process::registry::sweep_in_background(data_dir);
         let legacy_uploads_root = profile.claim_legacy_uploads_root()?;
-        let device_id = load_or_create_device_id(data_dir)?;
+        // Crew: a sandbox host is the device its grant names.
+        let device_id = match profile.device_id_override() {
+            Some(device) => device.to_owned(),
+            None => load_or_create_device_id(data_dir)?,
+        };
         registry.load_prefs(data_dir);
         let store = Arc::new(DocsStore::open(profile.store_root())?);
         if store.recovery().is_some() {
@@ -258,6 +296,8 @@ impl EngineCore {
         let journal = Arc::new(RunJournal::open(profile.store_root().join("journals"))?);
         let sessions = SessionsEngine::new(device_id.clone(), journal, registry.clone());
         sessions.set_delegations(delegation::Delegations::open(profile.store_root()));
+        // Crew: a Boat devbox's turns run under its TTL (boat_lease.rs).
+        sessions.install_boat_lease(boat_lease::BoatLease::detect());
         let doc_host = DocHost::new(
             store.clone(),
             DocHostConfig {
@@ -316,7 +356,13 @@ impl EngineCore {
                 desktop_notify::post_for(&data_dir, &focus, source, &title, body, session).to_owned()
             });
         }
-        if let Some(edge) = edge.as_ref().filter(|_| !runner::is_cloud_platform()) {
+        // A Cloud machine's token isn't admitted there (edge/src/runner-policy.ts):
+        // it would ask, get a 403, and ask again every 30 s for as long as it's up.
+        // Crew: nor a Scaffold profile's (no plugin keys on Crew's Edge).
+        if let Some(edge) = edge
+            .as_ref()
+            .filter(|_| !runner::is_cloud_platform() && !profile.managed_scaffold())
+        {
             plugins.set_directory(Arc::new(plugins::keys::EdgeDirectory::new(
                 &edge.url,
                 edge.token.clone(),
@@ -383,11 +429,22 @@ impl EngineCore {
             profile.uploads_root(),
             legacy_uploads_root.as_deref(),
         );
+        // (Crew: a Scaffold profile imports nothing implicitly.)
         if profile.scope() != WorkspaceScope::Local
+            && !profile.managed_scaffold()
             && let Some(root) =
                 local_import::marker_grants_read_root(data_dir, profile.org_id(), profile.user_id())
         {
             uploads.add_read_only_root(&root);
+        }
+        // Crew: transcripts an earlier Crew profile import carried name
+        // Crew's uploads folder; they read from the import's copy.
+        if profile.scope() != WorkspaceScope::Local {
+            for (named, served) in
+                local_import::marker_crew_uploads(data_dir, profile.org_id(), profile.user_id())
+            {
+                uploads.add_read_only_alias(&named, &served);
+            }
         }
         doc_host.set_uploads(uploads.clone());
         let agent_accounts_config = AgentAccountsConfig::detect(data_dir);
@@ -397,7 +454,11 @@ impl EngineCore {
             agent_accounts_config.codex_home.clone()
         };
         sessions.set_generated_images(uploads.clone(), codex_home.join("generated_images"));
-        let local_import = (profile.scope() == WorkspaceScope::Synced).then(|| {
+        // Crew: a person's Scaffold profile never imports its data dir's
+        // local profile; a sandbox host's (device credential) imports nothing.
+        let imports = profile.scope() == WorkspaceScope::Synced
+            && (!profile.managed_scaffold() || profile.device_id_override().is_none());
+        let local_import = imports.then(|| {
             local_import::LocalImporter::new(
                 data_dir,
                 &device_id,
@@ -407,6 +468,7 @@ impl EngineCore {
                 profile.store_root().join("journals"),
                 workspace.clone(),
                 uploads.clone(),
+                !profile.managed_scaffold(),
             )
         });
         let agent_accounts =
@@ -438,7 +500,13 @@ impl EngineCore {
         acp_registry::start(data_dir, &registry);
         let harness_updates =
             harness_updates::HarnessUpdateCoordinator::new(data_dir, registry.clone());
-        harness_updates.start();
+        // Crew: a sandbox host checks no agent for updates. Platform installs
+        // them (the host refuses their updates), and a check runs each CLI:
+        // Codex's lays links out of the session's roots there, which refuse
+        // every checkpoint the harness takes, and so every pause.
+        if profile.device_id_override().is_none() {
+            harness_updates.start();
+        }
         sessions.set_titles(TitleGenerator::new(
             workspace.clone(),
             registry.clone(),
@@ -479,6 +547,10 @@ impl EngineCore {
             updater: std::sync::Mutex::new(None),
             updater_wake: std::sync::Mutex::new(None),
             cloud: std::sync::Mutex::new(None),
+            crew_cloud: std::sync::OnceLock::new(),
+            crew_board: std::sync::OnceLock::new(),
+            crew_agent_board: std::sync::OnceLock::new(),
+            devbox_send_wake: std::sync::OnceLock::new(),
             viewport_focus,
             _agent_ledger: agent_ledger,
             _instance_lock: lock,
@@ -523,6 +595,9 @@ impl EngineCore {
                 .unwrap_or_else(|| "dev-user".into());
             let mut config = AuthConfig::new("http://localhost:27640", std::env::temp_dir());
             config.dev_user_id = dev_user;
+            // Crew: dev auth is only ever explicit — as here, for an embed
+            // that attached none (no authority, no Edge).
+            config.allow_dev_auth = true;
             Auth::new(config)
         })
         .clone()
@@ -580,8 +655,9 @@ impl EngineCore {
 
     pub fn start_host_relay(&self, edge_url: &str) -> zeron_rpc::HostRelay {
         let auth = self.auth();
+        // Crew: pinned to the runtime's verified profile, as its rooms are.
         let mut config =
-            zeron_rpc::HostRelayConfig::new(edge_url, self.device_id.clone(), Arc::new(auth));
+            zeron_rpc::HostRelayConfig::new(edge_url, self.device_id.clone(), auth.for_profile_tokens());
         if runner::is_cloud_platform() {
             config.max_jitter = std::time::Duration::from_millis(100);
             config.on_connected = Some(Arc::new(|| wake_trace::mark(wake_trace::Stage::Relay)));
@@ -640,7 +716,59 @@ impl EngineCore {
         if let Some(broker) = self.credentials() {
             rpc = rpc.with_credentials(broker);
         }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes.
+        if let Some(crew) = self.crew_cloud.get() {
+            rpc = rpc.with_crew_cloud(crew.clone());
+        }
+        if let Some(board) = self.crew_board.get() {
+            rpc = rpc.with_crew_board(board.clone());
+        }
+        if let Some(board) = self.crew_agent_board.get() {
+            rpc = rpc.with_crew_agent_board(board.clone());
+        }
         Arc::new(rpc)
+    }
+
+    /// Crew: attach a Scaffold desktop's sandboxes (before the RPC service is
+    /// built), once.
+    pub fn set_crew_cloud(&self, crew: Arc<crew_cloud::CrewCloud>) {
+        if self.crew_cloud.set(crew.clone()).is_ok() {
+            // (A send to a sandbox host not connected wakes its sandbox.)
+            self.doc_host.set_crew_cloud(&crew);
+            crew.start();
+        }
+    }
+
+    /// Crew: attach a Scaffold desktop's boards (before the RPC service is
+    /// built), once: the kept ones are followed again, and its chats' agents
+    /// are offered the board tools from their next run.
+    pub fn set_crew_board(&self, board: Arc<crew_board::CrewBoard>) {
+        if self.crew_board.set(board.clone()).is_ok() {
+            board.resume();
+            self.sessions.offer_board_tools();
+            // Their pages, for Crew's browser panel (crew_board_page.rs).
+            tokio::spawn(async move {
+                if let Err(error) = board.serve_pages().await {
+                    tracing::warn!(%error, "crew: the boards' pages aren't served");
+                }
+            });
+        }
+    }
+
+    /// Crew: attach native Ashler Agent Board (before building the RPC service), once.
+    pub fn set_crew_agent_board(&self, board: Arc<crew_agent_board::CrewAgentBoard>) {
+        if self.crew_agent_board.set(board.clone()).is_ok() {
+            self.registry.set_crew_agent_board(board.clone());
+            self.sessions.set_crew_agent_board(board);
+        }
+    }
+
+    /// Crew: attach a desktop's devbox wakes, once: a send to a chat on a
+    /// sleeping Boat devbox wakes it (devbox_send_wake.rs).
+    fn set_devbox_send_wake(&self, devboxes: Arc<devbox_send_wake::DevboxSendWake>) {
+        if self.devbox_send_wake.set(devboxes.clone()).is_ok() {
+            self.doc_host.set_devbox_send_wake(&devboxes);
+        }
     }
 
     pub fn disconnect_edge(&self) {
@@ -694,6 +822,22 @@ impl EngineCore {
             self.sessions.forgo_revival();
         }
         self.sessions.shutdown().await;
+        // Crew: managed inference's routes end with the runs; sandbox
+        // observation and attaches stop.
+        crew_inference::shutdown(&self.registry);
+        if let Some(crew) = self.crew_cloud.get() {
+            crew.shutdown();
+        }
+        // Crew: boards stop being followed (the Board's rounds go on).
+        if let Some(board) = self.crew_board.get() {
+            board.shutdown();
+        }
+        if let Some(board) = self.crew_agent_board.get() {
+            board.shutdown();
+        }
+        if let Some(devboxes) = self.devbox_send_wake.get() {
+            devboxes.shutdown();
+        }
         self.terminals.shutdown();
         self.commands.shutdown().await;
         self.sessions.stop_activity_projection().await;
@@ -803,6 +947,25 @@ impl EngineRuntime {
         self.core.shutdown().await;
     }
 
+    /// Crew (Crew main #243): `shutdown` for a host stopped on purpose (a
+    /// signal, the IPC stop): each hosted chat2 room's final tail goes out
+    /// first, so a paused Scaffold sandbox still shows how its last turn ended
+    /// (crew_final_tail.rs). Not for sign-out, whose credentials are revoked.
+    pub async fn shutdown_publishing_tails(&self, limit: std::time::Duration) {
+        self.stop_notifier();
+        self.core
+            .doc_host
+            .checkpoint_relayed_chats_before_stop(std::time::Duration::from_secs(5))
+            .await;
+        // The rooms while their clients exist; then nothing new starts (no
+        // queued row, no relay RPC) while the tails go out.
+        let tails = self.core.doc_host.final_tails();
+        self.core.doc_host.pause_all_queues();
+        self.disconnect_edge();
+        self.core.doc_host.publish_final_tails(tails, limit).await;
+        self.core.shutdown().await;
+    }
+
     fn stop_notifier(&self) {
         if let Some(task) = self
             .notifier
@@ -831,7 +994,12 @@ impl Engine {
     }
 
     pub async fn build_auth(config: &EngineConfig) -> Auth {
+        // Crew: a Scaffold authority is this engine's; no Cloud runner then.
+        let crew = config.scaffold.is_some() || config.device.is_some();
         match runner::RunnerIdentity::load(&config.data_dir) {
+            Ok(Some(_)) if crew => {
+                tracing::warn!("a Scaffold authority is configured; ignoring runner.json");
+            }
             Ok(Some(identity)) => {
                 let auth_config = AuthConfig::new(identity.edge_url(), config.data_dir.clone());
                 return Auth::new_runner(auth_config, Arc::new(identity));
@@ -841,28 +1009,57 @@ impl Engine {
         }
         let mut auth_config = AuthConfig::new(config.edge_url.clone(), config.data_dir.clone());
         auth_config.workos_client_id = config.workos_client_id.clone();
+        auth_config.scaffold = config.scaffold.clone();
+        auth_config.device = config.device.as_ref().map(|launch| launch.grant.clone());
+        // Crew: dev mode only with an explicit development bearer.
+        auth_config.allow_dev_auth = config
+            .edge_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
         if let Ok(base) = std::env::var("ZERON_WORKOS_API_BASE")
             && !base.trim().is_empty()
         {
             auth_config.workos_api_base = base;
         }
-        auth_config.callback_port = Some(
-            std::env::var("ZERON_CALLBACK_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(27641),
-        );
+        // Crew: Scaffold registers each sign-in's exact loopback redirect,
+        // on a port of the moment's choosing, or the one `ZERON_CALLBACK_PORT`
+        // names, as Crew's does: a devbox signs in through a forward of a
+        // port fixed beforehand (ashler-platform `skills/devbox`).
+        let named_port = std::env::var("ZERON_CALLBACK_PORT").ok().and_then(|p| p.parse().ok());
+        auth_config.callback_port = Some(if crew { named_port.unwrap_or(0) } else { named_port.unwrap_or(27641) });
         if let Some(token) = &config.edge_token {
             auth_config.dev_user_id = token.clone();
         }
-        Auth::new(auth_config)
+        let auth = Auth::new(auth_config);
+        // Crew: a retained Scaffold credential is verified before a profile
+        // is chosen (no network otherwise), and a sandbox host's bootstrap
+        // is gone once its grant is.
+        auth.verify_retained_scaffold().await;
+        crew_sandbox::consume_bootstrap(&auth, config.device.as_ref());
+        auth
     }
 
     pub fn initial_workspace_scope(auth: &Auth) -> WorkspaceScope {
         if auth.is_runner() {
             WorkspaceScope::Synced
+        } else if auth.scaffold_enabled() {
+            // Crew: a retained (or just verified) Scaffold credential, or a
+            // device host, is synced; else local until a sign-in and restart.
+            if auth.device_mode()
+                || auth.loaded_scaffold_session()
+                || auth.verified_scaffold_session().is_some()
+            {
+                WorkspaceScope::Synced
+            } else {
+                WorkspaceScope::Local
+            }
         } else if !auth.workos_enabled() {
-            WorkspaceScope::Development
+            // Crew: development only where dev auth is explicitly allowed.
+            if auth.dev_enabled() {
+                WorkspaceScope::Development
+            } else {
+                WorkspaceScope::Local
+            }
         } else if auth.loaded_workos_session() && !auth.keeps_chats_local() {
             WorkspaceScope::Synced
         } else {
@@ -897,6 +1094,14 @@ impl Engine {
                 )))
             }
             WorkspaceScope::Synced => {
+                // Crew: only a verified Scaffold identity opens its profile;
+                // a retained one still being verified (an outage) waits.
+                if auth.scaffold_enabled() {
+                    if auth.pending_scaffold_verification() {
+                        return Ok(None);
+                    }
+                    return EngineProfile::scaffold(&config.data_dir, auth).map(Some);
+                }
                 let state = auth.state();
                 let Some(user) = state.user() else {
                     return Err(EngineError::Other(
@@ -959,6 +1164,12 @@ impl Engine {
         profile: EngineProfile,
         lock: Option<InstanceLock>,
     ) -> anyhow::Result<EngineRuntime> {
+        // Crew: a Scaffold profile opens only as the identity it was resolved
+        // for, and its network credentials stay pinned to that identity.
+        if profile.scaffold_profile_key() != auth.verified_profile_key().as_deref() {
+            anyhow::bail!("Crew profile authority changed during initialization");
+        }
+        let tokens = auth.for_profile_tokens();
         let edge_enabled = match profile.scope() {
             WorkspaceScope::Local => false,
             WorkspaceScope::Synced => {
@@ -976,14 +1187,21 @@ impl Engine {
         if edge_enabled {
             zeron_sync::net_path::spawn_path_monitor();
         }
-        let device_id = load_or_create_device_id(profile.device_root())?;
+        let device_id = match profile.device_id_override() {
+            Some(device) => device.to_owned(),
+            None => load_or_create_device_id(profile.device_root())?,
+        };
         let edge = edge_enabled.then(|| {
-            EdgeConfig::new(config.edge_url.clone(), Arc::new(auth.clone())).with_device(device_id)
+            EdgeConfig::new(config.edge_url.clone(), tokens.clone()).with_device(device_id)
         });
 
         let preview_org = profile.org_id().to_string();
         let device_root = profile.device_root().to_path_buf();
+        let store_root = profile.store_root().to_path_buf();
         let registry = Arc::new(default_registry());
+        // Crew: a Scaffold engine's agents run on Agent Auth only, from the
+        // first spawn on (boot recovery's too).
+        let crew = crew_inference::install(config, &auth, tokens.clone(), &registry);
         if auth.runner_identity().is_some() {
             registry.expect_run_environment();
         }
@@ -1003,6 +1221,48 @@ impl Engine {
             )?,
         };
         core.set_auth(auth.clone());
+        if let Some(crew) = &crew {
+            crew.follow_workspace(core.workspace.clone());
+            // Its own logins are its own-login agents' alone (crew_accounts.rs).
+            core.agent_accounts.scope_to(crew.own_logins());
+        }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs).
+        let sandbox_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();
+        if edge_enabled
+            && let Some(sandboxes) =
+                crew_cloud::CrewCloud::install(config, &auth, sandbox_tokens, core.workspace.clone(), &store_root)
+        {
+            if let Some(crew) = &crew {
+                sandboxes.set_crew_inference(crew.clone());
+            }
+            core.set_crew_cloud(sandboxes);
+        }
+        // Crew: its chats lead Scaffold's Board with the same sign-in
+        // (crew_board.rs).
+        let board_tokens: Arc<dyn zeron_rpc::TokenSource> = tokens.clone();
+        if edge_enabled
+            && let Some(board) =
+                crew_board::CrewBoard::install(config, &auth, board_tokens, core.workspace.clone(), &store_root)
+        {
+            core.set_crew_board(board);
+        }
+        // Crew: native Ashler Agent Board (desktop Crew only; suppressed on sandbox/cloud).
+        if let Some(board) = crew_agent_board::CrewAgentBoard::install(config, &auth) {
+            // Each message to the chats it's about, scored on the Crew Edge
+            // (crew_board_routing.rs); an Edge that doesn't route answers so,
+            // and every chat gets it as before.
+            if edge_enabled {
+                board.enable_routing(
+                    Arc::new(crew_board_routing::EdgeBoardScorer::new(auth.clone())),
+                    crew_board_routing::chat_candidates(core.workspace.clone(), core.sessions.clone()),
+                );
+                // What goes to the person's Cloud chats is handed to their
+                // sandboxes, in the chats' docs (crew_board_handed.rs).
+                board
+                    .enable_cloud_delivery(crew_board_routing::doc_hand_off(core.doc_host.clone()));
+            }
+            core.set_crew_agent_board(board);
+        }
         core.registry
             .set_commit_credit(Arc::new(commit_credit::CommitCredit::open(
                 &config.data_dir,
@@ -1117,7 +1377,7 @@ impl Engine {
         let preview_signaling = edge_enabled.then(|| zeron_preview::signaling::Config {
             edge_url: config.edge_url.clone(),
             org_id: preview_org,
-            tokens: Arc::new(auth.clone()),
+            tokens: tokens.clone(),
         });
         tokio::task::yield_now().await;
         core.previews.start(projects, preview_signaling).await?;
@@ -1127,6 +1387,10 @@ impl Engine {
             config.edge_url.trim_end_matches('/')
         ));
         zeron_update::channel::set_data_dir(&config.data_dir);
+        // Crew: the app's engine reads Crew's private feed with its sign-in.
+        if let Some(feed) = auth.crew_release_feed() {
+            zeron_update::crew::configure(feed);
+        }
         let updater = zeron_update::Updater::spawn(config.edge_url.clone(), Some(quiescent));
         updater.follow_wakes(zeron_sync::wake::subscribe());
         let version_change_docs = core.doc_host.downgrade();
@@ -1162,7 +1426,7 @@ impl Engine {
 
         let host_relay = edge.as_ref().map(|edge| {
             let mut link_config =
-                zeron_rpc::LinkCacheConfig::new(edge.url.clone(), Arc::new(auth.clone()));
+                zeron_rpc::LinkCacheConfig::new(edge.url.clone(), tokens.clone());
             let workspace_for_liveness = core.workspace.clone();
             link_config.liveness = Some(Arc::new(move |device_id: &str| {
                 workspace_for_liveness.peer_liveness(device_id)
@@ -1179,6 +1443,13 @@ impl Engine {
                 .set_peer_alive_hook(Arc::new(move |device_id: &str| {
                     links_for_presence.reset_cooldown(device_id);
                 }));
+            // Crew: a send to a chat on a sleeping Boat devbox wakes it
+            // (devbox_send_wake.rs).
+            if let Some(devboxes) =
+                devbox_send_wake::DevboxSendWake::install(config, &auth, core.workspace.clone(), links.clone())
+            {
+                core.set_devbox_send_wake(devboxes);
+            }
             core.set_links(links);
             core.start_host_relay(&edge.url)
         });
@@ -1199,7 +1470,13 @@ impl Engine {
 
         std::fs::create_dir_all(&config.data_dir)?;
         update_trial::boot(&config.data_dir)?;
-        if let Some(identity) = runner::bootstrap(&config.data_dir, &config.edge_url).await? {
+        // Crew: never with a Scaffold authority.
+        let runner_identity = if config.scaffold.is_some() || config.device.is_some() {
+            None
+        } else {
+            runner::bootstrap(&config.data_dir, &config.edge_url).await?
+        };
+        if let Some(identity) = runner_identity {
             wake_trace::enable(&config.data_dir);
             if identity.edge_url() != config.edge_url.trim_end_matches('/') {
                 tracing::info!(edge = %identity.edge_url(), "runner: using the edge this device enrolled with");
@@ -1215,11 +1492,35 @@ impl Engine {
             runner::set_session(session);
             wake_update::arm();
         }
+        // Kept across verification and assembly, so a stop meanwhile is heard.
+        // Crew: from here, before a sandbox host's device grant is exchanged:
+        // a stop while the engine starts then ends it cleanly once its
+        // credential is durable, never by the signal's default.
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         let auth = Self::build_auth(&config).await;
         let mut auth_state = auth.watch_state();
         let workspace_scope = Self::initial_workspace_scope(&auth);
         let mut profile = Self::resolve_profile(&config, &auth, workspace_scope)?;
         let _refresh_loop = auth.spawn_refresh_loop();
+
+        // Crew: a retained Scaffold credential is workspace intent, not
+        // authorization. While an outage holds up its verification, the
+        // refresh loop retries it; a daemon neither prompts nor opens the
+        // local workspace meanwhile.
+        while profile.is_none() && auth.pending_scaffold_verification() {
+            tokio::select! {
+                changed = auth_state.changed() => {
+                    changed.map_err(|_| EngineError::Other("authentication state closed before managed verification".into()))?;
+                }
+                result = &mut shutdown => {
+                    result?;
+                    _refresh_loop.abort();
+                    return Ok(());
+                }
+            }
+            profile = Self::resolve_profile(&config, &auth, workspace_scope)?;
+        }
 
         if workspace_scope == WorkspaceScope::Synced && profile.is_none() {
             terminal_sign_in(&auth).await?;
@@ -1262,7 +1563,7 @@ impl Engine {
         );
 
         tokio::select! {
-            result = shutdown_signal() => {
+            result = &mut shutdown => {
                 zeron_update::transaction::note_trial_interrupted();
                 result?
             }
@@ -1285,7 +1586,10 @@ impl Engine {
             .auth()
             .quiesce_refresh(std::time::Duration::from_secs(10))
             .await;
-        runtime.shutdown().await;
+        // Crew: hosted chats' final tails first (a sign-out above already
+        // revoked reachability, and publishes none), within the Scaffold
+        // harness's 30 s clean-exit wait.
+        runtime.shutdown_publishing_tails(std::time::Duration::from_secs(5)).await;
         Ok(())
     }
 }
@@ -1324,19 +1628,25 @@ async fn wait_for_signed_out(state: &mut tokio::sync::watch::Receiver<AuthState>
     }
 }
 
-async fn shutdown_signal() -> std::io::Result<()> {
+/// Crew: the handlers are installed when this is called, not when it's first
+/// polled, so a signal that comes in between is the future's to report
+/// (Scaffold's runner stops a sandbox host with SIGTERM, and wants exit 0).
+fn shutdown_signal() -> impl std::future::Future<Output = std::io::Result<()>> {
     #[cfg(unix)]
     {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = sigterm.recv() => Ok(()),
+        use tokio::signal::unix::{SignalKind, signal};
+        let handlers = signal(SignalKind::terminate()).and_then(|term| Ok((term, signal(SignalKind::interrupt())?)));
+        async move {
+            let (mut sigterm, mut sigint) = handlers?;
+            tokio::select! {
+                _ = sigint.recv() => Ok(()),
+                _ = sigterm.recv() => Ok(()),
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await
+        tokio::signal::ctrl_c()
     }
 }
 
@@ -1353,10 +1663,15 @@ pub async fn serve_ipc(
     )))
 }
 
+///
+/// Crew: with a Scaffold authority the browser comes back to this engine's
+/// loopback, so nothing is pasted and stdin is never read (a blocking read
+/// would keep the runtime from ending after sign-in).
 pub async fn terminal_sign_in(auth: &Auth) -> Result<(), EngineError> {
     use std::io::IsTerminal;
     let interactive = std::io::stdin().is_terminal();
     let mut state_rx = auth.watch_state();
+    let mut sign_in_started = false;
     let mut stdin_reader: Option<tokio::task::JoinHandle<()>> = None;
     let mut org_reader: Option<tokio::task::JoinHandle<()>> = None;
     loop {
@@ -1385,26 +1700,31 @@ pub async fn terminal_sign_in(auth: &Auth) -> Result<(), EngineError> {
                         "not signed in — run `zeron login` on this machine first".into(),
                     ));
                 }
-                if stdin_reader.is_none() {
-                    let url = auth.start_headless_sign_in();
+                if !sign_in_started {
+                    let url = auth.start_headless_sign_in().await?;
+                    sign_in_started = true;
                     println!("Sign in to Zeron:\n\n  {url}\n");
-                    println!("Then paste the code shown in the browser here and press enter.");
-                    let auth = auth.clone();
-                    stdin_reader = Some(tokio::spawn(async move {
-                        loop {
-                            let Some(line) = read_stdin_line().await else {
-                                return;
-                            };
-                            let pasted = line.trim();
-                            if pasted.is_empty() {
-                                continue;
+                    if auth.scaffold_enabled() {
+                        println!("Finish signing in in your browser; this continues on its own.");
+                    } else {
+                        println!("Then paste the code shown in the browser here and press enter.");
+                        let auth = auth.clone();
+                        stdin_reader = Some(tokio::spawn(async move {
+                            loop {
+                                let Some(line) = read_stdin_line().await else {
+                                    return;
+                                };
+                                let pasted = line.trim();
+                                if pasted.is_empty() {
+                                    continue;
+                                }
+                                match auth.complete_sign_in(pasted).await {
+                                    Ok(()) => return,
+                                    Err(err) => println!("Sign-in failed: {err}"),
+                                }
                             }
-                            match auth.complete_sign_in(pasted).await {
-                                Ok(()) => return,
-                                Err(err) => println!("Sign-in failed: {err}"),
-                            }
-                        }
-                    }));
+                        }));
+                    }
                 }
             }
         }

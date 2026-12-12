@@ -175,6 +175,11 @@ pub struct HarnessRegistry {
     run_environment_ready: tokio::sync::watch::Sender<bool>,
     account_environment: Mutex<Option<Arc<dyn RunEnvironment>>>,
     commit_credit: std::sync::OnceLock<Arc<crate::commit_credit::CommitCredit>>,
+    /// Crew: managed inference, the only run environment once set
+    /// ([`crate::crew_inference`]).
+    pub(crate) crew: std::sync::OnceLock<Arc<crate::crew_inference::CrewInference>>,
+    /// Crew: native Ashler Agent Board env suppression & context ([`crate::crew_agent_board`]).
+    crew_agent_board: std::sync::OnceLock<Arc<crate::crew_agent_board::CrewAgentBoard>>,
     catalog_publisher: std::sync::OnceLock<Arc<dyn CatalogPublisher>>,
     cloud_choices: std::sync::OnceLock<Box<CloudChoices>>,
 }
@@ -219,13 +224,23 @@ impl HarnessRegistry {
         id: HarnessId,
         lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     ) -> Result<Vec<zeron_proto::Model>, HarnessError> {
+        // Crew: only what managed inference runs is asked for its models.
+        let crew = self.crew.get().cloned();
+        if let Some(crew) = &crew {
+            crew.serves(id).map_err(HarnessError::Protocol)?;
+        }
         let harness = self.resolve(id)?;
-        tokio::spawn(async move {
+        let models = tokio::spawn(async move {
             let _lease = lease;
             harness.models().await
         })
         .await
-        .map_err(|error| HarnessError::Protocol(format!("model discovery task failed: {error}")))?
+        .map_err(|error| HarnessError::Protocol(format!("model discovery task failed: {error}")))??;
+        // Crew: the harness's own models, as Agent Auth runs them.
+        match crew {
+            Some(crew) => crew.offer(id, models).await.map_err(HarnessError::Protocol),
+            None => Ok(models),
+        }
     }
 
     pub async fn discover_commands(
@@ -277,6 +292,8 @@ impl HarnessRegistry {
             run_environment_ready: tokio::sync::watch::channel(true).0,
             account_environment: Mutex::new(None),
             commit_credit: std::sync::OnceLock::new(),
+            crew: std::sync::OnceLock::new(),
+            crew_agent_board: std::sync::OnceLock::new(),
             catalog_publisher: std::sync::OnceLock::new(),
             cloud_choices: std::sync::OnceLock::new(),
         }
@@ -302,6 +319,10 @@ impl HarnessRegistry {
     }
 
     fn environments(&self) -> Vec<Arc<dyn RunEnvironment>> {
+        // Crew: managed inference is the only one (no pins, no own logins).
+        if let Some(crew) = self.crew.get() {
+            return vec![crew.clone() as Arc<dyn RunEnvironment>];
+        }
         [&self.run_environment, &self.account_environment]
             .into_iter()
             .filter_map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).clone())
@@ -310,6 +331,10 @@ impl HarnessRegistry {
 
     pub fn set_commit_credit(&self, credit: Arc<crate::commit_credit::CommitCredit>) {
         let _ = self.commit_credit.set(credit);
+    }
+
+    pub fn set_crew_agent_board(&self, board: Arc<crate::crew_agent_board::CrewAgentBoard>) {
+        let _ = self.crew_agent_board.set(board);
     }
 
     pub fn commit_credit(&self) -> Option<&Arc<crate::commit_credit::CommitCredit>> {
@@ -334,6 +359,9 @@ impl HarnessRegistry {
         }
         if let Some(credit) = self.commit_credit.get() {
             credit.apply(&mut request.env);
+        }
+        if let Some(board) = self.crew_agent_board.get() {
+            board.apply_run_env(&mut request.env);
         }
         if let Some(publisher) = self.catalog_publisher.get() {
             publisher.prepared(harness, &request.env);
@@ -1164,6 +1192,8 @@ fn full_registry() -> HarnessRegistry {
         Box::new(|| zeron_harness::MuseHarness::new().installed()),
         Box::new(|| Ok(Arc::new(zeron_harness::MuseHarness::new()) as Arc<dyn Harness>)),
     );
+    // Crew: OMP, Crew's build of the Pi coding agent, on its own RPC driver (crates/harness/src/crew_omp).
+    registry.register(Arc::new(zeron_harness::OmpHarness::new()));
     registry
 }
 
@@ -1271,7 +1301,9 @@ mod tests {
                 HarnessId::Pi,
                 HarnessId::Opencode,
                 HarnessId::Antigravity,
-                HarnessId::Muse
+                HarnessId::Muse,
+                // Crew: OMP.
+                HarnessId::Omp
             ]
         );
         assert!(registry.resolve(HarnessId::Mock).is_ok());

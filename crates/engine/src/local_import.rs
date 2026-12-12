@@ -1,8 +1,13 @@
+//! [`marker_crew_uploads`] remains solely to honor read-only upload aliases
+//! already recorded in `{data_dir}/local-import.json` from completed one-time
+//! Crew 0.2 imports.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zeron_doc::RegistryDoc;
+use zeron_proto::{Chat, Space};
 use zeron_sync::DocsStore;
 
 use crate::EngineError;
@@ -33,6 +38,19 @@ struct MarkerEntry {
     imported_at_ms: i64,
     imported_chats: usize,
     imported_spaces: usize,
+    /// A Crew import: the copy it read. Absent for the local profile's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crew_copy: Option<PathBuf>,
+    /// A Crew import: the uploads folder its transcripts name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crew_uploads_root: Option<PathBuf>,
+}
+
+impl MarkerEntry {
+    /// The entry of `(org, user)`'s local-profile import (`crew_copy` absent).
+    fn is_for(&self, org_id: &str, user_id: &str) -> bool {
+        self.org_id == org_id && self.user_id == user_id && self.crew_copy.is_none()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +91,7 @@ pub struct LocalImporter {
     inner: Arc<ImporterInner>,
 }
 
+#[derive(Clone)]
 struct ImporterInner {
     data_dir: PathBuf,
     device_id: String,
@@ -82,6 +101,9 @@ struct ImporterInner {
     target_journals: PathBuf,
     workspace: WorkspaceHost,
     uploads: Uploads,
+    /// Whether this data dir's local profile may be imported. Crew: a
+    /// Scaffold profile imports nothing implicitly.
+    local_profile: bool,
 }
 
 impl LocalImporter {
@@ -95,6 +117,7 @@ impl LocalImporter {
         target_journals: PathBuf,
         workspace: WorkspaceHost,
         uploads: Uploads,
+        local_profile: bool,
     ) -> Self {
         Self {
             inner: Arc::new(ImporterInner {
@@ -106,8 +129,15 @@ impl LocalImporter {
                 target_journals,
                 workspace,
                 uploads,
+                local_profile,
             }),
         }
+    }
+
+    /// Whether this runtime imports its data dir's local profile (the
+    /// `LocalImportStatus` / `ImportLocalWorkspace` pair).
+    pub fn imports_local_profile(&self) -> bool {
+        self.inner.local_profile
     }
 
     fn source_root(&self) -> PathBuf {
@@ -147,7 +177,7 @@ impl LocalImporter {
         self.load_marker_locked()
             .imports
             .iter()
-            .any(|e| e.org_id == self.inner.org_id && e.user_id == self.inner.user_id)
+            .any(|e| e.is_for(&self.inner.org_id, &self.inner.user_id))
     }
 
     fn record_import(&self, chats: usize, spaces: usize) -> Result<(), EngineError> {
@@ -155,13 +185,15 @@ impl LocalImporter {
         let mut marker = self.load_marker_locked();
         marker
             .imports
-            .retain(|e| !(e.org_id == self.inner.org_id && e.user_id == self.inner.user_id));
+            .retain(|e| !e.is_for(&self.inner.org_id, &self.inner.user_id));
         marker.imports.push(MarkerEntry {
             org_id: self.inner.org_id.clone(),
             user_id: self.inner.user_id.clone(),
             imported_at_ms: crate::now_ms(),
             imported_chats: chats,
             imported_spaces: spaces,
+            crew_copy: None,
+            crew_uploads_root: None,
         });
         let bytes = serde_json::to_vec_pretty(&marker)
             .map_err(|err| EngineError::Other(format!("marker serialize: {err}")))?;
@@ -198,29 +230,36 @@ impl LocalImporter {
 
     pub fn status(&self) -> Result<LocalImportStatus, EngineError> {
         let imported_before = self.imported_before();
-        let Some((_, registry)) = self.open_source()? else {
+        let Some((store, registry)) = self.open_source()? else {
             return Ok(LocalImportStatus {
                 available_chats: 0,
                 available_spaces: 0,
                 imported_before,
             });
         };
-        let mut available_chats = 0;
-        for chat in registry.read_chats()? {
-            if self.inner.workspace.chat(&chat.id)?.is_none() {
-                available_chats += 1;
-            }
-        }
-        let mut available_spaces = 0;
-        for space in registry.read_spaces()? {
-            if self.inner.workspace.space(&space.id)?.is_none() {
-                available_spaces += 1;
-            }
-        }
+        let plan = self.plan(&store, &registry)?;
         Ok(LocalImportStatus {
-            available_chats,
-            available_spaces,
+            available_chats: plan.chats.len(),
+            available_spaces: plan.spaces.len(),
             imported_before,
+        })
+    }
+
+    /// The rows a run writes, as it writes them, decided before it writes
+    /// any: everything the target lacks from the local profile.
+    fn plan(&self, _source: &DocsStore, registry: &RegistryDoc) -> Result<Plan, EngineError> {
+        let spaces = registry.read_spaces()?;
+        let chats = registry.read_chats()?;
+        let (total_chats, total_spaces) = (chats.len(), spaces.len());
+        let have_chat = |id: &str| matches!(self.inner.workspace.chat(id), Ok(Some(_)));
+        let have_space = |id: &str| matches!(self.inner.workspace.space(id), Ok(Some(_)));
+        let chats: Vec<Chat> = chats.into_iter().filter(|chat| !have_chat(&chat.id)).collect();
+        let spaces: Vec<Space> = spaces.into_iter().filter(|space| !have_space(&space.id)).collect();
+        Ok(Plan {
+            skipped_chats: total_chats - chats.len(),
+            skipped_spaces: total_spaces - spaces.len(),
+            chats,
+            spaces,
         })
     }
 
@@ -244,19 +283,12 @@ impl LocalImporter {
 
         let mut errors: Vec<String> = Vec::new();
 
-        let spaces = registry.read_spaces()?;
-        let chats = registry.read_chats()?;
-        let (total_chats, total_spaces) = (chats.len(), spaces.len());
-        let pending_chats: Vec<_> = chats
-            .into_iter()
-            .filter(|chat| !matches!(self.inner.workspace.chat(&chat.id), Ok(Some(_))))
-            .collect();
-        let pending_spaces: Vec<_> = spaces
-            .into_iter()
-            .filter(|space| !matches!(self.inner.workspace.space(&space.id), Ok(Some(_))))
-            .collect();
-        let skipped_chats = total_chats - pending_chats.len();
-        let skipped_spaces = total_spaces - pending_spaces.len();
+        let Plan {
+            spaces: pending_spaces,
+            chats: pending_chats,
+            skipped_chats,
+            skipped_spaces,
+        } = self.plan(&source_store, &registry)?;
 
         emit(ImportEvent::Start {
             chats: pending_chats.len(),
@@ -302,9 +334,7 @@ impl LocalImporter {
             });
 
         if self.source_uploads().is_dir() {
-            self.inner
-                .uploads
-                .add_read_only_root(&self.source_uploads());
+            self.inner.uploads.add_read_only_root(&self.source_uploads());
         }
         if let Err(err) = self.record_import(imported_chats, imported_spaces) {
             errors.push(format!("import marker: {err}"));
@@ -328,16 +358,7 @@ impl LocalImporter {
         chat: &zeron_proto::Chat,
         source_journals: &Path,
     ) -> Result<bool, EngineError> {
-        if let Some(bytes) = source_store.load_snapshot(&chat.id)?
-            && !self.inner.target_store.has_snapshot(&chat.id)?
-        {
-            self.inner.target_store.save_snapshot_with_cursor(
-                &chat.id,
-                &bytes,
-                0,
-                CHAT2_DOC_EPOCH,
-            )?;
-        }
+        self.import_doc(source_store, &chat.id)?;
 
         let src_files = journal_paths(source_journals, &chat.id)?;
         let dst_files = journal_paths(&self.inner.target_journals, &chat.id)?;
@@ -350,6 +371,27 @@ impl LocalImporter {
         self.inner.workspace.import_chat_row(&row)?;
         Ok(copied)
     }
+
+    /// Copy one doc's snapshot into the target in born-chat2 shape, unless
+    /// the target has it already.
+    fn import_doc(&self, source_store: &DocsStore, doc_id: &str) -> Result<(), EngineError> {
+        if let Some(bytes) = source_store.load_snapshot(doc_id)?
+            && !self.inner.target_store.has_snapshot(doc_id)?
+        {
+            self.inner
+                .target_store
+                .save_snapshot_with_cursor(doc_id, &bytes, 0, CHAT2_DOC_EPOCH)?;
+        }
+        Ok(())
+    }
+}
+
+/// The rows a run writes ([`LocalImporter::plan`]).
+struct Plan {
+    spaces: Vec<Space>,
+    chats: Vec<Chat>,
+    skipped_chats: usize,
+    skipped_spaces: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -514,7 +556,29 @@ pub fn marker_grants_read_root(data_dir: &Path, org_id: &str, user_id: &str) -> 
     let hit = marker
         .imports
         .iter()
-        .any(|e| e.org_id == org_id && e.user_id == user_id);
+        .any(|e| e.is_for(org_id, user_id));
     let uploads = data_dir.join("profiles").join("local").join("uploads");
     (hit && uploads.is_dir()).then_some(uploads)
+}
+
+/// The uploads aliases recorded Crew imports grant the synced profile
+/// `(org, user)`: the folder their transcripts name, and their copy's
+/// `uploads/` it reads from ([`Uploads::add_read_only_alias`]).
+/// `EngineCore::assemble` calls this on every account-scoped boot.
+pub fn marker_crew_uploads(data_dir: &Path, org_id: &str, user_id: &str) -> Vec<(PathBuf, PathBuf)> {
+    let Some(marker) = std::fs::read_to_string(data_dir.join(MARKER_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Marker>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    marker
+        .imports
+        .into_iter()
+        .filter(|e| e.org_id == org_id && e.user_id == user_id)
+        .filter_map(|e| {
+            let served = e.crew_copy?.join("uploads");
+            served.is_dir().then_some((e.crew_uploads_root?, served))
+        })
+        .collect()
 }

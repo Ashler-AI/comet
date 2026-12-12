@@ -47,7 +47,7 @@ fn antigravity_binary() -> PathBuf {
         return PathBuf::from(path);
     }
     let home = std::env::var("HOME").expect("HOME set");
-    for version in ["1.5.24", "1.5.15"] {
+    for version in ["1.5.24", "1.5.22", "1.5.15"] {
         let unified = PathBuf::from(&home)
             .join(".zeron/adapters/antigravity-acp")
             .join(version)

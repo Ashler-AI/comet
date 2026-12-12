@@ -4,7 +4,14 @@ local locale = require("@self/locale")
 
 local M = {}
 
-M.hidden = ui.persist("private_text_hidden", true)
+-- Crew: addresses show plainly by default, while Settings → General's
+-- "Hide email addresses" switch can still turn blurring on.
+local CREW = ui.shared("crew", false):peek() == true
+
+-- Whether addresses are hidden: Settings → General's switch (kept across
+-- launches). On by default in Zeron, off by default in Crew. (Its own key:
+-- a switch saved off before hiding was the default doesn't carry over.)
+M.hidden = ui.persist("private_text_hidden", not CREW)
 
 local ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 local KEEP = "[@%.%-_+]"

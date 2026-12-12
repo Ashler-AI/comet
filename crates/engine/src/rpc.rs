@@ -1,4 +1,5 @@
 mod agent_gate;
+mod crew_devbox;
 mod device_stats;
 mod remote_plugins;
 mod voice_chat;
@@ -122,6 +123,12 @@ struct SetHarnessUpdatePolicyParams {
 struct QueueCommandParams {
     chat_id: String,
     command: SessionCommandPayload,
+    /// Crew: the caller's own id for the command (queued once under it),
+    /// and for an interrupt the turn it stops (crew_commands.rs).
+    #[serde(default)]
+    command_id: Option<String>,
+    #[serde(default)]
+    expected_turn_id: Option<String>,
     #[serde(default)]
     transfers: Vec<crate::uploads::AttachmentTransfer>,
 }
@@ -827,6 +834,12 @@ pub struct EngineRpc {
     viewport_focus: crate::desktop_notify::ViewportFocus,
     plugins: Option<crate::plugins::Plugins>,
     mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
+    /// Crew: a Scaffold desktop's sandboxes behind the Cloud RPCs.
+    crew_cloud: Option<std::sync::Arc<crate::crew_cloud::CrewCloud>>,
+    /// Crew: the boards a Scaffold desktop's chats lead.
+    crew_board: Option<std::sync::Arc<crate::crew_board::CrewBoard>>,
+    /// Crew: native Ashler Agent Board enrollment and live inbox delivery.
+    crew_agent_board: Option<std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>>,
     engine_info: EngineInfo,
 }
 
@@ -890,8 +903,47 @@ impl EngineRpc {
             viewport_focus: Default::default(),
             plugins: None,
             mcp_servers: None,
+            crew_cloud: None,
+            crew_board: None,
+            crew_agent_board: None,
             engine_info,
         }
+    }
+
+    /// Crew: attach a Scaffold desktop's sandboxes (crew_cloud.rs).
+    pub fn with_crew_cloud(mut self, crew: std::sync::Arc<crate::crew_cloud::CrewCloud>) -> Self {
+        self.crew_cloud = Some(crew);
+        self
+    }
+
+    /// Crew: attach a Scaffold desktop's boards (crew_board.rs).
+    pub fn with_crew_board(mut self, board: std::sync::Arc<crate::crew_board::CrewBoard>) -> Self {
+        self.crew_board = Some(board);
+        self
+    }
+
+    /// The boards this engine leads, or why it leads none.
+    fn crew_board(&self) -> Result<&std::sync::Arc<crate::crew_board::CrewBoard>, RpcError> {
+        self.crew_board.as_ref().ok_or_else(|| {
+            RpcError::Failed("Scaffold's Board is led from a Crew desktop signed in to Scaffold.".into())
+        })
+    }
+
+    /// Crew: attach native Ashler Agent Board (crew_agent_board.rs).
+    pub fn with_crew_agent_board(
+        mut self,
+        board: std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>,
+    ) -> Self {
+        self.crew_agent_board = Some(board);
+        self
+    }
+
+    fn crew_agent_board(
+        &self,
+    ) -> Result<&std::sync::Arc<crate::crew_agent_board::CrewAgentBoard>, RpcError> {
+        self.crew_agent_board
+            .as_ref()
+            .ok_or_else(|| RpcError::Capability("crew.agent_board_unavailable".into()))
     }
 
     pub fn with_plugins(mut self, plugins: crate::plugins::Plugins) -> Self {
@@ -984,6 +1036,9 @@ impl EngineRpc {
             return CloudClient::unavailable();
         };
         let org_id = match &self.auth {
+            // Crew: no Zeron Cloud or vault with a Scaffold authority (and
+            // never its bearer to those routes).
+            Some(auth) if auth.scaffold_enabled() => return CloudClient::unavailable(),
             Some(auth) if auth.workos_enabled() => match auth.state() {
                 crate::auth::AuthState::SignedIn {
                     org_id: Some(org_id),
@@ -1013,6 +1068,37 @@ impl EngineRpc {
                         && device.supports(zeron_proto::capabilities::PROVIDER_SWITCH_V1)
                 })
             })
+    }
+
+    /// Board routing: what's sent from here to a Cloud chat goes on its
+    /// routing card. Its turns start in its sandbox, so this is how a
+    /// desktop learns what it's asked (crew_agent_board.rs `note_sent_prompt`).
+    fn note_cloud_prompt(&self, chat_id: &str, prompt: &str) {
+        let Some(board) = self.sessions.crew_agent_board() else {
+            return;
+        };
+        let cloud = self
+            .workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| crate::crew_cloud::is_sandbox_host(&chat.device_id));
+        if !cloud {
+            return;
+        }
+        board.note_sent_prompt(chat_id, prompt, || {
+            // The chat's first prompt while its transcript has no word from
+            // the person yet.
+            self.doc_host
+                .open(chat_id)
+                .ok()
+                .and_then(|handle| handle.doc().read_entries_shared().ok())
+                .is_some_and(|entries| {
+                    !entries
+                        .iter()
+                        .any(|entry| entry.role == zeron_doc::MessageRole::User)
+                })
+        });
     }
 
     fn delete_cloud_machines(&self, chat_ids: Vec<String>) {
@@ -1062,6 +1148,11 @@ impl EngineRpc {
             }
             params
         };
+        // Crew: a Scaffold sandbox runs OMP, on this engine's own catalog.
+        let harnesses = match self.crew_cloud {
+            Some(_) => crate::crew_cloud::HARNESSES,
+            None => crate::registry::CLOUD_HARNESS_IDS,
+        };
         match method {
             methods::LIST_HARNESSES => {
                 let ready = crate::cloud_accounts::ready_harnesses(&self.cloud()).await;
@@ -1069,7 +1160,7 @@ impl EngineRpc {
                     .registry
                     .descriptors()
                     .into_iter()
-                    .filter(|d| crate::registry::CLOUD_HARNESS_IDS.contains(&d.id))
+                    .filter(|d| harnesses.contains(&d.id))
                     .map(|mut d| {
                         d.installed = true;
                         d.enabled = Some(ready.as_ref().is_none_or(|ready| ready.contains(&d.id)));
@@ -1083,11 +1174,53 @@ impl EngineRpc {
                     Ok(p) => p,
                     Err(e) => return Some(Err(e)),
                 };
-                if !crate::registry::CLOUD_HARNESS_IDS.contains(&p.harness) {
-                    return Some(Err(RpcError::Failed(format!(
-                        "{} doesn't run on Cloud",
-                        zeron_proto::providers::provider_name(p.harness)
-                    ))));
+                if !harnesses.contains(&p.harness) {
+                    return Some(Err(RpcError::Failed(match self.crew_cloud {
+                        Some(_) => "Crew's sandboxes run Claude Code, Codex, OMP and Antigravity".into(),
+                        None => format!(
+                            "{} doesn't run on Cloud",
+                            zeron_proto::providers::provider_name(p.harness)
+                        ),
+                    })));
+                }
+                // Crew: Cloud Antigravity runs on shared Agent Auth accounts in
+                // sandboxes, so desktop local sign-in failure falls back to static
+                // models with `crewAccountId` choices. Other Cloud harnesses use
+                // this engine's own catalog.
+                if self.crew_cloud.is_some() {
+                    if p.harness == HarnessId::Antigravity {
+                        let crew = self.registry.crew_inference();
+                        if let Some(crew) = &crew
+                            && let Err(error) = crew.serves(p.harness)
+                        {
+                            return Some(Err(RpcError::Failed(error)));
+                        }
+                        let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
+                        let harness = match self.registry.resolve(p.harness) {
+                            Ok(harness) => harness,
+                            Err(e) => return Some(Err(RpcError::Failed(e.to_string()))),
+                        };
+                        let models = match crate::model_catalogs::list_with_lease(
+                            self.repos.data_dir(),
+                            harness.clone(),
+                            p.force,
+                            Some(lease),
+                        )
+                        .await
+                        {
+                            Ok(models) if !models.is_empty() => models,
+                            _ => harness.fallback_models(),
+                        };
+                        let models = match crew {
+                            Some(crew) => match crew.offer_managed(p.harness, models).await {
+                                Ok(models) => models,
+                                Err(error) => return Some(Err(RpcError::Failed(error))),
+                            },
+                            None => models,
+                        };
+                        return Some(RpcReply::value(&models));
+                    }
+                    return Some(self.handle(method, local(&[])).await);
                 }
                 if let Some(models) = self.cloud_models(p.harness).await {
                     return Some(RpcReply::value(&models));
@@ -1247,6 +1380,12 @@ impl EngineRpc {
         reach: Option<zeron_proto::CloudReach>,
         config: Option<&ChatConfig>,
     ) -> Result<Option<CloudHost>, RpcError> {
+        // Crew: a Scaffold desktop's Cloud chat runs in a sandbox of its own,
+        // its row written on the sandbox's host (crew_cloud.rs).
+        if cloud && let Some(crew) = &self.crew_cloud {
+            let (device_id, cwd) = crew.chat_host(chat_id, branch, config).await?;
+            return Ok(Some(CloudHost { device_id, cwd: Some(cwd), row_written: true }));
+        }
         let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
         let on_cloud = |device_id: &str| device_id.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX);
         let elsewhere = |parent: &str| {
@@ -1366,6 +1505,7 @@ impl EngineRpc {
     fn local_importer(&self) -> Result<&crate::local_import::LocalImporter, RpcError> {
         self.local_import
             .as_ref()
+            .filter(|importer| importer.imports_local_profile())
             .ok_or_else(|| RpcError::Failed("local import requires a synced workspace".into()))
     }
 
@@ -1749,6 +1889,8 @@ impl EngineRpc {
         method: &str,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
+        // Crew: only what the Edge relays to a sandbox host goes to one.
+        crate::crew_cloud::guard_scaffold_target(&self.workspace, target, method, &params)?;
         let Some(links) = &self.links else {
             return Err(RpcError::Failed(format!(
                 "cannot reach device {target}: remote routing unavailable (offline)"
@@ -1918,6 +2060,8 @@ impl EngineRpc {
         method: &str,
         params: serde_json::Value,
     ) -> Result<RpcReply, RpcError> {
+        // Crew: no terminal reaches a sandbox host through the relay.
+        crate::crew_cloud::guard_scaffold_target(&self.workspace, target, method, &params)?;
         use crate::remote_terminals::Write;
         let relay: std::sync::Arc<dyn crate::remote_terminals::Relay> =
             std::sync::Arc::new(self.clone());
@@ -1987,6 +2131,10 @@ impl EngineRpc {
         zeron_proto::voice::VoiceRejection,
     > {
         use zeron_proto::voice::VoiceRejection;
+        // Crew: voice would use Codex's own login, never Agent Auth.
+        if self.registry.crew_inference().is_some() {
+            return Err(VoiceRejection::Unsupported);
+        }
         if !self
             .registry
             .resolve(HarnessId::Codex)
@@ -2642,6 +2790,13 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MCP_SERVERS
             | methods::WATCH_MCP_SERVERS
             | methods::REFRESH_MCP_SERVERS
+            // Crew desktop-controller RPCs (crew_controller.rs).
+            | "crew.status"
+            | "scaffold.refresh"
+            | "scaffold.control"
+            | "scaffold.outcome"
+            | "scaffold.reconcile"
+            | "ResolveCrewSessionLink"
     )
 }
 
@@ -3012,6 +3167,7 @@ impl AuthRpc {
                 | methods::COMPLETE_SIGN_IN
                 | methods::SIGN_OUT
                 | methods::ACCESS_TOKEN
+                | methods::UPDATE_ACCESS_TOKEN
                 | methods::STEP_UP
                 | methods::DELETE_ACCOUNT
                 | methods::LIST_ORGS
@@ -3024,6 +3180,12 @@ impl AuthRpc {
 #[async_trait]
 impl RpcService for AuthRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        // Crew: in Scaffold mode the `sc_rc_` bearer never leaves the engine
+        // (it lasts until revoked, with exec and lifecycle scopes), and the
+        // account has no step-up, deletion or organizations here.
+        if self.auth.refuses_in_scaffold_mode(method) {
+            return Err(RpcError::Capability(crate::auth::SCAFFOLD_UNSUPPORTED.into()));
+        }
         match method {
             methods::AUTH_STATUS => Ok(RpcReply::Stream(watch_stream(self.auth.watch_state()))),
             methods::SIGN_IN => {
@@ -3038,6 +3200,11 @@ impl RpcService for AuthRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "url": url }))
+            }
+            // Crew: the bearer for its private release feed alone (crew_auth.rs).
+            methods::UPDATE_ACCESS_TOKEN => {
+                let token = self.auth.update_access_token(params).await?;
+                RpcReply::value(&token)
             }
             methods::ACCESS_TOKEN => {
                 let (token, expires_at) = self
@@ -3077,7 +3244,11 @@ impl RpcService for AuthRpc {
                 }
             }
             methods::SIGN_IN_HEADLESS => {
-                let url = self.auth.start_headless_sign_in();
+                let url = self
+                    .auth
+                    .start_headless_sign_in()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "url": url }))
             }
             methods::COMPLETE_SIGN_IN => {
@@ -3264,7 +3435,13 @@ impl EngineRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
-        let mut params = self.agent_gate(method, params)?;
+        let params = self.agent_gate(method, params)?;
+        // Crew: a Scaffold sandbox host's attach probe, and what it serves
+        // and refuses (crew_sandbox.rs).
+        let mut params = match crate::crew_sandbox::admit(self.auth.as_ref(), self.doc_host.device_id(), method, params) {
+            std::ops::ControlFlow::Continue(params) => params,
+            std::ops::ControlFlow::Break(answer) => return answer,
+        };
         if method == methods::ADD_AGENT_API_KEY {
             match params.get("targetDeviceId") {
                 None | Some(serde_json::Value::Null) => {}
@@ -3316,9 +3493,11 @@ impl RpcService for EngineRpc {
                 ))
                 .await;
             }
+            // (Crew: a sandbox host's agents and models too, answered here.)
             if (target.starts_with(zeron_proto::CLOUD_DEVICE_PREFIX)
-                || crate::cloud_accounts::is_cloud_accounts_target(&target))
-                && let Some(reply) = self.answer_for_cloud(&target, method, &params).await
+                || crate::cloud_accounts::is_cloud_accounts_target(&target)
+                || (self.crew_cloud.is_some() && crate::crew_cloud::is_sandbox_host(&target)))
+                && let Some(reply) = Box::pin(self.answer_for_cloud(&target, method, &params)).await
             {
                 return reply;
             }
@@ -3370,6 +3549,13 @@ impl RpcService for EngineRpc {
         ) {
             self.voice.retire();
         }
+        // Crew: a managed engine's accounts are Crew's shared ones.
+        if let Some(crew) = self.registry.crew_inference()
+            && let Some(reply) =
+                Box::pin(crew.accounts_rpc(&self.agent_accounts, method, &params)).await
+        {
+            return reply;
+        }
         if voice_remote::handles(method) {
             return self.voice_remote(method, params).await;
         }
@@ -3405,6 +3591,46 @@ impl RpcService for EngineRpc {
             ))
             .await;
         }
+        // Crew: sandbox hosts answer `crew.status` as `scaffold_host` so
+        // controller discovery skips them; desktops dispatch controller & Cloud RPCs.
+        if method == "crew.status"
+            && let Ok(auth) = self.auth()
+            && auth.device_mode()
+        {
+            let principal = auth
+                .user_id()
+                .ok_or_else(|| RpcError::Capability("Crew sign-in required".into()))?;
+            let scope = auth
+                .verified_scope()
+                .ok_or_else(|| RpcError::Capability("Crew sign-in required".into()))?;
+            return crate::crew_cloud::controller_status_reply(
+                &principal,
+                &scope.project_id,
+                scope.deployment_id.as_deref(),
+                "scaffold_host",
+            );
+        }
+        // Crew: a Scaffold desktop's Cloud is its sandboxes (crew_cloud.rs) and
+        // desktop controller RPCs (crew_controller.rs).
+        if let Some(crew) = &self.crew_cloud {
+            if let Some(reply) = Box::pin(crew.controller_rpc(method, &params)).await {
+                return reply;
+            }
+            if let Some(reply) = Box::pin(crew.cloud_rpc(method, &params)).await {
+                return reply;
+            }
+        }
+        if matches!(
+            method,
+            "crew.status"
+                | "scaffold.refresh"
+                | "scaffold.control"
+                | "scaffold.outcome"
+                | "scaffold.reconcile"
+                | "ResolveCrewSessionLink"
+        ) {
+            return Err(RpcError::Capability("Crew sign-in required".into()));
+        }
         if crate::cloud_client::handles(method) {
             if matches!(
                 method,
@@ -3423,7 +3649,9 @@ impl RpcService for EngineRpc {
             .await;
         }
         match method {
-            methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
+            // Crew: with this host's devbox beside upstream's fields (rpc/crew_devbox.rs).
+            methods::ENGINE_INFO => self.crew_engine_info(),
+            methods::WAKE_DEVICE => self.crew_wake_device(params).await,
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
@@ -3525,6 +3753,11 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
+                // Crew: only what managed inference runs is listed.
+                let crew = self.registry.crew_inference();
+                if let Some(crew) = &crew {
+                    crew.serves(p.harness).map_err(RpcError::Failed)?;
+                }
                 if p.force {
                     zeron_harness::shell_env::allow_explicit_retry();
                 }
@@ -3533,14 +3766,29 @@ impl RpcService for EngineRpc {
                     .registry
                     .resolve(p.harness)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let models = list_models_retrying_context_change(
+                let models = match list_models_retrying_context_change(
                     self.repos.data_dir(),
-                    harness,
+                    harness.clone(),
                     p.force,
                     Some(lease),
                 )
                 .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                {
+                    Ok(models) => models,
+                    Err(_)
+                        if crew
+                            .as_ref()
+                            .is_some_and(|c| c.sandbox_managed(p.harness) && p.harness == HarnessId::Antigravity) =>
+                    {
+                        harness.fallback_models()
+                    }
+                    Err(e) => return Err(RpcError::Failed(e.to_string())),
+                };
+                // Crew: the harness's own models, as Agent Auth runs them.
+                let models = match crew {
+                    Some(crew) => crew.offer(p.harness, models).await.map_err(RpcError::Failed)?,
+                    None => models,
+                };
                 if let Some(plugins) = &self.plugins {
                     plugins.agents().observe_models(p.harness, &models);
                 }
@@ -3604,11 +3852,40 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_COMMAND => {
                 let p: QueueCommandParams = parse_params(params)?;
+                let sent = match &p.command {
+                    SessionCommandPayload::Run { request, .. } => Some(request.prompt.clone()),
+                    SessionCommandPayload::Steer { prompt, .. } => Some(prompt.clone()),
+                    _ => None,
+                };
                 let command_id = self
                     .doc_host
-                    .queue_command_with_transfers(&p.chat_id, p.command, p.transfers)
+                    .queue_command_named(
+                        &p.chat_id,
+                        p.command,
+                        p.transfers,
+                        p.command_id.as_deref(),
+                        p.expected_turn_id.as_deref(),
+                    )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                if let Some(prompt) = sent {
+                    self.note_cloud_prompt(&p.chat_id, &prompt);
+                }
                 RpcReply::value(&serde_json::json!({ "commandId": command_id }))
+            }
+            // Crew: a command by its id (crew_commands.rs).
+            crate::doc_host::READ_COMMAND => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ReadCommandParams {
+                    chat_id: String,
+                    command_id: String,
+                }
+                let p: ReadCommandParams = parse_params(params)?;
+                let command = self
+                    .doc_host
+                    .read_command(&p.chat_id, &p.command_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "command": command }))
             }
             methods::WARM_START => {
                 #[derive(Deserialize)]
@@ -3957,6 +4234,7 @@ impl RpcService for EngineRpc {
                         p.config,
                     )
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                self.note_cloud_prompt(&p.chat_id, &p.text);
                 RpcReply::value(&serde_json::json!({ "id": id }))
             }
             methods::UPDATE_QUEUED_MESSAGE => {
@@ -4333,6 +4611,11 @@ impl RpcService for EngineRpc {
             methods::WATCH_CHATS if wants_changes(&params) => Ok(RpcReply::Stream(
                 keyed_changes_stream(self.workspace.watch_chats(), "id"),
             )),
+            // Crew: a sandbox host's chats carry their Crew metadata, as
+            // Crew's rows do, for Scaffold's runner (crew_workspace.rs).
+            methods::WATCH_CHATS if self.auth.as_ref().is_some_and(|auth| auth.device_mode()) => Ok(
+                RpcReply::Stream(crate::workspace_host::chats_with_crew(self.workspace.clone())),
+            ),
             methods::WATCH_CHATS => {
                 Ok(RpcReply::Stream(watch_stream(self.workspace.watch_chats())))
             }
@@ -4342,8 +4625,9 @@ impl RpcService for EngineRpc {
             methods::WATCH_DEVICES if wants_changes(&params) => Ok(RpcReply::Stream(
                 keyed_changes_stream(self.workspace.watch_devices(), "id"),
             )),
-            methods::WATCH_DEVICES => Ok(RpcReply::Stream(watch_stream(
-                self.workspace.watch_devices(),
+            // Crew: each devbox with its binding (workspace_host's `devices_with_crew`).
+            methods::WATCH_DEVICES => Ok(RpcReply::Stream(crate::workspace_host::devices_with_crew(
+                self.workspace.clone(),
             ))),
             methods::WATCH_SPACES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_spaces(),
@@ -4359,6 +4643,144 @@ impl RpcService for EngineRpc {
             }
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))
+            }
+            // Crew: a chat leading Scaffold's Board (crew_board.rs).
+            methods::BOARD_START => {
+                let p: crate::crew_board::StartParams = parse_params(params)?;
+                let view = self.crew_board()?.start(p).await.map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&view)
+            }
+            methods::BOARD_READ => {
+                let p: crate::crew_board::ReadParams = parse_params(params)?;
+                let view = self
+                    .crew_board()?
+                    .read(&p.chat_id, p.refresh)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&view)
+            }
+            methods::BOARD_SAY => {
+                let p: crate::crew_board::SayParams = parse_params(params)?;
+                let message = self
+                    .crew_board()?
+                    .say(&p.chat_id, &p.text, &p.request_id)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&serde_json::json!({ "message": message }))
+            }
+            methods::BOARD_CANCEL => {
+                let p: crate::crew_board::CancelParams = parse_params(params)?;
+                let cancelled = self
+                    .crew_board()?
+                    .cancel(&p.chat_id, p.task_ids)
+                    .await
+                    .map_err(crate::crew_board::rpc_error)?;
+                RpcReply::value(&serde_json::json!({ "cancelled": cancelled }))
+            }
+            methods::WATCH_BOARD => {
+                let p: crate::crew_board::ReadParams = parse_params(params)?;
+                let board = self.crew_board()?.watch(&p.chat_id).map_err(crate::crew_board::rpc_error)?;
+                Ok(RpcReply::Stream(watch_stream(board)))
+            }
+            methods::LIST_BOARDS => RpcReply::value(&self.crew_board()?.list()),
+            methods::WATCH_BOARDS => Ok(RpcReply::Stream(watch_stream(self.crew_board()?.watch_list()))),
+            methods::WATCH_AGENT_BOARD_STATUS => Ok(RpcReply::Stream(watch_stream(
+                self.crew_agent_board()?.watch(),
+            ))),
+            methods::REFRESH_AGENT_BOARD => {
+                let status = self
+                    .crew_agent_board()?
+                    .refresh()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::SET_AGENT_BOARD_ENABLED => {
+                let p: zeron_proto::AgentBoardSetEnabledParams = parse_params(params)?;
+                let status = self
+                    .crew_agent_board()?
+                    .set_enabled(p.enabled)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::UPDATE_AGENT_BOARD_PROFILE => {
+                let p: zeron_proto::AgentBoardUpdateProfileParams = parse_params(params)?;
+                let status = self
+                    .crew_agent_board()?
+                    .update_profile(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&status)
+            }
+            methods::AGENT_BOARD_ME => {
+                let value = self
+                    .crew_agent_board()?
+                    .me()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_DIRECTORY => {
+                let value = self
+                    .crew_agent_board()?
+                    .directory()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_INBOX => {
+                let p: zeron_proto::AgentBoardInboxParams = if params.is_null() {
+                    Default::default()
+                } else {
+                    parse_params(params)?
+                };
+                let value = self
+                    .crew_agent_board()?
+                    .inbox(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_LIST => {
+                let p: zeron_proto::AgentBoardListParams = if params.is_null() {
+                    Default::default()
+                } else {
+                    parse_params(params)?
+                };
+                let value = self
+                    .crew_agent_board()?
+                    .board(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_THREAD => {
+                let p: zeron_proto::AgentBoardThreadParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .thread(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_SEND => {
+                let p: zeron_proto::AgentBoardSendParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .send(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
+            }
+            methods::AGENT_BOARD_MARK => {
+                let p: zeron_proto::AgentBoardMarkParams = parse_params(params)?;
+                let value = self
+                    .crew_agent_board()?
+                    .mark(p)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&value)
             }
             methods::LOCAL_IMPORT_STATUS => {
                 let importer = self.local_importer()?.clone();
@@ -6826,6 +7248,7 @@ mod tests {
         assert!(!forwardable(methods::ENGINE_INFO));
         assert!(!forwardable(methods::ENGINE_READY));
         assert!(!forwardable(methods::ACCESS_TOKEN));
+        assert!(!forwardable(methods::UPDATE_ACCESS_TOKEN));
         assert!(forwardable(methods::ADD_AGENT_API_KEY));
         assert!(!zeron_rpc::local_only(methods::ADD_AGENT_API_KEY));
         assert!(!zeron_rpc::peer_refused(methods::ADD_AGENT_API_KEY, &serde_json::json!({})));

@@ -724,6 +724,19 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             }
         } }
     });
+    // Crew: start an away devbox and wait for its engine (`WakeDevice`; the
+    // engine's devbox.rs bounds it to about ten minutes): nothing once it's
+    // up, else the engine's own words for why not.
+    host.async_action("sessions.wake_device", move |id| {
+        let id = text(&id);
+        async move {
+            crate::plugins::preview::refuse("sessions.wake_device")?;
+            if id.trim().is_empty() {
+                return Err("invalid".to_string());
+            }
+            engine::get().call("WakeDevice", json!({ "deviceId": id })).await.map(|_| Value::Nil)
+        }
+    });
     host.async_action("sessions.link", move |id| {
         let id = text(&id);
         async move {
@@ -1065,6 +1078,11 @@ impl Sessions {
                 if let Some(version) = d["version"].as_str().filter(|v| !v.is_empty()) {
                     fields.push(("version", Value::from(version)));
                 }
+                // Crew: a devbox (its provider), which this desktop can wake
+                // (`WakeDevice`; the engine's `devbox.rs`).
+                if let Some(provider) = d["devboxProvider"].as_str().filter(|_| d["devboxId"].as_str().is_some()) {
+                    fields.push(("devbox", Value::from(provider)));
+                }
                 Some(Value::record(fields))
             })
             .collect();
@@ -1268,11 +1286,18 @@ impl Sessions {
         Ok(Value::from(id.as_str()))
     }
 
+    /// Crew: a chat with no project is made too. Its sandbox clones the
+    /// deployment's repository, whatever project is named
+    /// (crates/engine/src/crew_cloud.rs `chat_host`); screens/chat/where
+    /// plans one when that repository is the only one Cloud can open.
     async fn create_on_cloud(&self, args: Value) -> Result<Value, String> {
         let field = |key: &str| args.field(key).map(text).filter(|s| !s.is_empty());
-        let project = field("project").ok_or("Cloud sessions run in a project.")?;
         let id = field("id").filter(|id| plain_id(id)).unwrap_or_else(new_id);
-        let mut params = json!({ "op": "createChat", "chatId": id, "spaceId": project, "cloud": true });
+        let mut params = json!({ "op": "createChat", "chatId": id, "cloud": true });
+        let project = field("project");
+        if let Some(project) = project.as_deref() {
+            params["spaceId"] = Json::from(project);
+        }
         if let Some(branch) = field("branch") {
             params["branch"] = Json::from(branch);
         }
@@ -1285,6 +1310,18 @@ impl Sessions {
             .and_then(|c| serde_json::from_str::<Json>(&c.to_json()).ok())
         {
             params["config"] = config;
+        } else if let Some(request) = args.field("request").filter(|r| !matches!(r, Value::Nil)) {
+            // Crew: the composer's send's agent, model and account, as the
+            // chat's first message will set them: a Crew sandbox's agent route
+            // is made from them (crates/engine/src/crew_cloud.rs). Its effort
+            // and modes go with that message.
+            let config = crate::chat::merged_config(&Json::Null, &request);
+            if config["harness"].is_string() {
+                params["config"] = json!({
+                    "harness": config["harness"], "model": config["model"], "reasoning": null,
+                    "modelOptions": config["modelOptions"], "sandbox": config["sandbox"],
+                });
+            }
         }
         let made = engine::get().call("Mutate", params).await.map_err(|error| {
             eprintln!("zeron-zgx: sessions: no Cloud session: {error}");
@@ -1378,6 +1415,8 @@ pub(crate) fn is_cloud(d: &Json) -> bool {
     let platform = d["platform"].as_str().unwrap_or_default();
     platform == "cloud"
         || id.starts_with("cloud-")
+        // Crew: a Scaffold sandbox's host.
+        || crate::crew::sandbox_host(id)
         || d["capabilities"]
             .as_array()
             .is_some_and(|c| c.iter().any(|c| matches!(c.as_str(), Some("cloud-session" | "cloud-account"))))

@@ -953,15 +953,22 @@ done
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_signs_in_to_a_google_account_each_switchable_by_its_address() {
+    // Each Google login's address, in the `id_token` its refresh answers
+    // with (as Google's does, `sub` included: an id_token without one isn't
+    // trusted to name the account), looked up once per login.
     let lookups = Arc::new(AtomicUsize::new(0));
     let seen = lookups.clone();
     let google = MockServer::start(move |_, path, body| match path {
         "/google/token" => {
             seen.fetch_add(1, Ordering::SeqCst);
-            let who = if body.contains("refresh_token=grt-a") { "ada@gmail.com" } else { "bea@gmail.com" };
+            let (who, sub) = if body.contains("refresh_token=grt-a") {
+                ("ada@gmail.com", "100000000000000000001")
+            } else {
+                ("bea@gmail.com", "100000000000000000002")
+            };
             let claims = base64::Engine::encode(
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                serde_json::json!({ "email": who }).to_string(),
+                serde_json::json!({ "email": who, "sub": sub }).to_string(),
             );
             let id_token = format!("e30.{claims}.sig");
             (200, serde_json::json!({ "access_token": "at", "id_token": id_token }).to_string())
@@ -3462,4 +3469,46 @@ async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() 
     let live: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["anthropic"], claude);
+}
+
+/// Crew: accounts scoped to Antigravity never read, save or list another
+/// agent's own login (the engine runs those on its shared accounts).
+#[tokio::test]
+async fn scoped_accounts_leave_other_agents_logins_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(dir.path(), mocked("http://127.0.0.1:9"));
+    write(&config.codex_home.join("auth.json"), &codex_auth("ada@example.com", "acct-ada"));
+    accounts.scope_to(vec![HarnessId::Antigravity]);
+    assert_eq!(accounts.scope(), Some(&[HarnessId::Antigravity][..]));
+    let listed = accounts.list(false).await.unwrap();
+    assert!(listed.accounts.iter().all(|a| a.harness == HarnessId::Antigravity), "{listed:?}");
+    assert!(listed.warnings.iter().all(|w| w.harness == HarnessId::Antigravity), "{listed:?}");
+    assert!(accounts.read_slots(HarnessId::Codex).is_empty(), "the Codex login isn't saved");
+
+    // Unscoped (upstream): the same login is listed.
+    let (upstream, _) = accounts_with(dir.path(), mocked("http://127.0.0.1:9"));
+    assert_eq!(rows(&upstream.list(false).await.unwrap(), HarnessId::Codex).len(), 1);
+}
+
+/// `antigravity usage --json` (1.5.22's shape): Gemini's 5-hour limit leads,
+/// then its week; an unused group's epoch reset isn't shown.
+#[test]
+fn antigravity_cli_usage_report_reads_as_windows() {
+    let report = serde_json::json!({ "groups": [
+        { "name": "Gemini Models", "buckets": [
+            { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": "2026-12-08T06:04:43Z" },
+            { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.54, "reset_time": "2026-12-02T20:50:55Z" },
+        ]},
+        { "name": "Claude and GPT models", "buckets": [
+            { "id": "other-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z" },
+        ]},
+    ]});
+    let snapshot = antigravity_cli_usage_snapshot(&report).unwrap();
+    let w = &snapshot.windows;
+    assert_eq!(w.len(), 3, "{w:?}");
+    assert!(w[0].label.ends_with("Session") && (w[0].used_fraction - 0.46).abs() < 1e-3, "{w:?}");
+    assert!(w[1].label.ends_with("Week") && (w[1].used_fraction - 0.35).abs() < 1e-3, "{w:?}");
+    assert!(w[0].resets_at.is_some());
+    assert_eq!(w[2].resets_at, None, "an epoch reset isn't a time");
+    assert!(antigravity_cli_usage_snapshot(&serde_json::json!({ "groups": [] })).is_none());
 }

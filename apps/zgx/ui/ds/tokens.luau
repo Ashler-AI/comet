@@ -1,6 +1,8 @@
 local M = {}
 
 function M.setup()
+	-- Crew (docs/crew/zgx-thin-port.md, "Crew's look"): a Crew build's.
+	local crew = ui.shared("crew", false):peek() == true
 	ui.theme.tokens { palette = require("@self/palette") }
 	local material = require("@self/material")
 	ui.effect(function()
@@ -159,17 +161,21 @@ function M.setup()
 					sky = "{palette.sky.500}",
 				},
 			},
+			-- (Crew: its desktop's transcript, a size smaller: crates/ui
+			-- markdown/render.rs `MD_TEXT_SIZE`, `heading_metrics`, `CODE_TEXT_SIZE`;
+			-- small, a thought's words among others, its transcript.rs
+			-- `TOOL_TEXT_SIZE` on `OUTPUT_LINE_HEIGHT`.)
 			prose = {
-				size = 15,
-				line = 24,
-				h1 = { size = 22, line = 30 },
-				h2 = { size = 18, line = 26 },
-				h3 = { size = 15, line = 24 },
-				small = { size = 14, line = 20 },
+				size = if crew then 14 else 15,
+				line = if crew then 22 else 24,
+				h1 = if crew then { size = 19, line = 27 } else { size = 22, line = 30 },
+				h2 = if crew then { size = 16, line = 24 } else { size = 18, line = 26 },
+				h3 = if crew then { size = 15, line = 22 } else { size = 15, line = 24 },
+				small = if crew then { size = 12, line = 18 } else { size = 14, line = 20 },
 				code = {
-					size = 13,
-					line = 20,
-					inline = 13.5,
+					size = if crew then 12.5 else 13,
+					line = if crew then 18 else 20,
+					inline = if crew then 12.5 else 13.5,
 					bg = "alpha({text.primary}, 0.04)",
 					edge = "{border.subtle}",
 				},

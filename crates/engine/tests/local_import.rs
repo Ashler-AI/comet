@@ -535,3 +535,53 @@ async fn interrupted_tool_policy_copy_never_publishes_partial_file_and_recovers_
     );
     synced.shutdown().await;
 }
+
+/// Existing `local-import.json` entries from earlier Crew 0.2 profile imports
+/// continue granting read-only upload aliases for already-imported attachments.
+#[tokio::test]
+async fn recorded_crew_upload_aliases_are_honored_on_boot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let zgx_dir = dir.path().join("zgx");
+    let crew_uploads = dir.path().join("crew-staging/uploads");
+    let copy = zgx_dir.join("imports/crew-staging-copy");
+    std::fs::create_dir_all(copy.join("uploads")).expect("copy uploads");
+    std::fs::write(copy.join("uploads/ab12cd34-shot.png"), b"crew png").expect("attachment");
+    std::fs::create_dir_all(&crew_uploads).expect("crew uploads");
+    std::fs::write(crew_uploads.join("ab12cd34-shot.png"), b"changed in crew").expect("live file");
+
+    std::fs::write(
+        zgx_dir.join("local-import.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "imports": [{
+                "orgId": "org1",
+                "userId": "user1",
+                "importedAtMs": 1_700_000_000_000i64,
+                "importedChats": 1,
+                "importedSpaces": 1,
+                "crewCopy": copy,
+                "crewUploadsRoot": crew_uploads,
+            }]
+        }))
+        .expect("marker json"),
+    )
+    .expect("write marker");
+
+    assert_eq!(
+        zeron_engine::local_import::marker_crew_uploads(&zgx_dir, "org1", "user1"),
+        vec![(crew_uploads.clone(), copy.join("uploads"))]
+    );
+    assert!(marker_grants_read_root(&zgx_dir, "org1", "user1").is_none(), "not a local-profile import");
+
+    let synced = assemble(EngineProfile::synced(&zgx_dir, "org1", "user1"));
+    let named = crew_uploads.join("ab12cd34-shot.png");
+    let chunk = synced
+        .uploads
+        .read_chunk(named.to_str().unwrap(), 0, &[])
+        .expect("read attachment through alias");
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk.data)
+        .expect("base64");
+    assert_eq!(bytes, b"crew png");
+    synced.shutdown().await;
+}

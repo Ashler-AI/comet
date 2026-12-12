@@ -1,4 +1,4 @@
--- This Mac's preferences, as Settings sets them, kept across launches: the shipping app's device-local ones (crates/ui settings.rs, ui-settings.json), read by wha
+--   prefs.agent_board_nudge_dismissed:get()  user dismissed the chat Agent Board groups banner
 
 local PrivateText = require("@ds/private_text")
 
@@ -18,6 +18,8 @@ ui.effect(function()
 end)
 M.open_links = ui.persist("settings_open_links", "zeron")
 M.hide_emails = PrivateText.hidden
+-- Whether the Crew Agent Board product-groups nudge banner was dismissed.
+M.agent_board_nudge_dismissed = ui.persist("settings_agent_board_nudge_dismissed", false)
 
 M.autosave = ui.persist("settings_files_autosave", false)
 M.autosave_delay = ui.persist("settings_files_autosave_delay", 900)

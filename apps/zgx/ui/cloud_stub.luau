@@ -1,3 +1,7 @@
+--   cloud_stub.one_repo        the same, but Cloud can open one repository
+--                              alone, as a Crew deployment's: acme/scaffold,
+--                              which no project has
+
 local auth = require("@account/auth")
 local cloud = require("@account/cloud")
 local billing = require("@account/billing")
@@ -102,6 +106,9 @@ local function with_logins(list: { cloud.Repo }): { cloud.Repo }
 	return out
 end
 local repos_next = ui.state("cloud_stub_repos_next", "ok")
+-- A Crew deployment's one repository (`cloud_stub.one_repo`).
+local ONE_REPO: cloud.Repo = { name = "acme/scaffold", private = true, branch = "master", clone_url = "https://github.com/acme/scaffold.git", pushed = 4000 }
+local one_repo = ui.state("cloud_stub_one_repo", false)
 
 local c = cloud :: any
 c.load = function()
@@ -124,6 +131,8 @@ c.load_repos = function(done: (() -> ())?)
 		now.repos = {}
 	elseif repos_next:peek() == "fail" then
 		now.repos, now.repos_failure = nil, "failed"
+	elseif one_repo:peek() then
+		now.repos = { table.clone(ONE_REPO) }
 	else
 		now.repos = if old_host:peek() then table.clone(REPOS) else with_logins(REPOS)
 	end
@@ -313,17 +322,27 @@ g.forget = function(account: github.Account)
 	publish_github()
 end
 
+local function offer()
+	offered:set(true)
+	state = "ready"
+	-- (Cloud is an account's: signed in, if the fixture isn't yet.)
+	if auth.state:peek() ~= "signed_in" then
+		auth.account:set({ state = "signed_in", env = "staging", user = { id = "user_ada", email = "ada@example.net", first_name = "Ada" } } :: any)
+	end
+	cloud.load()
+	publish_github()
+end
 ui.command {
 	id = "cloud_stub.offer",
 	title = "The account has Cloud",
+	run = offer,
+}
+ui.command {
+	id = "cloud_stub.one_repo",
+	title = "The account has Cloud, which can open one repository alone (a Crew deployment's)",
 	run = function()
-		offered:set(true)
-		state = "ready"
-		if auth.state:peek() ~= "signed_in" then
-			auth.account:set({ state = "signed_in", env = "staging", user = { id = "user_ada", email = "ada@example.net", first_name = "Ada" } } :: any)
-		end
-		cloud.load()
-		publish_github()
+		one_repo:set(true)
+		offer()
 	end,
 }
 ui.command {

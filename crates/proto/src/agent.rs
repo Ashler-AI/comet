@@ -61,6 +61,9 @@ pub enum HarnessId {
     Hermes,
     Fx,
     Pi,
+    /// Crew: OMP (oh-my-pi), Crew's build of the Pi coding agent, driven over
+    /// its RPC mode by Crew's own driver (crates/harness/src/crew_omp).
+    Omp,
     Opencode,
     Antigravity,
     Muse,
@@ -89,6 +92,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "hermes",
                     "fx",
                     "pi",
+                    "omp",
                     "opencode",
                     "antigravity",
                     "muse",
@@ -101,7 +105,7 @@ impl<'de> Deserialize<'de> for HarnessId {
 }
 
 impl HarnessId {
-    pub const ALL: [HarnessId; 12] = [
+    pub const ALL: [HarnessId; 13] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -110,6 +114,7 @@ impl HarnessId {
         HarnessId::Hermes,
         HarnessId::Fx,
         HarnessId::Pi,
+        HarnessId::Omp,
         HarnessId::Opencode,
         HarnessId::Antigravity,
         HarnessId::Muse,
@@ -126,6 +131,7 @@ impl HarnessId {
             HarnessId::Hermes => "hermes",
             HarnessId::Fx => "fx",
             HarnessId::Pi => "pi",
+            HarnessId::Omp => "omp",
             HarnessId::Opencode => "opencode",
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
@@ -666,6 +672,12 @@ impl McpServer {
                 .get(Self::WAITS_ON_BACKGROUND_ENV)
                 .is_some_and(|value| value == "1")
     }
+
+    /// Crew: set to `1` on Zeron's own server for a chat's run when its
+    /// engine leads Scaffold's Board (a desktop signed in to Scaffold): only
+    /// then is the agent offered the board tools. Never on a Scaffold
+    /// session's own host, whose agents work the Board with `vb`.
+    pub const BOARD_ENV: &'static str = "ZERON_BOARD";
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

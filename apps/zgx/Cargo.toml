@@ -85,6 +85,15 @@ accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "72036e
 accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c" }
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c" }
 
+# Crew (docs/crew/zgx-thin-port.md):
+# - zgx-text: every macOS glyph drawn by Core Text (vendor/zgx-text/CREW.md).
+# - zgx-desktop: clip macOS popup shadow bounds to the target screen so
+#   WindowServer doesn't relocate/revert panels across mixed-DPI displays
+#   (vendor/zgx-desktop/CREW.md).
+[patch."https://github.com/zeronsh/zgx"]
+zgx-text = { path = "vendor/zgx-text" }
+zgx-desktop = { path = "vendor/zgx-desktop" }
+
 [profile.dev.package."*"]
 opt-level = 3
 debug = "line-tables-only"

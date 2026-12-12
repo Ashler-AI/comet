@@ -26,6 +26,9 @@ pub struct Origin {
     pub device_id: Option<String>,
     pub side_chats_only: bool,
     pub waits_on_background: bool,
+    /// Crew: the engine leads Scaffold's Board for this chat, so its agent
+    /// is offered the board tools ([`zeron_proto::McpServer::BOARD_ENV`]).
+    pub board: bool,
     pub delegation: Delegation,
     pub compact_bridge: bool,
     pub access: zeron_proto::AccessMode,
@@ -41,6 +44,7 @@ impl Default for Origin {
             side_chats_only: false,
             waits_on_background: false,
             delegation: Delegation::Off,
+            board: false,
             compact_bridge: false,
             access: zeron_proto::AccessMode::FullAccess,
             cwd: None,
@@ -107,6 +111,7 @@ impl Origin {
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned()),
             allow_external_pool_calls: read("ZERON_RESTRICT_EXTERNAL_POOL").as_deref() != Some("1"),
+            board: read(zeron_proto::McpServer::BOARD_ENV).as_deref() == Some("1"),
         }
     }
 }

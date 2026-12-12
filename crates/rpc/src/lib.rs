@@ -106,6 +106,12 @@ pub mod methods {
     pub const COMPLETE_SIGN_IN: &str = "CompleteSignIn";
     pub const SIGN_OUT: &str = "SignOut";
     pub const ACCESS_TOKEN: &str = "AccessToken";
+    /// Crew: `{edgeUrl}` → the bearer, for the app's update checks against
+    /// Crew's private release feed (crates/update `crew`), as Crew's app has
+    /// it. Only for the engine's own Edge, never a sandbox host's grant, and
+    /// local IPC only ([`crate::local_only`]): neither the relay nor an
+    /// agent's token reaches it.
+    pub const UPDATE_ACCESS_TOKEN: &str = "UpdateAccessToken";
     pub const STEP_UP: &str = "StepUp";
     pub const DELETE_ACCOUNT: &str = "DeleteAccount";
     pub const LIST_ORGS: &str = "ListOrgs";
@@ -113,6 +119,29 @@ pub mod methods {
     pub const SELECT_ORG: &str = "SelectOrg";
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
     pub const IMPORT_LOCAL_WORKSPACE: &str = "ImportLocalWorkspace";
+    /// Crew: start a round of tasks on Scaffold's Board, led by a chat
+    /// hosted here (`{chatId, tasks, settings?, agents?, requestId}`; the
+    /// engine's `crew_board.rs`). Unary: the board as it then stands.
+    pub const BOARD_START: &str = "BoardStart";
+    /// Crew: a chat's board as this engine last read it (`{chatId,
+    /// refresh?}`; `refresh` reads Scaffold first). Unary.
+    pub const BOARD_READ: &str = "BoardRead";
+    /// Crew: a note from the lead to every agent on the chat's board
+    /// (`{chatId, text, requestId}`), for steering and answering asks.
+    pub const BOARD_SAY: &str = "BoardSay";
+    /// Crew: cancel open work on the chat's board (`{chatId, taskIds?}`).
+    pub const BOARD_CANCEL: &str = "BoardCancel";
+    /// Crew: the chat's board now, then again on every change (stream).
+    pub const WATCH_BOARD: &str = "WatchBoard";
+    /// Crew: the boards this engine follows, one row each (unary).
+    pub const LIST_BOARDS: &str = "ListBoards";
+    /// Crew: those rows now, then again on every change (stream; the app's).
+    pub const WATCH_BOARDS: &str = "WatchBoards";
+    /// Crew: start the selected device's devbox and wait for its engine
+    /// (`{deviceId}`; the engine's `devbox.rs`). Unary: `{deviceId,
+    /// devboxProvider, devboxId, device, ready}`. This desktop's own: its
+    /// provider CLI and sign-in do the waking.
+    pub const WAKE_DEVICE: &str = "WakeDevice";
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
     pub const CLONE_REPO: &str = "CloneRepo";
@@ -306,12 +335,48 @@ pub mod methods {
     pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
     pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
     pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
+    // Crew: Ashler Agent Board (team-wide agent messaging, local IPC only).
+    pub const WATCH_AGENT_BOARD_STATUS: &str = "WatchAgentBoardStatus";
+    pub const REFRESH_AGENT_BOARD: &str = "RefreshAgentBoard";
+    pub const SET_AGENT_BOARD_ENABLED: &str = "SetAgentBoardEnabled";
+    pub const UPDATE_AGENT_BOARD_PROFILE: &str = "UpdateAgentBoardProfile";
+    pub const AGENT_BOARD_ME: &str = "AgentBoardMe";
+    pub const AGENT_BOARD_DIRECTORY: &str = "AgentBoardDirectory";
+    pub const AGENT_BOARD_INBOX: &str = "AgentBoardInbox";
+    pub const AGENT_BOARD_LIST: &str = "AgentBoardList";
+    pub const AGENT_BOARD_THREAD: &str = "AgentBoardThread";
+    pub const AGENT_BOARD_SEND: &str = "AgentBoardSend";
+    pub const AGENT_BOARD_MARK: &str = "AgentBoardMark";
 }
 
 pub fn local_only(method: &str) -> bool {
     matches!(
         method,
         methods::ACCESS_TOKEN
+            | methods::UPDATE_ACCESS_TOKEN
+            // Crew: a board is led with this device's own Scaffold sign-in
+            // and kept in its lead chat's folder here.
+            | methods::BOARD_START
+            | methods::BOARD_READ
+            | methods::BOARD_SAY
+            | methods::BOARD_CANCEL
+            | methods::WATCH_BOARD
+            | methods::LIST_BOARDS
+            | methods::WATCH_BOARDS
+            // Crew: Ashler Agent Board (uses this machine's gcloud account / local state).
+            | methods::WATCH_AGENT_BOARD_STATUS
+            | methods::REFRESH_AGENT_BOARD
+            | methods::SET_AGENT_BOARD_ENABLED
+            | methods::UPDATE_AGENT_BOARD_PROFILE
+            | methods::AGENT_BOARD_ME
+            | methods::AGENT_BOARD_DIRECTORY
+            | methods::AGENT_BOARD_INBOX
+            | methods::AGENT_BOARD_LIST
+            | methods::AGENT_BOARD_THREAD
+            | methods::AGENT_BOARD_SEND
+            | methods::AGENT_BOARD_MARK
+            // Crew: a devbox is woken with this device's own provider CLI.
+            | methods::WAKE_DEVICE
             | methods::STEP_UP
             | methods::GET_BACKGROUND_SETTINGS
             | methods::SET_BACKGROUND_SETTINGS
@@ -443,6 +508,14 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::UPDATE_THEME
             | methods::DELETE_THEME
             | methods::USE_THEME
+            // Crew: leading a board of Scaffold agents from the calling
+            // chat (Zeron MCP's board_* tools, which name only that chat).
+            // The agents run as the person, as the chats it creates do.
+            | methods::BOARD_START
+            | methods::BOARD_READ
+            | methods::BOARD_SAY
+            | methods::BOARD_CANCEL
+            | methods::WATCH_BOARD
     )
 }
 

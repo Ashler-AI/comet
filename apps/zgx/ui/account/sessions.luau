@@ -42,7 +42,8 @@ export type Child = {
 }
 export type ProjectIcon = { emoji: string?, image: string?, hue: string? }
 export type Project = { id: string, name: string, device: string, path: string, git: boolean, github: string?, repository: string?, created: number?, icon: ProjectIcon? }
-export type Device = { id: string, name: string, platform: string, here: boolean, online: boolean?, seen: number?, version: string?, cloud: boolean? }
+-- (Crew: `devbox`, its provider when it's a devbox this desktop can wake.)
+export type Device = { id: string, name: string, platform: string, here: boolean, online: boolean?, seen: number?, version: string?, cloud: boolean?, devbox: string? }
 export type Section = { id: string, name: string, sessions: { string }, collapsed: boolean? }
 export type Places = { pinned: { string }, sections: { Section } }
 export type Now = {
@@ -163,6 +164,12 @@ end
 
 function M.remove_device(id: string): any
 	return ui.call("sessions.remove_device", id)
+end
+
+-- Crew: start an away devbox and wait for its engine (the engine's
+-- `WakeDevice`, up to about ten minutes): a promise; its error says why not.
+function M.wake_device(id: string): any
+	return ui.call("sessions.wake_device", id)
 end
 
 function M.rename_project_or_say(id: string, name: string): any

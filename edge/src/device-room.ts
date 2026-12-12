@@ -1,3 +1,11 @@
+/**
+ * Crew (docs/crew/zgx-thin-port.md): sockets keep the Worker's verified
+ * authority (crew/authority.ts), revalidated before each frame in and out.
+ * Every client RPC reaches the host with the relay's own `__crewAuthority`
+ * envelope (callers' copies are dropped); a session-scoped credential may send
+ * only its session's typed commands (scopedRpcAllowed), and the typed peer
+ * relay (crew/peer-route.ts) only `DeliverPeerMessage` between Crew sessions.
+ */
 import {
   ensureNudges,
   enqueueNudge,
@@ -12,6 +20,8 @@ import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
 import { isPurged, PURGE_PATH, PURGED_CLOSE_CODE, purgedResponse, wipeRoom } from "./room-purge";
+import { requestAuthority, socketAuthorized, sendAuthorized, scopedRpcAllowed, stampRpcAuthority, type SocketAuthority } from "./crew/authority";
+import { peerMessageAuthority, peerSessionDevice, type PeerAuthority } from "./crew/peer-route";
 import { RUNNER_DROP_PATH, admittedRunner, applyDrop, parseDrop, revoked, runnerDroppedKey, type RunnerDrop } from "./runner-revocation";
 
 export interface DeviceFrameHeader {
@@ -39,6 +49,8 @@ export const decodeDeviceFrame = (
 };
 
 interface SocketState {
+  /** Crew: the Worker's verified authority, revalidated per frame. */
+  authority?: SocketAuthority;
   userId: string;
   role: "host" | "client";
   connId: string;
@@ -47,6 +59,8 @@ interface SocketState {
   runner?: RunnerDrop;
   joinedAt?: number;
   nudgeAck?: boolean;
+  /** Crew: a typed peer link (crew/peer-route.ts), and the session it targets. */
+  peer?: Pick<PeerAuthority, "targetSessionId" | "targetDeviceId"> & { reply: boolean };
 }
 
 const socketKey = (state: SocketState): string => state.socketId ?? state.connId;
@@ -55,6 +69,7 @@ const HOST_TAG = "host";
 const clientTag = (connId: string) => `client:${connId}`;
 
 const HOST_LIVENESS_MS = 75_000;
+const HOST_GRANT_CHECK_MS = 15_000;
 
 const RELAY_KIND = " relay";
 
@@ -107,10 +122,11 @@ export class DeviceRoom implements DurableObject {
   private alarmChain?: Promise<void>;
   private nudgeRetries?: number;
   private retryTailCursor?: RetryTailCursor | null;
+  private readonly env: Env;
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
-    void env;
+    this.env = env;
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     );
@@ -156,6 +172,12 @@ export class DeviceRoom implements DurableObject {
     opts?: { preserveEarlier?: boolean; propagateError?: boolean }
   ): Promise<void> {
     if (this.purged || this.purgeFlight) return Promise.resolve();
+    // Crew's sandbox host must keep checking its grant even after the last
+    // wake is acknowledged. Share the alarm with the earlier nudge deadline.
+    const host = this.openCurrentHost();
+    if (host && (host.deserializeAttachment() as SocketState | null)?.authority?.credential === "device") {
+      target = Math.min(target ?? Infinity, this.alarmAt ?? Infinity, Date.now() + HOST_GRANT_CHECK_MS);
+    }
     const epoch = ++this.alarmEpoch;
     const preserveEarlier = Boolean(opts?.preserveEarlier);
     const propagateError = Boolean(opts?.propagateError);
@@ -432,21 +454,32 @@ export class DeviceRoom implements DurableObject {
       }
       const callerDevice = role === "client" ? request.headers.get(CALLER_DEVICE_HEADER) ?? undefined : undefined;
       const socketId = crypto.randomUUID();
+      const authority = requestAuthority(request);
       const state: SocketState = {
         userId,
         role,
         connId,
         socketId,
+        ...(authority ? { authority } : {}),
         ...(callerDevice ? { callerDevice } : {}),
         ...(runner ? { runner } : {}),
         joinedAt: Date.now(),
         nudgeAck: role === "host" && url.searchParams.get("nudgeAck") === "1"
       };
+      // Crew: only crew/peer-route.ts builds these queries (the Worker's
+      // ordinary dial replaces the caller's whole query).
+      if (role === "client" && ["peer", "peer-reply"].includes(url.searchParams.get("purpose") ?? "")) {
+        state.peer = { targetSessionId: url.searchParams.get("peerSessionId") ?? "",
+          targetDeviceId: url.searchParams.get("targetDeviceId") ?? "", reply: url.searchParams.get("purpose") === "peer-reply" };
+      }
       pair[1].serializeAttachment(state);
       if (role === "host") {
         this.currentHostSocketId = socketId;
         this.resetNudgeRetries();
-        this.replayNudges(pair[1], state, replacedHost ? "always-clear" : "reconcile-if-pending");
+        await this.replayNudges(pair[1], state, replacedHost ? "always-clear" : "reconcile-if-pending");
+        if (authority?.credential === "device") {
+          await this.enqueueAlarmOp(Date.now() + HOST_GRANT_CHECK_MS, { preserveEarlier: true, propagateError: true });
+        }
       }
       const headers = callerDevice ? { [CALLER_DEVICE_HEADER]: callerDevice } : undefined;
       return new Response(null, { status: 101, webSocket: pair[0], headers });
@@ -503,8 +536,10 @@ export class DeviceRoom implements DurableObject {
       const chatId = body?.chatId;
       if (!chatId || !CHAT_ID_RE.test(chatId)) return json({ error: "bad_chat_id" }, 400);
       const token = crypto.randomUUID();
-      const queued = enqueueNudge(this.ctx.storage.sql, chatId, token);
       const host = this.liveHost();
+      const session = (host?.deserializeAttachment() as SocketState | undefined)?.authority?.sessionId;
+      if (session && chatId !== session) return json({ error: "forbidden" }, 403);
+      const queued = enqueueNudge(this.ctx.storage.sql, chatId, token);
       let delivered = false;
       if (host) {
         const state = host.deserializeAttachment() as SocketState;
@@ -613,7 +648,10 @@ export class DeviceRoom implements DurableObject {
     const state = preloadedState ?? (host.deserializeAttachment() as SocketState);
     const key = socketKey(state);
     const inflight = this.nudgeInflight.get(key) ?? new Map<string, InflightNudge>();
-    const pending = pendingNudges(this.ctx.storage.sql);
+    const session = state.authority?.sessionId;
+    const pending = session
+      ? [pendingNudgeForChat(this.ctx.storage.sql, session)].filter((row): row is PendingNudge => !!row)
+      : pendingNudges(this.ctx.storage.sql);
     const rows = isAlarmRetry && state.nudgeAck ? this.selectAlarmRetryRows(pending) : pending;
     if (!isAlarmRetry && pending.length <= NUDGE_PAGE && this.retryTailCursor) {
       this.setRetryTailCursor(null);
@@ -685,6 +723,11 @@ export class DeviceRoom implements DurableObject {
     const prevAlarmAt = this.alarmAt;
     this.alarmEpoch += 1;
     this.alarmAt = null;
+    const bound = this.openCurrentHost();
+    if (bound && (bound.deserializeAttachment() as SocketState | null)?.authority?.credential === "device") {
+      await this.enqueueAlarmOp(Date.now() + HOST_GRANT_CHECK_MS, { preserveEarlier: true, propagateError: true });
+      if (!(await socketAuthorized(this.env, bound))) return;
+    }
     const host = this.liveHost();
     if (!host) {
       this.nudgeInflight.clear();
@@ -728,11 +771,12 @@ export class DeviceRoom implements DurableObject {
     await this.replayNudges(host, state, "known", Boolean(state.nudgeAck), true, expiredAny);
   }
 
-  webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
+  async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
     if (this.purgeFlight || this.checkPurged()) {
       ws.close(PURGED_CLOSE_CODE, "account deleted");
       return;
     }
+    if (!(await socketAuthorized(this.env, ws))) return;
     if (typeof message === "string") return;
     const state = ws.deserializeAttachment() as SocketState;
     let frame: { header: DeviceFrameHeader; payload: Uint8Array };
@@ -743,10 +787,69 @@ export class DeviceRoom implements DurableObject {
       return;
     }
     if (state.role === "client") {
+      // Upstream probes the complete host path before admitting an RPC link.
+      const echo = frame.header.k === "echo" && frame.header.s === "echo" && frame.payload.length === 0;
+      if (state.peer) {
+        // Crew: a typed peer link carries DeliverPeerMessage (or the dial's
+        // LocalDevice probe and echoes) between two live Crew sessions only.
+        try {
+          const authority = state.authority;
+          const value = frame.header.k === "rpc" ? JSON.parse(new TextDecoder().decode(frame.payload)) : undefined;
+          const localDevice = value?.method === "LocalDevice" && (!value.params || Object.keys(value.params).length === 0);
+          const peer = frame.header.k === "rpc" && authority ? peerMessageAuthority(frame.payload, authority, state.peer, state.peer.reply) : undefined;
+          if (!authority || !authority.capabilities.includes("session.chat") || (!localDevice && !peer && !echo) ||
+              await peerSessionDevice(this.env, authority, state.peer.targetSessionId) !== state.peer.targetDeviceId ||
+              (peer && await peerSessionDevice(this.env, authority, peer.sourceSessionId) !== peer.sourceDeviceId)) {
+            this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
+            return;
+          }
+          const host = this.liveHost();
+          if (!host) {
+            this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("host_offline"));
+            return;
+          }
+          const target = (host.deserializeAttachment() as SocketState).authority;
+          if (target && (target.userId !== authority.userId || target.projectId !== authority.projectId ||
+              target.deploymentId !== authority.deploymentId || (target.sessionId &&
+                (target.sessionId !== state.peer.targetSessionId || target.deviceId !== state.peer.targetDeviceId)))) {
+            this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
+            return;
+          }
+          const envelope = peer ?? (authority.sessionId && authority.deviceId ? {
+            sourceSessionId: authority.sessionId, sourceDeviceId: authority.deviceId,
+            targetSessionId: state.peer.targetSessionId, targetDeviceId: state.peer.targetDeviceId
+          } : undefined);
+          const payload = echo ? frame.payload : stampRpcAuthority(frame.payload, authority, envelope);
+          if (payload) this.deliver(host, { s: frame.header.s, k: frame.header.k, from: state.connId }, payload);
+        } catch {
+          this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("peer_authority_unavailable"));
+        }
+        return;
+      }
+      // Crew: RPC, terminal and empty echo frames only, within the caller's scope.
+      if ((!echo && !["rpc", "term"].includes(frame.header.k)) ||
+          !scopedRpcAllowed(frame.header.k, frame.payload, state.authority)) {
+        this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
+        return;
+      }
       const host = this.liveHost();
       if (!host) {
         this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("host_offline"));
         return;
+      }
+      // Crew: a session-scoped host takes only its session's typed commands.
+      const hostState = host.deserializeAttachment() as SocketState;
+      if (!scopedRpcAllowed(frame.header.k, frame.payload, hostState.authority)) {
+        this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("session_scope_denied"));
+        return;
+      }
+      if (frame.header.k === "rpc") {
+        const payload = stampRpcAuthority(frame.payload, state.authority);
+        if (!payload) {
+          this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("invalid_rpc"));
+          return;
+        }
+        frame.payload = payload;
       }
       this.deliver(
         host,
@@ -763,6 +866,7 @@ export class DeviceRoom implements DurableObject {
       try {
         const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { chatId?: string; token?: string };
         if (typeof ack.chatId === "string" && typeof ack.token === "string") {
+          if (state.authority?.sessionId && ack.chatId !== state.authority.sessionId) return;
           const retired = acknowledgeNudge(this.ctx.storage.sql, ack.chatId, ack.token);
           if (currentHost) {
             const key = socketKey(state);
@@ -877,9 +981,10 @@ export class DeviceRoom implements DurableObject {
     this.webSocketClose(ws);
   }
 
+  /** Every frame out goes past its socket's authority (crew/authority.ts). */
   private deliver(ws: WebSocket, header: DeviceFrameHeader, payload: Uint8Array): void {
     try {
-      ws.send(encodeDeviceFrame(header, payload));
+      sendAuthorized(this.env, this.ctx, ws, encodeDeviceFrame(header, payload));
     } catch {
     }
   }

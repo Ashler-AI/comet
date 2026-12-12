@@ -1,5 +1,6 @@
 import { AUTH_USER_HEADER, type Env } from "./env";
 import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
+import { requestAuthority, socketAuthorized, sendAuthorized, type SocketAuthority } from "./crew/authority";
 
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.localhost$/;
@@ -13,6 +14,8 @@ type Attachment = {
   messages: number;
   publisher?: boolean;
   peers?: string[];
+  /** Crew: the Worker's verified authority, revalidated per message in and out. */
+  authority?: SocketAuthority;
 };
 
 export const PREVIEW_PUBLISHER_HEADER = "x-zeron-preview-publisher";
@@ -57,7 +60,7 @@ export function previewSignal(value: unknown): object | undefined {
 }
 
 export class PreviewRoom {
-  constructor(private state: DurableObjectState, _env: Env) {
+  constructor(private state: DurableObjectState, private env: Env) {
     state.storage.sql.exec("CREATE TABLE IF NOT EXISTS preview_catalog (device TEXT PRIMARY KEY, services TEXT NOT NULL)");
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -83,6 +86,7 @@ export class PreviewRoom {
     this.state.acceptWebSocket(server);
     const now = Date.now();
     const publisher = request.headers.get(PREVIEW_PUBLISHER_HEADER) === "1";
+    const authority = requestAuthority(request);
     server.serializeAttachment({
       device,
       connection: crypto.randomUUID(),
@@ -90,7 +94,8 @@ export class PreviewRoom {
       lastSeen: now,
       budgetAt: now,
       messages: 0,
-      ...(publisher ? { publisher, peers: [] } : {})
+      ...(publisher ? { publisher, peers: [] } : {}),
+      ...(authority ? { authority } : {})
     } satisfies Attachment);
     this.broadcast({ type: "catalog", device, services: [] }, server);
     for (const other of publisher ? [] : this.sockets()) {
@@ -101,6 +106,7 @@ export class PreviewRoom {
     return new Response(null, { status: 101, webSocket: client });
   }
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (!(await socketAuthorized(this.env, ws))) return;
     const info = this.info(ws);
     if (!info.device) return;
     if (typeof message !== "string" || new TextEncoder().encode(message).byteLength > MAX_MESSAGE) { ws.close(1008, "Signaling messages only"); return; }
@@ -153,7 +159,7 @@ export class PreviewRoom {
   }
   private sockets(): WebSocket[] { return this.state.getWebSockets().filter(ws => this.info(ws)?.device); }
   private info(ws: WebSocket): Attachment { return ws.deserializeAttachment() as Attachment; }
-  private send(ws: WebSocket, value: object): void { try { ws.send(JSON.stringify(value)); } catch { ws.close(1011, "Signaling disconnected"); } }
+  private send(ws: WebSocket, value: object): void { try { sendAuthorized(this.env, this.state, ws, JSON.stringify(value)); } catch { ws.close(1011, "Signaling disconnected"); } }
   private broadcast(value: object, except: WebSocket): void {
     for (const ws of this.sockets()) if (ws !== except && !this.info(ws).publisher) this.send(ws, value);
   }

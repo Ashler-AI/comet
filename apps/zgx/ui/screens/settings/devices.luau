@@ -1,4 +1,5 @@
--- Settings → Devices: the computers your sessions sync across, the shipping app's Devices (crates/ui settings/devices.rs): this one first, each with its system, t
+-- sessions). Crew: an away devbox's ⋯ wakes it (the engine's `WakeDevice`,
+-- with this Mac's Boat or Namespace sign-in), saying when it's up or why not.
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -108,6 +109,29 @@ local function save_rename(id: string)
 	sessions.rename_device(id, name):after(function() end, function(err: any)
 		set_pending(id, nil)
 		toast.show { title = ui.t("settings.devices.couldnt_rename"):get(), body = why(err), tone = "danger" }
+	end)
+end
+
+-- Crew: devboxes being woken, by id; each says once it's up or why not.
+local waking = ui.state("settings_device_waking", {} :: { [string]: boolean })
+
+local function wake(id: string, name: string)
+	if waking:peek()[id] then
+		return
+	end
+	waking:set_key(id, true)
+	toast.show { title = ui.t("crew.devices.waking", { name = name }):get(), body = ui.t("crew.devices.waking_body"):get() }
+	sessions.wake_device(id):after(function()
+		waking:set_key(id, nil)
+		toast.show { title = ui.t("crew.devices.awake", { name = name }):get(), tone = "success" }
+	end, function(err: any)
+		waking:set_key(id, nil)
+		local said = if type(err) == "string" then err elseif type(err) == "table" or type(err) == "userdata" then err.message else nil
+		toast.show {
+			title = ui.t("crew.devices.couldnt_wake", { name = name }):get(),
+			body = said or ui.t("settings.devices.try_later"):get(),
+			tone = "danger",
+		}
 	end)
 end
 
@@ -229,6 +253,20 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 			removing_open:set(true)
 		end,
 	}
+	-- Crew: an away devbox, not already waking, wakes from here.
+	local function wakeable(): boolean
+		local now = d:get()
+		return now.devbox ~= nil and not now.here and now.online ~= true and not waking:get()[id]
+	end
+	local wake_row = Menu.Row {
+		icon = "sun",
+		label = locale.s("crew.devices.wake"),
+		description = locale.s("crew.devices.wake_description"),
+		on_click = function()
+			menu_open:set(false)
+			wake(id, name_of(d:peek()))
+		end,
+	}
 	local remove_later = Menu.Row {
 		icon = "trash-bin-minimalistic",
 		label = locale.s("settings.devices.remove"),
@@ -255,6 +293,9 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 			then nil
 			else ui.column {
 				w_full = true,
+				ui.show(wakeable, function(): Node
+					return ui.column { w_full = true, Menu.Rule {}, Menu.Group { wake_row } }
+				end),
 				Menu.Rule {},
 				Menu.Group {
 					ui.show(function(): boolean

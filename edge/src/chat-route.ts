@@ -9,6 +9,7 @@ import {
 } from "./env";
 import { fetchDurableObject } from "./forward";
 import type { RunnerDrop } from "./runner-revocation";
+import { crewForwardHeaders } from "./crew/authority";
 
 export function chatRoute(
   request: Request,
@@ -55,6 +56,8 @@ export function chatRoute(
     headers.set(RUNNER_DEVICE_HEADER, runner.device);
     headers.set(RUNNER_EPOCH_HEADER, String(runner.epoch));
   }
+  // Crew's x-crew-* headers: only the authority the Worker verified.
+  crewForwardHeaders(request, headers);
   headers.set(AUTH_USER_HEADER, userId);
   headers.delete(AUTH_ORG_HEADER);
   if (orgId) headers.set(AUTH_ORG_HEADER, orgId);

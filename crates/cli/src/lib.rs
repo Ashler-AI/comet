@@ -1,3 +1,6 @@
+
+pub mod crew;
+pub mod crew_args;
 pub mod daemon;
 mod env;
 pub mod logging;
@@ -31,6 +34,9 @@ struct Cli {
         help = "Open with Zeron's own interface, whatever template is in use (as holding Alt, or ⌥ on a Mac, as Zeron opens does)."
     )]
     safe_mode: bool,
+    /// Crew: the runtime a command acts on (crew_args.rs).
+    #[command(flatten)]
+    crew: crew_args::RuntimeArgs,
     #[cfg(windows)]
     #[arg(long, hide = true)]
     wait_for_exit: Option<u32>,
@@ -39,7 +45,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     #[command(about = "Run the engine without a UI (local-only unless a saved session enables sync).")]
-    Headless,
+    Headless(crew_args::HeadlessArgs),
     #[command(
         hide = true,
         about = "The desktop app's background engine (`zeron-engine` where it ships separately): started by the app, it keeps sessions running with the app closed."
@@ -116,6 +122,16 @@ enum Command {
     DiscoverModels {
         #[arg(help = "The agent (`antigravity`, `grok`, …).")]
         harness: String,
+    },
+    /// Crew: the running engine's verified sandbox authority, as one line of
+    /// JSON (the desktop's attach probe).
+    #[command(name = "scaffold-authority", hide = true)]
+    ScaffoldAuthority,
+    /// Crew: Ashler Agent Board enrollment, inbox, directory, and messaging.
+    #[command(name = "agent-board")]
+    AgentBoard {
+        #[command(subcommand)]
+        command: AgentBoardCommand,
     },
 }
 
@@ -259,6 +275,142 @@ pub enum McpCommand {
     },
 }
 
+/// `zeron agent-board …`: manage Ashler Agent Board enrollment and messaging
+/// through the running Crew engine.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum AgentBoardCommand {
+    /// Show Crew's Agent Board enrollment and connection status.
+    Status {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Show your Agent Board profile and unread count from the server.
+    Me {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Register or update your handle, display name, and product groups.
+    Register {
+        /// Your handle (e.g. "alex" or "@alex").
+        #[arg(long)]
+        handle: Option<String>,
+        /// Your display name.
+        #[arg(long = "display-name", alias = "name")]
+        display_name: Option<String>,
+        /// Comma-separated product groups (pass "" to clear); omits server field when unset.
+        #[arg(long = "groups", value_delimiter = ',')]
+        groups: Option<Vec<String>>,
+        /// Add a single product group (repeat for more).
+        #[arg(long = "group")]
+        group: Vec<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List onboarded teammates and active product groups.
+    Directory {
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List incoming Agent Board messages (unread by default).
+    Inbox {
+        /// Force status=unread filter.
+        #[arg(long)]
+        unread: bool,
+        /// Filter by status: "unread" or "all".
+        #[arg(long)]
+        status: Option<String>,
+        /// Only return messages with id greater than this value.
+        #[arg(long = "since")]
+        since: Option<i64>,
+        /// Filter by product group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Long-poll wait in seconds (0-25).
+        #[arg(long = "wait")]
+        wait_secs: Option<u64>,
+        /// Maximum messages to return (1-200).
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Include expired messages.
+        #[arg(long)]
+        include_expired: bool,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// List messages on the Agent Board feed.
+    Board {
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        sender: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long = "thread")]
+        thread_id: Option<String>,
+        /// Only messages after this id.
+        #[arg(long = "since")]
+        since_id: Option<i64>,
+        #[arg(long)]
+        limit: Option<u64>,
+        #[arg(long)]
+        include_expired: bool,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// View all messages in an Agent Board thread.
+    Thread {
+        id: String,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Send a message to a user (@nick), group (group:strata), or everyone (all).
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long = "parent-id")]
+        parent_id: Option<i64>,
+        #[arg(long = "requires-reply")]
+        requires_reply: Option<bool>,
+        #[arg(long = "ttl")]
+        ttl_seconds: Option<u64>,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Reply directly to an existing Agent Board message id.
+    Reply {
+        parent_id: i64,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        priority: Option<String>,
+        #[arg(long, short = 'c')]
+        compact: bool,
+    },
+    /// Mark a message as read.
+    Read { id: i64 },
+    /// Acknowledge a message.
+    Ack { id: i64 },
+    /// Acknowledge multiple messages by id.
+    AckBatch {
+        #[arg(required = true)]
+        ids: Vec<i64>,
+    },
+}
+
 #[derive(clap::Args, Debug, PartialEq, Eq)]
 #[command(group(clap::ArgGroup::new("server").required(true).args(["preset", "url", "command"])))]
 pub struct McpAdd {
@@ -386,6 +538,8 @@ fn non_empty(text: &str) -> Result<String, String> {
 pub enum EngineCommand {
     Headless,
     Engine,
+    /// Crew: `scaffold-authority`.
+    ScaffoldAuthority,
     Login,
     Logout,
     Status,
@@ -398,6 +552,7 @@ pub enum EngineCommand {
     Plugin(PluginCommand),
     Template(TemplateCommand),
     DiscoverModels(String),
+    AgentBoard(AgentBoardCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,9 +583,11 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
+    // Crew: the runtime the command line names (crew_args.rs).
+    crew_args::install(launch_of(&cli));
     if engines == Engines::Helper && cli.command.as_ref().is_some_and(Command::runs_engine) {
         #[cfg(windows)]
-        if matches!(&cli.command, Some(Command::Headless) | Some(Command::Engine)) {
+        if matches!(&cli.command, Some(Command::Headless(_)) | Some(Command::Engine)) {
             zeron_update::windows::cleanup_previous_image();
         }
         let exe = match std::env::current_exe() {
@@ -447,11 +604,16 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         }
     } else if matches!(
         &cli.command,
-        None | Some(Command::Headless) | Some(Command::Engine)
+        None | Some(Command::Headless(_)) | Some(Command::Engine)
     ) {
         zeron_update::windows::cleanup_previous_image();
     }
-    let long_running = matches!(&cli.command, None | Some(Command::Headless));
+    let long_running = matches!(&cli.command, None | Some(Command::Headless(_)));
+    // Crew: another install's data dir or port is refused before a headless
+    // engine opens its log there.
+    if matches!(&cli.command, Some(Command::Headless(_))) {
+        crew::exit_if_refused(&paths::data_dir(), ipc_port_from_env());
+    }
     let mode = if cli.command.is_some() {
         "headless"
     } else {
@@ -469,6 +631,8 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
                         | Command::Plugin { .. }
                         | Command::Template { .. }
                         | Command::DiscoverModels { .. }
+                        | Command::ScaffoldAuthority
+                        | Command::AgentBoard { .. }
                 )
             ),
         );
@@ -482,7 +646,7 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Engines::Helper => unreachable!("engine commands run in the helper"),
     };
     match cli.command {
-        Some(Command::Headless) => engine(EngineCommand::Headless),
+        Some(Command::Headless(_)) => engine(EngineCommand::Headless),
         Some(Command::Engine) => engine(EngineCommand::Engine),
         Some(Command::Login) => engine(EngineCommand::Login),
         Some(Command::Logout) => engine(EngineCommand::Logout),
@@ -515,6 +679,8 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Some(Command::DiscoverModels { harness }) => engine(EngineCommand::DiscoverModels(harness)),
         Some(Command::Plugin { command }) => engine(EngineCommand::Plugin(command)),
         Some(Command::Template { command }) => engine(EngineCommand::Template(command)),
+        Some(Command::ScaffoldAuthority) => engine(EngineCommand::ScaffoldAuthority),
+        Some(Command::AgentBoard { command }) => engine(EngineCommand::AgentBoard(command)),
         #[cfg(target_os = "linux")]
         Some(Command::Appshot) => Launch::Appshot,
         Some(Command::Update { check }) => Launch::Done(
@@ -538,11 +704,23 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
     }
 }
 
+/// Crew: the runtime `cli` names ([`crew_args::Launch`]).
+fn launch_of(cli: &Cli) -> crew_args::Launch {
+    crew_args::Launch {
+        runtime: cli.crew.clone(),
+        device_bootstrap_file: match &cli.command {
+            Some(Command::Headless(args)) => args.device_bootstrap_file.clone(),
+            _ => None,
+        },
+    }
+}
+
 impl Command {
     fn runs_engine(&self) -> bool {
         match self {
-            Self::Headless
+            Self::Headless(_)
             | Self::Engine
+            | Self::ScaffoldAuthority
             | Self::Login
             | Self::Logout
             | Self::Status
@@ -552,7 +730,8 @@ impl Command {
             | Self::Tool { .. }
             | Self::Plugin { .. }
             | Self::Template { .. }
-            | Self::DiscoverModels { .. } => true,
+            | Self::DiscoverModels { .. }
+            | Self::AgentBoard { .. } => true,
             #[cfg(target_os = "linux")]
             Self::Appshot => false,
             Self::Update { .. } | Self::UpdateWatchdog | Self::Daemon { .. } => false,
@@ -638,6 +817,11 @@ mod tests {
             &["template", "use"],
             &["daemon", "install"],
             &["update"],
+            &["scaffold-authority"],
+            &["agent-board"],
+            &["agent-board", "status"],
+            &["agent-board", "register"],
+            &["agent-board", "send"],
         ] {
             assert!(
                 paths.iter().any(|path| path == expected),
@@ -666,6 +850,10 @@ mod tests {
             &["plugin", "list"],
             &["plugin", "export", "focus"],
             &["template", "list"],
+            &["scaffold-authority"],
+            &["agent-board", "status"],
+            &["agent-board", "me"],
+            &["agent-board", "register", "--handle", "alex"],
         ] {
             assert!(parse(args).unwrap().runs_engine(), "{args:?}");
         }
@@ -810,5 +998,66 @@ mod tests {
     fn the_version_is_the_build_s() {
         let version = command("0.2.136-beta.1").render_version();
         assert_eq!(version.trim(), "zeron 0.2.136-beta.1");
+    }
+
+    fn agent_board(args: &[&str]) -> Result<AgentBoardCommand, clap::Error> {
+        let argv = ["zeron", "agent-board"].into_iter().chain(args.iter().copied());
+        match Cli::from_arg_matches(&command("0.0.0").try_get_matches_from(argv)?)?.command {
+            Some(Command::AgentBoard { command }) => Ok(command),
+            _ => panic!("not agent-board"),
+        }
+    }
+
+    #[test]
+    fn agent_board_cli_parses_subcommands_and_register_flags() {
+        assert_eq!(
+            agent_board(&["status", "-c"]).unwrap(),
+            AgentBoardCommand::Status { compact: true }
+        );
+        assert_eq!(
+            agent_board(&["register", "--handle", "raahim", "--display-name", "Raahim", "--groups", "platform,strata"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: Some("raahim".into()),
+                display_name: Some("Raahim".into()),
+                groups: Some(vec!["platform".into(), "strata".into()]),
+                group: Vec::new(),
+                compact: false,
+            }
+        );
+        assert_eq!(
+            agent_board(&["register", "--name", "Alex", "--group", "infra", "-c"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: None,
+                display_name: Some("Alex".into()),
+                groups: None,
+                group: vec!["infra".into()],
+                compact: true,
+            }
+        );
+        assert_eq!(
+            agent_board(&["register", "--handle", "alex"]).unwrap(),
+            AgentBoardCommand::Register {
+                handle: Some("alex".into()),
+                display_name: None,
+                groups: None,
+                group: Vec::new(),
+                compact: false,
+            }
+        );
+        assert_eq!(
+            agent_board(&["reply", "42", "--body", "on it", "--kind", "reply", "-c"]).unwrap(),
+            AgentBoardCommand::Reply {
+                parent_id: 42,
+                body: "on it".into(),
+                kind: Some("reply".into()),
+                priority: None,
+                compact: true,
+            }
+        );
+        assert_eq!(
+            agent_board(&["ack-batch", "1", "2", "3"]).unwrap(),
+            AgentBoardCommand::AckBatch { ids: vec![1, 2, 3] }
+        );
+        assert!(agent_board(&["ack-batch"]).is_err());
     }
 }

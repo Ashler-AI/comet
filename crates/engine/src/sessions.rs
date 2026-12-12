@@ -349,6 +349,10 @@ struct Revival {
 }
 
 struct Inner {
+    /// Crew: a Boat devbox's TTL, protecting the turns that run here
+    /// (boat_lease.rs), followed by [`follow_turns_for_boat`]. Unset off a
+    /// Boat devbox ([`SessionsEngine::install_boat_lease`]).
+    boat_lease: OnceLock<crate::boat_lease::BoatLease>,
     voice: crate::voice::VoiceManager,
     device_id: String,
     runtime_tasks: Mutex<HashMap<String, Vec<zeron_proto::BackgroundTask>>>,
@@ -365,6 +369,9 @@ struct Inner {
     ipc_none: std::sync::atomic::AtomicBool,
     ipc_token_file: Mutex<Option<std::path::PathBuf>>,
     mcp_endpoint: Mutex<Option<Arc<zeron_mcp::http::McpHttpServer>>>,
+    /// Crew: this engine leads Scaffold's Board ([`SessionsEngine::offer_board_tools`]),
+    /// so its chats' agents are offered the board tools.
+    board_tools: std::sync::atomic::AtomicBool,
     viewers: Arc<Viewers>,
     journal: Arc<RunJournal>,
     registry: Arc<HarnessRegistry>,
@@ -386,6 +393,8 @@ struct Inner {
     turn_listener: OnceLock<TurnListener>,
     plugins: OnceLock<crate::plugins::Plugins>,
     mcp_servers: OnceLock<Arc<crate::mcp_servers::McpServers>>,
+    /// Crew: native Ashler Agent Board live inbox turn-reminder provider.
+    crew_agent_board: OnceLock<Arc<crate::crew_agent_board::CrewAgentBoard>>,
     warm: Mutex<HashMap<String, warm_start::WarmStart>>,
     warm_leases: Mutex<Option<(std::time::Duration, std::time::Duration)>>,
     delegations: OnceLock<crate::delegation::Delegations>,
@@ -539,8 +548,9 @@ impl SessionsEngine {
         registry: Arc<HarnessRegistry>,
     ) -> Self {
         let (sessions_tx, _) = watch::channel(Vec::new());
-        Self {
+        let engine = Self {
             inner: Arc::new(Inner {
+                boat_lease: OnceLock::new(),
                 voice: crate::voice::VoiceManager::default(),
                 device_id,
                 runtime_tasks: Mutex::new(HashMap::new()),
@@ -559,6 +569,7 @@ impl SessionsEngine {
                 ipc_none: std::sync::atomic::AtomicBool::new(false),
                 ipc_token_file: Mutex::new(None),
                 mcp_endpoint: Mutex::new(None),
+                board_tools: std::sync::atomic::AtomicBool::new(false),
                 viewers: Arc::default(),
                 journal,
                 registry,
@@ -580,6 +591,7 @@ impl SessionsEngine {
                 turn_listener: OnceLock::new(),
                 plugins: OnceLock::new(),
                 mcp_servers: OnceLock::new(),
+                crew_agent_board: OnceLock::new(),
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
                 delegations: OnceLock::new(),
@@ -593,6 +605,22 @@ impl SessionsEngine {
                 auth_dispatches: Mutex::new(HashMap::new()),
                 dispatch_wakes: Mutex::new(HashMap::new()),
             }),
+        };
+        engine
+    }
+
+    /// Crew: protect this devbox's turns with its Boat TTL (boat_lease.rs),
+    /// once, at assembly ([`crate::EngineCore`]). A lease with nothing to
+    /// protect (not a Boat devbox) is let go.
+    pub(crate) fn install_boat_lease(&self, lease: crate::boat_lease::BoatLease) {
+        if !lease.required() || self.inner.boat_lease.set(lease).is_err() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(follow_turns_for_boat(Arc::downgrade(&self.inner), self.inner.sessions_tx.subscribe()));
+            }
+            Err(_) => tracing::error!("no runtime to follow this devbox's turns: its Boat TTL won't be renewed"),
         }
     }
 
@@ -672,6 +700,19 @@ impl SessionsEngine {
 
     pub fn set_ipc_token_file(&self, path: std::path::PathBuf) {
         *lock(&self.inner.ipc_token_file) = Some(path);
+    }
+
+    /// Crew: this engine leads Scaffold's Board (crew_board.rs), so runs
+    /// started after this offer their agent the board tools.
+    pub fn offer_board_tools(&self) {
+        self.inner
+            .board_tools
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Crew: attach native Ashler Agent Board (crew_agent_board.rs).
+    pub fn set_crew_agent_board(&self, board: Arc<crate::crew_agent_board::CrewAgentBoard>) {
+        let _ = self.inner.crew_agent_board.set(board);
     }
 
     pub async fn serve_mcp_endpoint(
@@ -1360,6 +1401,11 @@ impl SessionsEngine {
             .map_err(EngineError::Other)?;
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
             .map_err(EngineError::Other)?;
+        // Crew: on a Boat devbox, no user work reaches a harness before the
+        // box's TTL is confirmed (boat_lease.rs); elsewhere this does nothing.
+        if !idle && let Some(lease) = self.inner.boat_lease.get() {
+            lease.protect().await.map_err(EngineError::Other)?;
+        }
         if let Some(id) = &message_id
             && self.inner.reviving(chat_id, id)
             && lock(&self.inner.runs).contains_key(chat_id)
@@ -1443,18 +1489,27 @@ impl SessionsEngine {
             };
             let user_id = message_id.clone().unwrap_or_else(new_id);
             let mut bootstrap = None;
+            let mut board_reminder = None;
             let same_runtime = route.is_some();
             let reconfigure = route == Some(true);
             let accepted = if steerable && same_runtime {
                 bootstrap =
                     self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
+                board_reminder = self.turn_board(chat_id, &request.prompt, || {
+                    self.is_first_prompt(chat_id, &user_id)
+                });
+                let harness_ready = if harness_id == HarnessId::Opencode {
+                    delivered.to_owned()
+                } else {
+                    zeron_proto::invocation::harness_prompt(delivered, harness_id)
+                };
+                let prompt = match &board_reminder {
+                    Some(reminder) => reminder.prepend_to(&harness_ready),
+                    None => harness_ready,
+                };
                 let message = SteerMessage {
-                    prompt: if harness_id == HarnessId::Opencode {
-                        delivered.to_owned()
-                    } else {
-                        zeron_proto::invocation::harness_prompt(delivered, harness_id)
-                    },
+                    prompt,
                     message_id: Some(user_id.clone()),
                     attachments: request.attachments.clone(),
                     config: reconfigure.then(|| Box::new(request.clone())),
@@ -1484,18 +1539,17 @@ impl SessionsEngine {
                         permit.send(message);
                         Ok::<bool, EngineError>(true)
                     }) {
-                        Some(Ok(true)) => true,
-                        Some(Ok(false)) => false,
+                        Some(Ok(true)) => Some(handle),
+                        Some(Ok(false)) | None => None,
                         Some(Err(err)) => return Err(err),
-                        None => false,
                     }
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             };
-            if accepted {
+            if let Some(handle) = accepted {
                 if reconfigure {
                     if let Some(h) = lock(&self.inner.runs)
                         .get_mut(chat_id)
@@ -1507,6 +1561,12 @@ impl SessionsEngine {
                 }
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
+                    if let Some(reminder) = board_reminder.take() {
+                        reminder.commit(
+                            self.crew_agent_board().map(|board| &**board),
+                            Some(handle.doc()),
+                        );
+                    }
                     if bootstrap.is_some() {
                         history_sent.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -1998,6 +2058,34 @@ impl SessionsEngine {
         )
     }
 
+    /// The Board text a turn of `chat_id` carries (crew_board_handed.rs).
+    fn turn_board(
+        &self,
+        chat_id: &str,
+        raw_prompt: &str,
+        first_prompt: impl FnOnce() -> bool,
+    ) -> Option<crate::crew_board_handed::TurnBoard> {
+        let handle = self.doc_handle(chat_id).ok();
+        crate::crew_board_handed::TurnBoard::prepare(
+            self.crew_agent_board().map(|board| &**board),
+            handle.as_deref().map(|handle| handle.doc()),
+            chat_id,
+            raw_prompt,
+            first_prompt,
+        )
+    }
+
+    /// Crew: the desktop's Agent Board, when it has one.
+    pub(crate) fn crew_agent_board(&self) -> Option<&Arc<crate::crew_agent_board::CrewAgentBoard>> {
+        self.inner.crew_agent_board.get()
+    }
+
+    /// [`first_prompt_in`] `chat_id`'s transcript.
+    fn is_first_prompt(&self, chat_id: &str, message_id: &str) -> bool {
+        self.doc_handle(chat_id)
+            .is_ok_and(|handle| first_prompt_in(handle.doc(), message_id))
+    }
+
     pub async fn steer(
         &self,
         chat_id: &str,
@@ -2056,11 +2144,17 @@ impl SessionsEngine {
             request.attachments = attachments.clone();
             Box::new(request)
         });
+        let board_reminder =
+            self.turn_board(chat_id, prompt, || self.is_first_prompt(chat_id, &user_id));
+        let harness_ready = if harness_id == HarnessId::Opencode {
+            delivered.to_owned()
+        } else {
+            zeron_proto::invocation::harness_prompt(delivered, harness_id)
+        };
         let message = SteerMessage {
-            prompt: if harness_id == HarnessId::Opencode {
-                delivered.to_owned()
-            } else {
-                zeron_proto::invocation::harness_prompt(delivered, harness_id)
+            prompt: match &board_reminder {
+                Some(reminder) => reminder.prepend_to(&harness_ready),
+                None => harness_ready,
             },
             message_id: Some(user_id.clone()),
             attachments,
@@ -2102,6 +2196,12 @@ impl SessionsEngine {
             self.note_turn_start(chat_id, &request.cwd);
         }
         if self.is_live(chat_id, &run_id) {
+            if let Some(reminder) = board_reminder {
+                reminder.commit(
+                    self.crew_agent_board().map(|board| &**board),
+                    Some(handle.doc()),
+                );
+            }
             if bootstrap.is_some() {
                 history_sent.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -2702,11 +2802,18 @@ impl SessionsEngine {
                 }
             }
         }
+        // Crew: no more Boat protection (after the turns to revive are marked).
+        if let Some(lease) = self.inner.boat_lease.get() {
+            lease.shutdown_now();
+        }
         let chats: Vec<String> = lock(&self.inner.runs).keys().cloned().collect();
         for chat_id in chats {
             if let Err(err) = self.terminate(&chat_id).await {
                 tracing::warn!(chat = %chat_id, error = %err, "shutdown interrupt failed");
             }
+        }
+        if let Some(lease) = self.inner.boat_lease.get() {
+            lease.shutdown().await;
         }
         self.inner.journal.flush_all();
     }
@@ -3585,14 +3692,18 @@ impl Inner {
         let allow_external_pool_calls = Self::allows_external_pool_calls_for(mode, access);
         let delegation = self.delegation(chat_id);
         let external_servers = self.external_server_names();
-        Some(zeron_mcp::cli_instructions(
+        let mut instructions = zeron_mcp::cli_instructions(
             waits,
             side_chats_only,
             delegation,
             &external_servers,
             sandboxed_bridge,
             allow_external_pool_calls,
-        ))
+        );
+        if self.board_tools.load(std::sync::atomic::Ordering::Acquire) {
+            instructions.push_str(zeron_mcp::BOARD_INSTRUCTIONS);
+        }
+        Some(instructions)
     }
 
     pub(super) fn build_zeron_tools(
@@ -3687,6 +3798,7 @@ impl Inner {
                     access,
                     cwd: cwd.clone(),
                     allow_external_pool_calls: true,
+                    board: self.board_tools.load(std::sync::atomic::Ordering::Acquire),
                 };
                 match endpoint.grant(origin) {
                     Ok(grant) => {
@@ -3777,6 +3889,11 @@ impl Inner {
                 value.to_owned(),
             );
         }
+        // Crew: this engine leads Scaffold's Board (crew_board.rs).
+        let board = self.board_tools.load(std::sync::atomic::Ordering::Acquire);
+        if board {
+            env.insert(zeron_proto::McpServer::BOARD_ENV.to_owned(), "1".to_owned());
+        }
         let endpoint = lock(&self.mcp_endpoint).clone();
         if let Some(endpoint) = endpoint {
             let origin = zeron_mcp::Origin {
@@ -3789,6 +3906,7 @@ impl Inner {
                 access,
                 cwd,
                 allow_external_pool_calls,
+                board,
             };
             match endpoint.grant(origin) {
                 Ok(grant) => {
@@ -4506,6 +4624,18 @@ fn history_used_legacy_zeron_mcp(
     saw_legacy_mcp
 }
 
+/// Whether `message_id` is its chat's first prompt: no other user message in
+/// `doc`. (Board routing names a chat's task after its first prompt.)
+fn first_prompt_in(doc: &SessionDoc, message_id: &str) -> bool {
+    doc.read_entries().is_ok_and(|entries| {
+        !entries
+            .iter()
+            .any(|entry| entry.role == MessageRole::User && entry.id != message_id)
+    })
+}
+
+/// Format `entries` within [`HISTORY_REPLAY_CHARS`] (newest messages win) in
+/// front of `prompt`, or `None` if `entries` carry no replayable text/tools.
 fn format_history_prompt(
     entries: &[zeron_doc::SessionMessageEntry],
     prompt: &str,
@@ -4784,6 +4914,84 @@ fn next_commit(last: Option<tokio::time::Instant>) -> tokio::time::Instant {
     match last {
         Some(at) => (at + std::time::Duration::from_millis(STREAM_COMMIT_MS)).max(now),
         None => now,
+    }
+}
+
+/// Crew: whether a chat's turn holds a Boat devbox awake (boat_lease.rs):
+/// it works, waits on an answer, or waits on background work that will
+/// wake it. A parked runtime between turns doesn't.
+fn under_way_for_boat(session: &Session) -> bool {
+    matches!(session.status, SessionStatus::Working | SessionStatus::AwaitingInput) || session.waiting.is_some()
+}
+
+/// Crew: follow this devbox's turns for its Boat TTL (boat_lease.rs). Each
+/// chat under way ([`under_way_for_boat`]) has its run's turn protected for
+/// as long as it is; one that's over (or whose run was replaced) is
+/// finished, and the last to finish resets the box's idle hour once. A turn
+/// the lease won't take (a revival at boot, a deadline gone close) gets its
+/// protection confirmed first, and is interrupted when that fails, as a
+/// renewal that fails interrupts the turns it protected: no work runs past
+/// the box's protection.
+async fn follow_turns_for_boat(inner: std::sync::Weak<Inner>, mut statuses: watch::Receiver<Vec<Session>>) {
+    let mut protected: HashMap<String, String> = HashMap::new();
+    loop {
+        let under_way: std::collections::HashSet<String> = statuses
+            .borrow_and_update()
+            .iter()
+            .filter(|session| under_way_for_boat(session))
+            .map(|session| session.chat_id.clone())
+            .collect();
+        let Some(inner) = inner.upgrade() else { return };
+        let Some(lease) = inner.boat_lease.get() else { return };
+        if inner.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let unprotected: Vec<String> = {
+            let runs = lock(&inner.runs);
+            protected.retain(|chat, run| {
+                let current = under_way.contains(chat) && runs.get(chat).is_some_and(|h| &h.run_id == run);
+                if !current {
+                    lease.finish_turn(run);
+                }
+                current
+            });
+            let mut unprotected = Vec::new();
+            for chat in &under_way {
+                if protected.contains_key(chat) {
+                    continue;
+                }
+                let Some(h) = runs.get(chat) else { continue };
+                match lease.start_turn(&h.run_id, &h.interrupt_token, &h.cancel, &h.engine_tx) {
+                    Ok(()) => {
+                        protected.insert(chat.clone(), h.run_id.clone());
+                    }
+                    Err(_) => unprotected.push(chat.clone()),
+                }
+            }
+            unprotected
+        };
+        if !unprotected.is_empty() {
+            let confirmed = lease.protect().await;
+            let runs = lock(&inner.runs);
+            for chat in unprotected {
+                let Some(h) = runs.get(&chat) else { continue };
+                if confirmed.is_ok()
+                    && lease.start_turn(&h.run_id, &h.interrupt_token, &h.cancel, &h.engine_tx).is_ok()
+                {
+                    protected.insert(chat, h.run_id.clone());
+                    continue;
+                }
+                tracing::error!(chat = %chat, "turn without Boat TTL protection: interrupted");
+                let _ = h.engine_tx.send(AgentEvent::Error { message: crate::boat_lease::FAILURE.into() });
+                // Engine cancellation precedes the harness waking or closing its stream.
+                let _ = h.cancel.send(true);
+                h.interrupt_token.cancel();
+            }
+        }
+        drop(inner);
+        if statuses.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -5946,6 +6154,10 @@ async fn drive_run(
 ) {
     let device_id = inner.device_id.clone();
     let harness_id = harness.id();
+    // The sender's own words, before the rewrites below (a revival's
+    // continuation, carried history, provider forms): what titles are made
+    // from, what the Agent Board reads to tell an inter-chat message, and
+    // what Board routing notes.
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let resumed_session = request.resume.clone();
@@ -6345,6 +6557,16 @@ async fn drive_run(
                 match prepared {
                     Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
                     Ok(()) => {
+                        let board_reminder = crate::crew_board_handed::TurnBoard::prepare(
+                            inner.crew_agent_board.get().map(|board| &**board),
+                            Some(&*doc),
+                            &chat_id,
+                            &user_prompt,
+                            || first_prompt_in(&doc, &resume_state.user_message_id),
+                        );
+                        if let Some(reminder) = &board_reminder {
+                            wire_request.prompt = reminder.prepend_to(&wire_request.prompt);
+                        }
                         crate::wake_trace::mark(crate::wake_trace::Stage::AgentSpawn);
                         let res = match warm.take() {
                             Some(taken) => {
@@ -6356,6 +6578,14 @@ async fn drive_run(
                             && let Some(notice_key) = pending_legacy_notice_key.take()
                         {
                             lock(&inner.legacy_mcp_notice_sent).insert(notice_key);
+                        }
+                        if res.is_ok()
+                            && let Some(reminder) = board_reminder
+                        {
+                            reminder.commit(
+                                inner.crew_agent_board.get().map(|board| &**board),
+                                Some(&*doc),
+                            );
                         }
                         res
                     }
@@ -9443,6 +9673,101 @@ mod tests {
         }
     }
 
+    /// Crew: a lease over a scripted `boat extend` (boat_lease.rs), counting
+    /// its calls; `fail` makes every one refuse.
+    fn scripted_boat_lease(fail: bool) -> (crate::boat_lease::BoatLease, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let lease = crate::boat_lease::BoatLease::new(
+            Ok(Some("bx_23456789".into())),
+            Arc::new(move |_id: String, _cancel: CancellationToken| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { if fail { Err("denied".to_owned()) } else { Ok(()) } })
+                    as futures::future::BoxFuture<'static, Result<(), String>>
+            }),
+        );
+        (lease, calls)
+    }
+
+    async fn until(mut met: impl FnMut() -> bool, what: &str) {
+        for _ in 0..500 {
+            if met() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// Crew: a Boat devbox's turn runs under its TTL. The box is confirmed
+    /// before the turn reaches the harness, the turn is protected while it
+    /// works, and its end resets the box's idle hour once (then nothing
+    /// more: a parked runtime keeps no box awake).
+    #[tokio::test]
+    async fn a_boat_devbox_s_turn_runs_under_its_ttl() {
+        use super::*;
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness { feed: Mutex::new(Some(rx)) }));
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+        let (lease, extends) = scripted_boat_lease(false);
+        core.sessions.install_boat_lease(lease);
+        let chat = "chat-boat";
+        core.sessions.dispatch(chat, HarnessId::Mock, request(), None).await.unwrap();
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 1, "confirmed before the turn started");
+        let run = lock(&core.sessions.inner.runs).get(chat).unwrap().run_id.clone();
+        let lease = core.sessions.inner.boat_lease.get().unwrap();
+        until(|| lease.active(&run), "the working turn is protected").await;
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        until(|| extends.load(std::sync::atomic::Ordering::SeqCst) == 2, "the end resets the idle hour").await;
+        assert!(!lease.active(&run));
+        assert_eq!(core.sessions.session_status(chat).map(|s| s.status), Some(SessionStatus::Idle));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 2, "a parked runtime renews nothing");
+        core.sessions.shutdown().await;
+    }
+
+    /// Crew: work a Boat devbox can't protect never starts there: the send
+    /// fails with Crew's words, before its message is written or a run made.
+    #[tokio::test]
+    async fn a_boat_devbox_refuses_work_it_cannot_protect() {
+        use super::*;
+        let (_feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness { feed: Mutex::new(Some(rx)) }));
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+        let (lease, extends) = scripted_boat_lease(true);
+        core.sessions.install_boat_lease(lease);
+        let error = core.sessions.dispatch("chat-boat", HarnessId::Mock, request(), None).await.unwrap_err();
+        assert!(error.to_string().contains("Boat TTL"), "{error}");
+        assert_eq!(extends.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(lock(&core.sessions.inner.runs).get("chat-boat").is_none(), "no run was made");
+        core.sessions.shutdown().await;
+    }
+
+    /// Crew: which chats hold a Boat devbox awake.
+    #[test]
+    fn a_chat_holds_a_devbox_awake_while_its_turn_is_under_way() {
+        let session = |status, waiting: bool| -> Session {
+            let mut row: Session = serde_json::from_value(serde_json::json!({
+                "chatId": "c", "deviceId": "d", "status": status, "updatedAt": "2026-12-02T00:00:00Z",
+            }))
+            .unwrap();
+            if waiting {
+                row.waiting = serde_json::from_value(serde_json::json!({"since": "2026-12-02T00:00:00Z"})).ok();
+                assert!(row.waiting.is_some(), "a waiting row parses");
+            }
+            row
+        };
+        assert!(under_way_for_boat(&session("working", false)));
+        assert!(under_way_for_boat(&session("awaitingInput", false)));
+        assert!(under_way_for_boat(&session("idle", true)), "waiting on background work that will wake it");
+        assert!(!under_way_for_boat(&session("idle", false)));
+        assert!(!under_way_for_boat(&session("errored", false)));
+    }
+
     #[tokio::test]
     async fn empty_subagent_events_commit_once_per_window_not_per_tick() {
         use super::*;
@@ -10574,6 +10899,23 @@ mod tests {
                     .is_some_and(|s| s.contains("zeron_discover") && s.contains("zeron_call"))
             );
 
+            for setup in [&codex_full, &codex_auto] {
+                assert!(!setup.grant.as_ref().unwrap().origin().board);
+                assert!(!setup.system_instructions.as_deref().unwrap().contains("board_start"));
+            }
+            sessions.offer_board_tools();
+            for request in [&full_req, &sandboxed_req] {
+                let setup = sessions.inner.build_zeron_tools(
+                    "chat-1",
+                    HarnessId::Codex,
+                    request,
+                    false,
+                    false,
+                );
+                assert!(setup.grant.as_ref().unwrap().origin().board);
+                assert!(setup.system_instructions.as_deref().unwrap().contains("board_start"));
+            }
+
             sessions.set_cli_shim_ready(false);
             let fallback_claude = sessions.inner.build_zeron_tools(
                 "chat-1",
@@ -11702,5 +12044,271 @@ mod tests {
             &[normalized_entry],
             Some((&journal, "chat-norm-cli")),
         ));
+    }
+
+    #[tokio::test]
+    async fn agent_board_decorates_harness_prompt_and_suppresses_hooks_without_polluting_loro_or_agent_messages() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper::{Method, Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let service = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if req.method() == Method::GET && path == "/v1/stream" {
+                            let body = Full::new(Bytes::from_static(b": ok\n\n"))
+                                .map_err(|never| match never {})
+                                .boxed();
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(body)
+                                    .unwrap(),
+                            );
+                        }
+                        let payload = match path.as_str() {
+                            "/v1/me" => serde_json::json!({
+                                "profile": {
+                                    "email": "alex@ashler.ai",
+                                    "handle": "alex",
+                                    "display_name": "Alex",
+                                    "groups": ["platform"],
+                                    "can_broadcast_all": true
+                                },
+                                "unread_count": 1
+                            }),
+                            "/v1/directory" => serde_json::json!({
+                                "users": [],
+                                "groups": [{"name": "platform", "member_count": 1, "members": ["alex"]}]
+                            }),
+                            "/v1/inbox" => serde_json::json!({
+                                "user": "alex@ashler.ai",
+                                "unread_count": 1,
+                                "items": [{
+                                    "status": "unread",
+                                    "delivered_at": "2026-12-03T16:00:00Z",
+                                    "message": {
+                                        "id": 77,
+                                        "thread_id": "44444444-4444-4444-4444-444444444444",
+                                        "sender_email": "nick@ashler.ai",
+                                        "sender_handle": "nick",
+                                        "target": {"type": "group", "name": "platform"},
+                                        "kind": "fyi",
+                                        "priority": "normal",
+                                        "subject": "Heads up",
+                                        "body": "Deploying now",
+                                        "requires_reply": false
+                                    }
+                                }]
+                            }),
+                            _ => serde_json::json!({}),
+                        };
+                        let body = Full::new(Bytes::from(payload.to_string()))
+                            .map_err(|never| match never {})
+                            .boxed();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        struct BoardRecordingHarness {
+            requests: Arc<Mutex<Vec<RunRequest>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Harness for BoardRecordingHarness {
+            fn id(&self) -> HarnessId {
+                HarnessId::Mock
+            }
+            fn display_name(&self) -> &str {
+                "Board recording"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[zeron_proto::ReasoningLevel::Medium]
+            }
+            async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+                Ok(Vec::new())
+            }
+            async fn run(
+                &self,
+                request: RunRequest,
+                _controls: RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<AgentEvent, zeron_harness::HarnessError>>,
+                zeron_harness::HarnessError,
+            > {
+                lock(&self.requests).push(request.clone());
+                self.notify.notify_waiters();
+                let events = vec![
+                    Ok(AgentEvent::SessionStarted {
+                        harness: HarnessId::Mock,
+                        model: "mock-board".into(),
+                        tools: Vec::new(),
+                        cwd: request.cwd,
+                        session_id: "board-session-1".into(),
+                        assistant_message_id: "board-assistant-1".into(),
+                    }),
+                    Ok(AgentEvent::TextDelta { text: "ok".into() }),
+                    Ok(AgentEvent::Done {
+                        status: DoneStatus::Completed,
+                        result: None,
+                        error: None,
+                        session_id: Some("board-session-1".into()),
+                    }),
+                ];
+                Ok(futures::stream::iter(events).boxed())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(BoardRecordingHarness {
+            requests: requests.clone(),
+            notify: notify.clone(),
+        }));
+        let core = crate::EngineCore::assemble(
+            dir.path(),
+            Arc::new(registry),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let board = Arc::new(crate::crew_agent_board::CrewAgentBoard::spawn(
+            crate::crew_agent_board::CrewAgentBoardConfig {
+                data_dir: dir.path().join("board"),
+                base_url: url,
+                explicit_base_url: true,
+                dev_user: Some("alex@ashler.ai".into()),
+                gcloud_account_override: None,
+                gcloud_executable_override: None,
+                cloudsdk_config: None,
+                zeron_executable: Some(std::path::PathBuf::from("/usr/local/bin/zeron")),
+            },
+            None,
+        ));
+        let mut watch = board.watch();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if watch.borrow().phase == zeron_proto::AgentBoardPhase::Ready {
+                    break;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("board ready");
+        core.set_crew_agent_board(board.clone());
+
+        // 1. User message receives Agent Board reminder + hook suppression env while Loro doc stays clean.
+        core.sessions
+            .dispatch(
+                "chat-board",
+                HarnessId::Mock,
+                RunRequest {
+                    prompt: "check the repo".into(),
+                    cwd: dir.path().to_str().unwrap().to_string(),
+                    ..request()
+                },
+                Some("user-msg-1".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&requests).is_empty() {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("first harness run recorded");
+
+        let recorded = lock(&requests).clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].prompt.contains("#77 [normal/fyi] from @nick"));
+        assert!(recorded[0].prompt.ends_with("\n\ncheck the repo"));
+        assert_eq!(
+            recorded[0].env.get("AGENT_BOARD_HOOKS_DISABLED").map(String::as_str),
+            Some("1")
+        );
+
+        let entries = core
+            .sessions
+            .doc_handle("chat-board")
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap();
+        let user_entry = entries.iter().find(|e| e.id == "user-msg-1").unwrap();
+        assert_eq!(
+            user_entry.parts,
+            vec![MessagePart::Text {
+                id: "t0".into(),
+                text: "check the repo".into(),
+            }]
+        );
+
+        // 2. Inter-chat agent_messages skip Agent Board injection even on a fresh chat.
+        let agent_prompt = zeron_proto::agent_messages::agent_message(
+            "Coordinator",
+            "chat-coord",
+            "ping from peer chat",
+        );
+        core.sessions
+            .dispatch(
+                "chat-peer",
+                HarnessId::Mock,
+                RunRequest {
+                    prompt: agent_prompt.clone(),
+                    cwd: dir.path().to_str().unwrap().to_string(),
+                    ..request()
+                },
+                Some("agent-msg-1".into()),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lock(&requests).len() < 2 {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("second harness run recorded");
+
+        let recorded = lock(&requests).clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].prompt, agent_prompt);
+
+        board.shutdown();
+        core.sessions.shutdown().await;
     }
 }

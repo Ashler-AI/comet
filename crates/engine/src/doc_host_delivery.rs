@@ -126,6 +126,13 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
             tokio::time::sleep(backoff).await;
             continue;
         };
+        // Crew: a sandbox that failed or stopped never claims its host again
+        // (crew_cloud::sandbox_retired), so its wake is settled, not retried.
+        if host.workspace().is_some_and(|workspace| crate::crew_cloud::sandbox_retired(workspace, chat, &target)) {
+            tracing::info!(%chat, device = %target, "crew: the chat's sandbox is gone; its wake is settled");
+            let _ = host.inner.store.complete_sync_job(chat, "remote-wake", version);
+            return;
+        }
         let rows_flushed = host.inner.store.has_pending_chat_updates(chat).ok() == Some(false);
         let sent = async {
             let bearer = edge.bearer().await?;
@@ -144,6 +151,17 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
         let accepted = match sent {
             Ok(response) if response.status().is_success() => {
                 awaiting_credits = false;
+                // Crew: queued for a host that isn't connected (a paused
+                // sandbox's last host, its row not yet moved to the paused
+                // epoch's; a sleeping Boat devbox): wake its machine, whose
+                // host finds the send. A devbox that looks connected is looked
+                // at again (crew_wake).
+                let delivered = response
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body["delivered"].as_bool());
+                host.crew_wake(chat, &target, delivered != Some(false));
                 true
             }
             Ok(response) if matches!(response.status().as_u16(), 400 | 403) => {
@@ -158,6 +176,12 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
                 false
             }
             Ok(response) => {
+                // Crew: an unclaimed sandbox host is often a paused sandbox's:
+                // the send wakes it (Crew main #237, crew_cloud.rs), as it
+                // does a devbox's no host has claimed.
+                if response.status().as_u16() == 404 {
+                    host.crew_wake(chat, &target, false);
+                }
                 tracing::debug!(%chat, device = %target, status = response.status().as_u16(), "remote host wake retrying");
                 false
             }
@@ -379,6 +403,156 @@ mod tests {
         assert!(alive.load(Ordering::SeqCst) >= 1);
         host.shutdown_workers().await;
         server.abort();
+    }
+
+    /// Crew: a send to a chat on a Boat devbox no host holds (the Edge
+    /// queued its nudge, undelivered) wakes the box; one a connected host
+    /// took doesn't, then (devbox_send_wake.rs looks at it again later).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_send_no_host_took_wakes_its_sleeping_devbox() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge = format!("http://{}", listener.local_addr().unwrap());
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudged = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (answer, seen) = (connected.clone(), nudged.clone());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (answer, seen) = (answer.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0; 4096];
+                    while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                    let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_owned();
+                    // This edge answers nudges only (rooms: 404).
+                    let response = match line.strip_prefix("POST /device/").and_then(|rest| rest.split_once("/nudge ")) {
+                        Some((device, _)) => {
+                            let body = format!(r#"{{"delivered":{},"queued":true}}"#, answer.load(Ordering::SeqCst));
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            seen.lock().unwrap().push(device.to_owned());
+                            return;
+                        }
+                        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let workspace = WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "sender".into(),
+                device_name: "Sender".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace.create_chat("asleep", None, Some("box"), None, None).unwrap();
+        workspace.create_chat("awake", None, Some("other-box"), None, None).unwrap();
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "sender".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token(&edge, "test")),
+            },
+        );
+        host.set_workspace(workspace.clone());
+        let fake = crate::devbox_send_wake::FakeDevboxes::boat("box");
+        fake.boats.lock().unwrap().insert("other-box".into());
+        let wakes = Arc::new(crate::devbox_send_wake::DevboxSendWake::with(Box::new(fake.clone())));
+        host.set_devbox_send_wake(&wakes);
+        let steer = |id: &str| SessionCommandPayload::Steer { prompt: "hello".into(), message_id: Some(id.into()) };
+
+        host.queue_command("asleep", steer("m1")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while fake.woken().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a send no host took didn't wake its devbox");
+        assert_eq!(fake.woken(), ["box"]);
+
+        connected.store(true, Ordering::SeqCst);
+        host.queue_command("awake", steer("m2")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !nudged.lock().unwrap().iter().any(|device| device == "other-box") {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the second send's host was never nudged");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(fake.woken(), ["box"], "a host that took its nudge isn't woken (yet)");
+        wakes.shutdown();
+        host.shutdown_workers().await;
+        server.abort();
+    }
+
+    /// Crew: what a send's devbox wake waits on. Failure modes: a message
+    /// queued behind a turn on a box that then stopped is never woken for;
+    /// a command past its expiry, which no host will run, wakes a box.
+    #[tokio::test]
+    async fn a_devbox_wake_waits_on_queued_rows_and_unexpired_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let workspace = WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "sender".into(),
+                device_name: "Sender".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace.create_chat("chat", None, Some("box"), None, None).unwrap();
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig { device_id: "sender".into(), default_harness: HarnessId::Mock, edge: None },
+        );
+        host.set_workspace(workspace.clone());
+        assert!(host.messages_for_host("chat").unwrap().is_empty());
+
+        let steer = SessionCommandPayload::Steer { prompt: "hello".into(), message_id: Some("m1".into()) };
+        host.queue_command("chat", steer).unwrap();
+        let row = host.queue_message("chat", "after this turn", Vec::new()).unwrap();
+        let expired = zeron_doc::SessionCommandEntry {
+            id: "old".into(),
+            payload: SessionCommandPayload::Steer { prompt: "stale".into(), message_id: Some("m0".into()) },
+            issued_by: "sender".into(),
+            issued_at: 1,
+            based_on: None,
+            expires_at: Some(2),
+            status: zeron_doc::SessionCommandStatus::Pending,
+            resolution: None,
+        };
+        host.open("chat").unwrap().doc.queue_command(&expired).unwrap();
+        assert_eq!(
+            host.messages_for_host("chat").unwrap(),
+            std::collections::HashSet::from(["m1".to_owned(), row])
+        );
+        host.shutdown_workers().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4199,5 +4199,46 @@
       "imported_toast": "{count, plural, one {Theme imported} other {# themes imported}}",
       "imported_body": "It's under Yours."
     }
+  },
+  "crew": {
+    "signin": {
+      "title": "Welcome\nto Crew",
+      "lines": {
+        "agents": "Your agents run on Crew's shared accounts.",
+        "chats": "Your chats stay in step across your computers.",
+        "account": "Sign in with Scaffold to begin."
+      },
+      "sign_in": "Sign in"
+    },
+    "providers": {
+      "managed": "On Crew's shared accounts",
+      "managed_hint": "Agent Auth signs it in with Crew's shared accounts, in Settings → Providers.",
+      "found": "{n, plural, one {Found # agent on this computer. It runs on Crew's shared accounts.} other {Found # agents on this computer. They run on Crew's shared accounts.}}"
+    },
+    "account": {
+      "sign_out_title": "Sign out of Crew?"
+    },
+    "accounts": {
+      "title": "Shared accounts",
+      "description": "Crew runs your agents on these accounts. Each chat uses one automatically, or the one its Account option names.",
+      "terms": "shared accounts agent auth usage limits plan claude chatgpt anthropic openai google antigravity add remove",
+      "remove_title": "Remove this shared account?",
+      "remove_body": "Crew stops running agents on it. You can add it again later.",
+      "remove": "Remove",
+      "couldnt_remove": "Couldn't remove the account",
+      "no_usage": "Usage unavailable"
+    },
+    "about": {
+      "updates": "Updated by installing a newer build",
+      "updates_line": "Install a signed Crew canary in Applications: it updates itself from then on."
+    },
+    "devices": {
+      "wake": "Wake",
+      "wake_description": "Start this devbox and its Crew",
+      "waking": "Waking {name}…",
+      "waking_body": "Starting a stopped devbox takes a few minutes.",
+      "awake": "{name} is awake",
+      "couldnt_wake": "Couldn't wake {name}"
+    }
   }
 }

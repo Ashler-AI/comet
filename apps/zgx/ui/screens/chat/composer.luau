@@ -711,7 +711,7 @@ local function Composer(): Node
 		end,
 	}
 
-	local editing = ui.state("chat_editing", nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }? }?)
+	local editing = ui.state("chat_editing", nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }?, aside_meta: any? }?)
 	local edits = Asks.queue_edits {
 		id = function(): string?
 			return session_id:peek()
@@ -730,6 +730,15 @@ local function Composer(): Node
 		end,
 		set_cargo = function(list: { any })
 			shared.cargo:set(list)
+		end,
+		displace_meta = function(): any
+			return shared.displace_draft_meta(session_id:peek())
+		end,
+		restore_meta = function(saved: any)
+			shared.restore_draft_meta(session_id:peek(), saved)
+		end,
+		seed_meta = function(list: { any })
+			shared.seed_mention_seq(session_id:peek(), list)
 		end,
 	}
 	local end_edit = edits.finish
@@ -820,10 +829,13 @@ local function Composer(): Node
 					end
 				end, function(e: any)
 					own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
-					if shared.text:peek() == "" then
-						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
-					end
-					shared.restore_cargo_of(id, carried)
+					ui.batch(function()
+						-- Its files too, before any added since.
+						shared.restore_cargo_of(id, carried)
+						if shared.text:peek() == "" then
+							ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+						end
+					end)
 				end)
 			end
 			if machine.hold_reason() then
@@ -892,9 +904,12 @@ local function Composer(): Node
 		local plan = where.plan()
 		local failed = function(why: string?)
 			own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
-			if shared.text:peek() == "" then
-				ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
-			end
+			ui.batch(function()
+				shared.restore_cargo_of("", carried)
+				if shared.text:peek() == "" then
+					ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+				end
+			end)
 		end
 		if plan.cloud then
 			warm.stop()
@@ -912,8 +927,10 @@ local function Composer(): Node
 			store.open(chat_id)
 			slide_to = chat_id
 			route.open_session(chat_id)
+			-- (`request`: the chat's agent, model and account go with it, as a
+			-- Crew sandbox's route is made from them.)
 			sessions
-				.create({ id = chat_id, project = plan.project, branch = plan.branch, cloud = true, reach = reach:peek() })
+				.create({ id = chat_id, project = plan.project, branch = plan.branch, cloud = true, reach = reach:peek(), request = req })
 				:after(function(made: any)
 					local cwd = if type(made) == "table" then made.cwd else nil
 					req.cwd = if type(cwd) == "string" and cwd ~= "" then cwd else nil
@@ -1169,11 +1186,12 @@ local function Composer(): Node
 			reach_default = cloud.reach,
 			cargo = shared.cargo,
 			on_remove_cargo = shared.remove_cargo,
+			on_reconcile_atoms = shared.reconcile_atoms,
 			cargo_chip = Carried.chip_spec,
 			on_attach = function()
 				ui.open_files({ title = ui.t("chat.composer.attach_files"):get(), multiple = true }):after(function(files: any)
 					if files and #files > 0 then
-						shared.attach_files(files)
+						shared.attach_inline_files(files)
 					end
 				end, function() end)
 			end,

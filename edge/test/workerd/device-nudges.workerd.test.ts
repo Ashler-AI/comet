@@ -1515,7 +1515,7 @@ it("reconciles the active host nudge window and alarm when a superseded host ret
           { s: firstOnB.chatId, k: "nudgeAck" },
           new TextEncoder().encode(JSON.stringify(firstOnB))
         );
-        instance.webSocketMessage(
+        await instance.webSocketMessage(
           fakeSupersededA,
           ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
         );
@@ -1582,7 +1582,7 @@ it("reconciles the active host nudge window and alarm when a superseded host ret
           { s: receipt.chatId, k: "nudgeAck" },
           new TextEncoder().encode(JSON.stringify(receipt))
         );
-        instance.webSocketMessage(
+        await instance.webSocketMessage(
           fakeSupersededA,
           ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
         );
@@ -1659,7 +1659,7 @@ it("reconciles the active host nudge window and alarm when a superseded host ret
           { s: firstReceipt.chatId, k: "nudgeAck" },
           new TextEncoder().encode(JSON.stringify(firstReceipt))
         );
-        instance.webSocketMessage(
+        await instance.webSocketMessage(
           fakeSupersededA,
           ackFrame.buffer.slice(ackFrame.byteOffset, ackFrame.byteOffset + ackFrame.byteLength)
         );

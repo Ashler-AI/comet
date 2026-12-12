@@ -1,3 +1,5 @@
+
+pub mod board;
 pub mod commands;
 pub mod constants;
 pub mod parts;

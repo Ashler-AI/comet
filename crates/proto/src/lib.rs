@@ -5,7 +5,11 @@ pub mod chat_mentions;
 pub mod delegation;
 pub mod change_request_assessment;
 pub mod cloud;
+pub mod crew;
+pub mod crew_agent_board;
 pub mod device_paths;
+// Crew: a devbox's immutable identity (docs/crew/crew-devboxes.md).
+pub mod devbox;
 pub mod entities;
 pub mod annotation;
 pub mod file_mentions;
@@ -31,6 +35,8 @@ pub use delegation::{
     CohortDisposition, CompletionWake, DelegatedInput, DelegatedStatus, DelegatedTask, DelegatedTaskView,
     DelegationBaseline, DelegationMode, DeliveryState, WakeItem, WakeKind, WakeNotice,
 };
+pub use crew_agent_board::*;
+pub use devbox::*;
 pub use entities::*;
 pub use mcp::*;
 pub use preview::*;

@@ -1,3 +1,7 @@
+//! **Crew zgx Canary** does the same from Crew's private feed on its Edge
+//! (crates/update `crew`, configured in [`Desktop::start`]), with the sign-in
+//! its engine lends (`UpdateAccessToken`), and has no channels.
+
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -95,6 +99,11 @@ impl Desktop {
             }
         }
         let edge = crate::auth::endpoint().edge;
+        // Crew: Crew's private feed on its Edge (crates/update `crew`), read
+        // with the sign-in the engine lends for it, never Zeron's.
+        if crate::crew::MODE {
+            zeron_update::crew::configure(crate::crew::release_feed(&edge)?);
+        }
         let checker = {
             let _runtime = tokio().enter();
             Updater::spawn_desktop(edge.clone())
@@ -219,7 +228,8 @@ impl Desktop {
         let status = status.as_ref();
         let channel = zeron_update::channel::read(&self.data_dir).channel;
         fields.push(("self_updating", Value::Bool(self.self_updating())));
-        fields.push(("channels", Value::Bool(self.install.follows_channels())));
+        // (Crew's feed has one channel.)
+        fields.push(("channels", Value::Bool(self.install.follows_channels() && !crate::crew::MODE)));
         fields.push(("channel", Value::from(channel.as_str())));
         if matches!(self.install, InstallKind::MacApp { .. }) {
             fields.push(("beta_minimum", Value::from(zeron_update::channel::BETA_MINIMUM_MACOS)));
@@ -255,6 +265,40 @@ pub fn install_on_quit() {
     if let Some(desktop) = ABOUT.with(|a| a.desktop.borrow().clone()) {
         desktop.install_on_quit();
     }
+}
+
+/// macOS: Quit in the app menu (⌘Q), an Apple event's quit and logging out
+/// all end the app through AppKit's `terminate:`. That runs the event loop's
+/// exit and the will-terminate notification, then exits the process: `run`
+/// never returns to src/main.rs, so its quit hook never ran and a staged
+/// update stayed staged (Crew zgx Canary, 2026-11-30). The install runs from
+/// the notification too, on the main thread as it's posted. (At most once:
+/// an installed update's flow is `Installed`, whichever runs first.)
+/// Upstream's Zeron app has the same gap; this is the fix to offer it.
+#[cfg(target_os = "macos")]
+// (objc 0.2's `msg_send!` asks `cfg(feature = "cargo-clippy")`, as in
+// src/appshots/macos.rs.)
+#[allow(unexpected_cfgs)]
+fn install_on_terminate() {
+    use block::ConcreteBlock;
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    // SAFETY: `+[NSNotificationCenter defaultCenter]` and `+[NSString
+    // stringWithUTF8String:]` return objects their owners keep (the string
+    // autoreleased, used at once, in the pool around the call). The center
+    // copies the block and keeps it, with the observer it returns, for the
+    // app's life. With no queue, the block runs on the posting thread:
+    // `terminate:`'s, the main thread, where `ABOUT` lives.
+    objc::rc::autoreleasepool(|| unsafe {
+        let center: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let name: *mut Object = msg_send![class!(NSString), stringWithUTF8String: c"NSApplicationWillTerminateNotification".as_ptr()];
+        let installs = ConcreteBlock::new(|_notification: *mut Object| install_on_quit()).copy();
+        let _observer: *mut Object = msg_send![center,
+            addObserverForName: name
+            object: std::ptr::null_mut::<Object>()
+            queue: std::ptr::null_mut::<Object>()
+            usingBlock: &*installs];
+    });
 }
 
 fn publish() {
@@ -356,6 +400,9 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let a = about.clone();
     host.action("about.channel", move |beta| {
         let Some(desktop) = a.desktop.borrow().clone() else { return };
+        if crate::crew::MODE {
+            return;
+        }
         *desktop.note.borrow_mut() = None;
         match zeron_update::desktop::choose_channel(&desktop.data_dir, beta.truthy()) {
             Ok(_) => {
@@ -390,6 +437,9 @@ fn start(about: &Rc<About>) {
             }
         });
         *about.desktop.borrow_mut() = Some(desktop);
+        // (Once: `start` runs for the first window alone.)
+        #[cfg(target_os = "macos")]
+        install_on_terminate();
     }
     let weak = Rc::downgrade(about);
     engine::get().on_connect(move |rpc| {
@@ -484,6 +534,12 @@ impl About {
             ("switch", Value::Bool(false)),
             ("flow", Value::from("idle")),
         ];
+        // Crew: whether this is a packaged app, for when it doesn't update
+        // itself (no `Desktop`: it can't replace itself, or no engine yet).
+        if crate::crew::MODE {
+            let packaged = matches!(zeron_update::detect_install(), InstallKind::MacApp { .. });
+            fields.push(("packaged", Value::Bool(packaged)));
+        }
         if let Some(desktop) = &desktop {
             fields.retain(|(key, _)| !matches!(*key, "self_updating" | "channels" | "switch" | "flow"));
             desktop.fields(&mut fields);

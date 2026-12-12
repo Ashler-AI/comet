@@ -1,3 +1,15 @@
+/**
+ * Crew (docs/crew/zgx-thin-port.md): sockets keep the Worker's verified
+ * authority (crew/authority.ts), revalidated before each frame in and out.
+ * A Scaffold sandbox host's device credential sees and writes only its own
+ * session, device and space, typed by crew/registry-scope.ts and bound to
+ * its lifecycle epoch; `/peer-target` answers the typed peer relay;
+ * `/board-budget` keeps the owner's daily Board routing budget.
+ *
+ * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
+ * auto-response pair; the one alarm does the bookkeeping flush and, daily,
+ * tombstone GC + the R2 backup.
+ */
 import { applyOp, validateKindFields, validateShape, type Op, type Row } from "./registry-core";
 import {
   NO_SCOPE,
@@ -12,6 +24,9 @@ import {
 import { CLOUD_DEVICE_PREFIX } from "./cloud/policy";
 import { RUNNER_DROP_PATH, type RunnerDrop } from "./runner-revocation";
 import { AUTH_USER_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, apnsConfig, type Env } from "./env";
+import { requestAuthority, socketAuthorized, sendAuthorized, type SocketAuthority } from "./crew/authority";
+import { bindingMatches, registryHost, scopedOps, visibleRow } from "./crew/registry-scope";
+import { BOARD_BUDGET_KEY, applyBoardBudget, parseBoardBudgetChange, parseBoardBudgetState } from "./crew/board-score";
 import { isDeadToken, sendApns, type ApnsEnvironment } from "./apns";
 import { WriteMeter } from "./write-meter";
 import { isPurged, PURGE_INVENTORY_PATH, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
@@ -21,7 +36,8 @@ import {
   notificationFor,
   parsePrefs,
   type Category,
-  type PushPrefs
+  type PushPrefs,
+  type PushScope
 } from "./push-notify";
 
 const RUNNER_FULL_TRIES = 3;
@@ -38,6 +54,8 @@ const MAX_FRAME_BYTES = 1_000_000;
 const BOOKKEEPING_FLUSH_MS = 5 * 60_000;
 
 interface SocketState {
+  /** Crew: the Worker's verified authority, revalidated per frame. */
+  authority?: SocketAuthority;
   userId: string;
   device: string;
   ready?: boolean;
@@ -108,6 +126,20 @@ export class RegistryRoom implements DurableObject {
   private readonly unflushedOutcomes = new Map<string, PushOutcome>();
   private flushAt?: number;
 
+  /** Every frame out goes past its socket's authority (crew/authority.ts); a
+   * sandbox host's frames carry only its own rows and presence. */
+  private send(ws: WebSocket, frame: Record<string, unknown>): void {
+    const authority = (ws.deserializeAttachment() as SocketState | null)?.authority;
+    if (authority?.credential === "device") {
+      if (!this.hostAuthorized(authority)) { ws.close(4403, "registry binding changed"); return; }
+      if (frame.t === "presence" && frame.device !== authority.deviceId) return;
+      frame = { ...frame };
+      if (Array.isArray(frame.rows)) frame.rows = this.filterRows(frame.rows as Row[], authority);
+      if (frame.presence) frame.presence = this.visiblePresence(authority);
+    }
+    sendAuthorized(this.env, this.ctx, ws, JSON.stringify(frame));
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
     this.env = env;
@@ -149,6 +181,33 @@ export class RegistryRoom implements DurableObject {
   private gcFloor(): number {
     return Number(this.getMeta("gcFloor") ?? "0");
   }
+
+  // ── Crew: a sandbox host's view (crew/registry-scope.ts) ─────────────────
+
+  /** A device credential is this deployment's typed host for its session, and
+   * no newer lifecycle epoch has written that session since. */
+  private hostAuthorized(authority: SocketAuthority): boolean {
+    if (!registryHost(authority) || authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+        authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID ||
+        !bindingMatches(this.loadRow("chats", authority.sessionId!), authority)) return false;
+    const stored = this.getMeta(`hostBinding/${authority.sessionId}`);
+    if (!stored) return true;
+    const binding = JSON.parse(stored) as { device: string; epoch: number };
+    return authority.lifecycleEpoch! > binding.epoch ||
+      authority.lifecycleEpoch === binding.epoch && authority.deviceId === binding.device;
+  }
+
+  private filterRows(rows: Row[], authority?: SocketAuthority): Row[] {
+    if (authority?.credential !== "device") return rows;
+    return rows.filter(row => visibleRow(row, authority));
+  }
+
+  private visiblePresence(authority?: SocketAuthority): Record<string, number> {
+    if (authority?.credential !== "device") return Object.fromEntries(this.presence);
+    const at = this.presence.get(authority.deviceId!);
+    return at === undefined ? {} : { [authority.deviceId!]: at };
+  }
+
 
   private loadRow(kind: string, id: string): Row | undefined {
     const rows = [
@@ -386,14 +445,47 @@ export class RegistryRoom implements DurableObject {
       this.flushAt = undefined;
       return json({ ok: true });
     }
+    const authority = requestAuthority(request);
+    // Crew: internal only (crew/peer-route.ts). The device hosting another of
+    // this owner's Crew sessions in this deployment, never the registry itself.
+    if (url.pathname === "/peer-target" && request.method === "GET") {
+      const sessionId = url.searchParams.get("sessionId") ?? "";
+      if (!authority || authority.userId !== userId || !authority.capabilities.includes("session.chat") ||
+          authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+          authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID) return json({ error: "forbidden" }, 403);
+      const row = this.loadRow("chats", sessionId);
+      const crew = row?.fields.crew;
+      if (!row || row.deleted || !crew || typeof crew !== "object" || Array.isArray(crew)) return json({ error: "not_found" }, 404);
+      const scope = crew.scope;
+      if (crew.ownerSubject !== userId || crew.sessionId !== sessionId ||
+          !scope || typeof scope !== "object" || Array.isArray(scope) ||
+          scope.projectId !== authority.projectId || scope.deploymentId !== authority.deploymentId || scope.sessionId !== sessionId ||
+          typeof row.fields.deviceId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(row.fields.deviceId)) {
+        return json({ error: "not_found" }, 404);
+      }
+      return json({ deviceId: row.fields.deviceId });
+    }
+    // Crew: a sandbox host syncs its own rows and nothing else, as itself.
+    if (authority?.credential === "device") {
+      if (authority.userId !== userId || !this.hostAuthorized(authority) ||
+          !((request.method === "GET" && ["/ws", "/rows"].includes(url.pathname)) ||
+            (request.method === "POST" && url.pathname === "/push")) ||
+          (url.searchParams.has("device") && url.searchParams.get("device") !== authority.deviceId)) {
+        return json({ error: "forbidden" }, 403);
+      }
+    }
+    const crewDevice = authority?.credential === "device" ? authority.deviceId : undefined;
 
     if (url.pathname === "/ws") {
-      const device = runner ?? url.searchParams.get("device") ?? "";
+      // A runner's (or sandbox host's) device identity is the verified one,
+      // never self-declared.
+      const device = crewDevice ?? runner ?? url.searchParams.get("device") ?? "";
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1]);
       const state: SocketState = {
         userId,
         device,
+        ...(authority ? { authority } : {}),
         ...(runner ? { runner } : {}),
         ...(runnerAccount ? { runnerAccount } : {})
       };
@@ -458,14 +550,14 @@ export class RegistryRoom implements DurableObject {
       const sinceRaw = url.searchParams.get("since");
       const sinceNum = sinceRaw === null ? NaN : Number(sinceRaw);
       const cursor = Number.isInteger(sinceNum) && sinceNum >= 0 ? sinceNum : null;
-      const device = runner ?? url.searchParams.get("device") ?? "";
+      const device = crewDevice ?? runner ?? url.searchParams.get("device") ?? "";
       if (device !== "" && url.searchParams.get("beat") === "1") {
         const at = Date.now();
         this.presence.set(device, at);
         for (const socket of this.ctx.getWebSockets()) {
           const socketState = socket.deserializeAttachment() as SocketState | null;
           if (!socketState?.ready) continue;
-          send(socket, { t: "presence", device, at });
+          this.send(socket, { t: "presence", device, at });
         }
       }
       const seq = this.seq();
@@ -475,8 +567,8 @@ export class RegistryRoom implements DurableObject {
         seq,
         full,
         gcFloor,
-        rows: this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), runner),
-        presence: Object.fromEntries(this.presence)
+        rows: this.filterRows(this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), runner), authority),
+        presence: this.visiblePresence(authority)
       });
     }
 
@@ -511,8 +603,19 @@ export class RegistryRoom implements DurableObject {
       return json(this.admitRunner(device, chat !== null ? { chat } : { target: target! }));
     }
 
+    // Crew: the owner's daily Board routing budget (crew/board-score.ts),
+    // charged before each scoring call and settled after. Internal only: the
+    // Worker never forwards this path.
+    if (url.pathname === "/board-budget" && request.method === "POST") {
+      const change = parseBoardBudgetChange(await request.json().catch(() => null));
+      if (!change) return json({ error: "bad_request" }, 400);
+      const next = applyBoardBudget(parseBoardBudgetState(this.getMeta(BOARD_BUDGET_KEY)), change);
+      this.setMeta(BOARD_BUDGET_KEY, JSON.stringify(next.state));
+      return json({ allowed: next.allowed, used: next.state.used, day: next.state.day });
+    }
+
     if (url.pathname === "/push" && request.method === "POST") {
-      const device = runner ?? url.searchParams.get("device") ?? "";
+      const device = crewDevice ?? runner ?? url.searchParams.get("device") ?? "";
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (declared > 2 * 1024 * 1024) return json({ error: "too_large" }, 413);
       let frame: Record<string, unknown>;
@@ -521,7 +624,7 @@ export class RegistryRoom implements DurableObject {
       } catch {
         return json({ error: "bad_push", message: "malformed body" }, 400);
       }
-      const outcome = this.applyPushBatch(device, frame, runner);
+      const outcome = this.applyPushBatch(device, frame, runner, authority);
       if (!outcome.ok) return json({ error: outcome.code, message: outcome.message, ...refusedBatch(outcome) }, 400);
       return json({
         batch: outcome.batch,
@@ -533,7 +636,8 @@ export class RegistryRoom implements DurableObject {
 
     if (url.pathname === "/reset" && request.method === "POST") {
       this.sql.exec("DELETE FROM rows");
-      this.sql.exec("DELETE FROM meta");
+      // Not the Board routing budget: a wipe isn't a fresh day's budget.
+      this.sql.exec("DELETE FROM meta WHERE key <> ?", BOARD_BUDGET_KEY);
       this.unflushedOutcomes.clear();
       this.flushAt = undefined;
       for (const ws of this.ctx.getWebSockets()) {
@@ -553,6 +657,7 @@ export class RegistryRoom implements DurableObject {
       ws.close(4410, "account deleted");
       return;
     }
+    if (!(await socketAuthorized(this.env, ws))) return;
     if (typeof message !== "string") {
       ws.close(1003, "text frames only");
       return;
@@ -568,7 +673,13 @@ export class RegistryRoom implements DurableObject {
       ws.close(1002, "bad json");
       return;
     }
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+      ws.close(1002, "bad frame"); return;
+    }
     const state = ws.deserializeAttachment() as SocketState;
+    if (state.authority?.credential === "device" && !this.hostAuthorized(state.authority)) {
+      ws.close(4403, "registry binding changed"); return;
+    }
     switch (frame.t) {
       case "hello":
         this.handleHello(ws, state, frame);
@@ -580,10 +691,10 @@ export class RegistryRoom implements DurableObject {
         this.handlePresence(ws, state, frame);
         return;
       case "probe":
-        send(ws, { t: "probe-ok", seq: this.seq() });
+        this.send(ws, { t: "probe-ok", seq: this.seq() });
         return;
       default:
-        send(ws, { t: "error", code: "bad_frame", message: `unknown frame: ${String(frame.t)}` });
+        this.send(ws, { t: "error", code: "bad_frame", message: `unknown frame: ${String(frame.t)}` });
     }
   }
 
@@ -595,7 +706,13 @@ export class RegistryRoom implements DurableObject {
 
   private handleHello(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
     const cursor = typeof frame.cursor === "number" && frame.cursor >= 0 ? frame.cursor : null;
-    if (state.runner === undefined && typeof frame.device === "string" && frame.device.length > 0) {
+    if (state.authority?.credential === "device") {
+      // Crew: a sandbox host is its credential's device, never another.
+      if (frame.device !== undefined && frame.device !== state.authority.deviceId) {
+        ws.close(4403, "device mismatch"); return;
+      }
+      state.device = state.authority.deviceId!;
+    } else if (state.runner === undefined && typeof frame.device === "string" && frame.device.length > 0) {
       state.device = frame.device;
     }
     state.ready = true;
@@ -604,7 +721,7 @@ export class RegistryRoom implements DurableObject {
     const gcFloor = this.gcFloor();
     const full = this.runnerBehind(state.runner, cursor, cursor === null || cursor < gcFloor || cursor > seq);
     const rows = this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), state.runner);
-    send(ws, {
+    this.send(ws, {
       t: "state",
       seq,
       full,
@@ -617,18 +734,18 @@ export class RegistryRoom implements DurableObject {
   private handlePush(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
     if (!state.ready) {
       this.recordPush(state.device, false);
-      send(ws, { t: "error", code: "bad_push", message: "hello first / malformed push" });
+      this.send(ws, { t: "error", code: "bad_push", message: "hello first / malformed push" });
       return;
     }
-    const outcome = this.applyPushBatch(state.device, frame, state.runner);
+    const outcome = this.applyPushBatch(state.device, frame, state.runner, state.authority);
     if (!outcome.ok) {
-      send(ws, { t: "error", code: outcome.code, message: outcome.message, ...refusedBatch(outcome) });
+      this.send(ws, { t: "error", code: outcome.code, message: outcome.message, ...refusedBatch(outcome) });
       return;
     }
     for (const rejected of outcome.rejected.slice(0, 20)) {
-      send(ws, { t: "error", code: "not_owner", message: `${rejected.kind}/${rejected.id}: ${rejected.error}` });
+      this.send(ws, { t: "error", code: "not_owner", message: `${rejected.kind}/${rejected.id}: ${rejected.error}` });
     }
-    send(ws, {
+    this.send(ws, {
       t: "ack",
       batch: outcome.batch,
       seq: outcome.seq,
@@ -637,25 +754,31 @@ export class RegistryRoom implements DurableObject {
     });
   }
 
+  /** A Crew sandbox host's batch (`authority`, a device credential) is typed
+   * by crew/registry-scope.ts and applies whole or not at all. */
   private applyPushBatch(
     device: string,
     frame: Record<string, unknown>,
-    runner?: string
+    runner?: string,
+    authority?: SocketAuthority
   ): PushRefusal | { ok: true; batch: string; seq: number; applied: number; rejected: RejectedOp[] } {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
+      return { ok: false, code: "bad_push", message: "malformed push" };
+    }
     const batch = typeof frame.batch === "string" ? frame.batch : "";
     if (batch === "" || !Array.isArray(frame.ops)) {
       this.recordPush(device, false);
       return { ok: false, code: "bad_push", message: "malformed push" };
     }
-    const ops = frame.ops as WireOp[];
-    // From here on the refusal is about the batch's own content, so no
-    // replay of it can ever pass: say which batch, and that it is for good,
-    // so the client stops queueing it instead of re-sending it forever.
+    let ops = frame.ops as WireOp[];
     if (ops.length === 0 || ops.length > MAX_BATCH_OPS) {
       this.recordPush(device, false);
       return { ok: false, code: "bad_push", message: `batch of ${ops.length} ops`, batch, permanent: true };
     }
     for (const op of ops) {
+      if (!op || typeof op !== "object" || op.set === null || op.clocks === null) {
+        return { ok: false, code: "invalid_op", message: "malformed op" };
+      }
       const shape = validateShape(op);
       const invalid = shape ?? validateKindFields(op);
       if (invalid) {
@@ -665,6 +788,15 @@ export class RegistryRoom implements DurableObject {
           ? { ok: false, code: "invalid_op", message, batch, permanent: true }
           : { ok: false, code: "invalid_op", message };
       }
+    }
+    if (authority?.credential === "device") {
+      if (!this.hostAuthorized(authority)) return { ok: false, code: "forbidden", message: "registry binding changed" };
+      const allowed = scopedOps(ops, authority, (kind, id) => this.loadRow(kind, id));
+      if (!allowed) return { ok: false, code: "forbidden", message: "outside typed host registry scope" };
+      ops = allowed;
+      this.setMeta(`hostBinding/${authority.sessionId}`, JSON.stringify({
+        device: authority.deviceId, epoch: authority.lifecycleEpoch,
+      }));
     }
 
     const nextSeq = this.seq() + 1;
@@ -714,9 +846,9 @@ export class RegistryRoom implements DurableObject {
           view = views.get(runner) ?? this.runnerView(runner);
           views.set(runner, view);
         }
-        send(socket, { t: "rows", seq, rows: this.visible(rows, runner, view) });
+        this.send(socket, { t: "rows", seq, rows: this.visible(rows, runner, view) });
       }
-      this.notifySessions(sessionsBefore, touched);
+      this.notifySessions(sessionsBefore, touched, authority);
     }
     return { ok: true, batch, seq, applied, rejected };
   }
@@ -730,8 +862,41 @@ export class RegistryRoom implements DurableObject {
     }));
   }
 
-  private notifySessions(before: Map<string, Row | undefined>, touched: Map<string, Row>): void {
+  private notifySessions(
+    before: Map<string, Row | undefined>,
+    touched: Map<string, Row>,
+    authority?: SocketAuthority
+  ): void {
     if (before.size === 0) return;
+    let scope: PushScope | undefined;
+    if (this.env.AUTH_MODE === "scaffold") {
+      if (
+        !authority?.userId ||
+        !authority.projectId ||
+        authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+        !authority.deploymentId ||
+        authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID
+      ) {
+        return;
+      }
+      scope = {
+        userId: authority.userId,
+        projectScope: authority.projectId,
+        deploymentId: authority.deploymentId
+      };
+    } else if (authority?.userId && authority.projectId && authority.deploymentId) {
+      if (
+        authority.projectId !== this.env.SCAFFOLD_PROJECT_SCOPE ||
+        authority.deploymentId !== this.env.SCAFFOLD_DEPLOYMENT_ID
+      ) {
+        return;
+      }
+      scope = {
+        userId: authority.userId,
+        projectScope: authority.projectId,
+        deploymentId: authority.deploymentId
+      };
+    }
     const now = Date.now();
     const notes: Notification[] = [];
     for (const [chatId, prev] of before) {
@@ -759,7 +924,7 @@ export class RegistryRoom implements DurableObject {
         }
         sends.push(async () => {
           try {
-            const r = await sendApns(config, target.environment, target.token, apnsPayload(note.chatId, note.title, note.category), note.chatId);
+            const r = await sendApns(config, target.environment, target.token, apnsPayload(note.chatId, note.title, note.category, scope), note.chatId);
             entry.result = r.reason ? `${r.status} ${r.reason}` : String(r.status);
             if (isDeadToken(r)) {
               this.sql.exec("DELETE FROM push_targets WHERE device = ? AND token = ?", target.device, target.token);
@@ -787,13 +952,17 @@ export class RegistryRoom implements DurableObject {
 
   private handlePresence(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
     if (!state.ready || state.device === "") return;
-    const at = typeof frame.at === "number" ? frame.at : Date.now();
+    // Crew: a sandbox host beats as itself, on the room's clock.
+    if (state.authority?.credential === "device" && frame.device !== undefined && frame.device !== state.authority.deviceId) {
+      ws.close(4403, "device mismatch"); return;
+    }
+    const at = state.authority?.credential === "device" ? Date.now() : typeof frame.at === "number" ? frame.at : Date.now();
     this.presence.set(state.device, at);
     for (const socket of this.ctx.getWebSockets()) {
       if (socket === ws) continue;
       const socketState = socket.deserializeAttachment() as SocketState | null;
       if (!socketState?.ready) continue;
-      send(socket, { t: "presence", device: state.device, at });
+      this.send(socket, { t: "presence", device: state.device, at });
     }
   }
 
@@ -896,13 +1065,6 @@ export class RegistryRoom implements DurableObject {
     this.sql.exec("DELETE FROM meta WHERE key = 'backupDue'");
   }
 }
-
-const send = (ws: WebSocket, frame: Record<string, unknown>): void => {
-  try {
-    ws.send(JSON.stringify(frame));
-  } catch {
-  }
-};
 
 const json = (value: unknown, status = 200): Response =>
   new Response(JSON.stringify(value), {

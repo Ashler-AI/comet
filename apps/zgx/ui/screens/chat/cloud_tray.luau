@@ -1,6 +1,8 @@
 -- A chat's Cloud machine, on its composer's deck: tracked reads and the actions, nothing drawn.
 
 local cloud = require("@account/cloud")
+-- Crew: its sandboxes' hosts are followed as Cloud's machines are.
+local crew = require("@account/crew")
 local logic = require("@app/screens/chat/cloud_machine")
 local route = require("@app/screens/shell/route")
 local Held = require("@app/screens/chat/held")
@@ -22,11 +24,15 @@ export type Bind = {
 
 function M.bind(c: Bind): any
 	local b: any = {}
+	-- (Crew: or one of its sandboxes' hosts.)
+	local function on_machine(): boolean
+		return cloud.on_device(c.device()) or crew.sandbox_host(c.device())
+	end
 	cloud.follow(function(): boolean
-		return c.chat() ~= nil and cloud.on_device(c.device())
+		return c.chat() ~= nil and on_machine()
 	end)
 	ui.effect(function()
-		if not cloud.on_device(c.device()) then
+		if not on_machine() then
 			return
 		end
 		HOUR:set(os.time() // 3600)
@@ -96,7 +102,7 @@ function M.bind(c: Bind): any
 			return nil
 		end
 		local put_away = PUT_AWAY:get()
-		return logic.alert(s, {
+		local a = logic.alert(s, {
 			now = HOUR:get() * 3600,
 			failure = b.wake_state().failure,
 			send_failed = sent_failed(),
@@ -107,6 +113,14 @@ function M.bind(c: Bind): any
 				return logic.dismissed(put_away, s.chat, kind, level)
 			end,
 		})
+		-- Crew: a failed sandbox can't be restarted from here, so its alert
+		-- offers no Try again (its words say the way on: a new chat). A wake
+		-- that failed keeps its own: a paused sandbox resumes.
+		if a and a.kind == "failed" and a.action == "retry" and crew.sandbox_host(c.device()) then
+			a = table.clone(a)
+			a.action, a.action_label = nil, nil
+		end
+		return a
 	end)
 	b.picker = ui.computed(function(): logic.Picker?
 		local s, a = b.session(), b.alert:get()

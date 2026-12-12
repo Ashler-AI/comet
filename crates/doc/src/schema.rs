@@ -1,3 +1,8 @@
+//! - `board`:    LoroMap { <Board message id>: json string }        (any device writes;
+//!   Board messages handed to a Cloud chat, board.rs)
+//! - `boardShown`: LoroMap { <Board message id>: number (ms) }      (any device writes;
+//!   when a turn carried each, board.rs)
+
 use loro::{ExportMode, LoroDoc, LoroError, LoroList, LoroMap, LoroText, LoroValue, ToJson};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

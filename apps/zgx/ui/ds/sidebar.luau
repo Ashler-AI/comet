@@ -125,6 +125,10 @@ export type Props = {
 }
 
 local WIDE, PAD, SLOT = 256, 8, 30
+-- Crew (docs/crew/zgx-thin-port.md, "Crew's look"): a row's slot leads with
+-- its state (ds/session_row `mark`), set in this much further from the
+-- row's edge, about where Crew's sits.
+local CREW_INSET = if status.CREW then 8 else 0
 local MIN_W, MAX_W = 242, 400
 local TALL = 46
 local TITLE = 24
@@ -914,11 +918,13 @@ return ui.component(function(props: Props): Node
 		local height = if railed() and not r.wide then im.control elseif r.h then eased(r.h, SLIDE) else SLOT
 		local slot = if railed() and not r.wide then im.control else SLOT
 		local leads = r.leads
+		-- (Crew: a session row's slot set in from its edge, `CREW_INSET`.)
+		local inset = if leads and not (railed() and not r.wide) then CREW_INSET else 0
 		local function slot_w(): number
 			if leads and not leads() then
 				return words_inset()
 			end
-			return slot
+			return slot + inset
 		end
 		local function words(): Node?
 			if railed() and not r.wide then
@@ -943,6 +949,7 @@ return ui.component(function(props: Props): Node
 			ui.div {
 				w = if leads then eased(slot_w, SLIDE) else slot,
 				h = slot,
+				pl = ui.raw(inset, "match the extra width reserved in the session row slot"),
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -1082,7 +1089,7 @@ return ui.component(function(props: Props): Node
 	end
 
 	local function lead_at(): number
-		return if details.harness:get() then (SLOT - 14) / 2 else words_inset()
+		return if details.harness:get() then (SLOT - 14) / 2 + CREW_INSET else words_inset()
 	end
 	local function on_tree(body: Node, now_tree: () -> Tree?): Node
 		return SessionRow.on_tree(body, now_tree, lead_at, list_gap())

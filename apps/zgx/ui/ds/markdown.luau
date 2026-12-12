@@ -28,6 +28,9 @@ export type Props = {
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
+	-- An inline attachment chip clicked (returns true when handled, e.g.
+	-- opening a sent image in the lightbox).
+	open_attachment: ((target: string, label: string) -> boolean)?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
@@ -302,6 +305,7 @@ type Ctx = {
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
+	open_attachment: ((target: string, label: string) -> boolean)?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
@@ -727,6 +731,14 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				or AttachmentMentions.is_image_name(r.x)
 				or (ctx ~= nil and ctx.attached ~= nil and ctx.attached[r.x] ~= nil and ctx.attached[r.x].kind == "image")
 			attachment_chip(span, r.x, { kind = if is_image then "image" else "file" })
+			local open_att = if is_image and ctx then ctx.open_attachment else nil
+			if open_att then
+				local target, label = r.a, r.x
+				span.href = target
+				span.on_click = function(): boolean
+					return open_att(target, label)
+				end
+			end
 		elseif r.a and string.match(r.a, "^zeron%-annotation:") then
 			attachment_chip(span, r.x, { kind = "file", icon = "cursor" })
 		elseif chip and chip.skill then
@@ -1653,8 +1665,8 @@ end
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	local ctx: Ctx? = if props.image or props.open or props.open_attachment or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, open_attachment = props.open_attachment, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
 	if type(text) == "function" then
 		ctx = ctx or { tasks = {} }

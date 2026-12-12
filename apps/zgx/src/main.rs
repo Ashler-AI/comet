@@ -10,6 +10,7 @@ mod auth;
 mod carried_settings;
 mod chat;
 mod cloud;
+mod crew;
 mod dev;
 mod dictation;
 mod completion;
@@ -33,6 +34,10 @@ mod mcp;
 mod menu_bar;
 mod mermaid;
 mod plugins;
+/// Crew: the boards this device's chats lead, for a chat's Board button.
+mod crew_board;
+/// Crew: automatic Ashler Agent Board enrollment and live inbox status.
+mod crew_agent_board;
 mod previews;
 mod projects;
 mod quit_prompt;
@@ -131,7 +136,11 @@ use zgx_desktop::{
 };
 use zgx_script::{ScriptHost, Shared, Value};
 
-const APP_ID: &str = if cfg!(feature = "beta") { "zeron" } else { "zeron-zgx" };
+/// Where `ui.persist` keeps its files: the Zeron app's (the beta), apart from
+/// development builds'. Crew: its flavour's own (`zeron_cli::crew::APP_ID`),
+/// as its engine's data dir is, so a packaged canary never reads a
+/// development build's setup or windows (docs/crew/zgx-thin-port.md).
+const APP_ID: &str = if cfg!(feature = "beta") { "zeron" } else { zeron_cli::crew::APP_ID };
 
 const ONBOARDING_SIZE: (f64, f64) = (680., 500.);
 
@@ -175,6 +184,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe { std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1") };
     }
     let mut open_url = None;
+    // Crew: its links (a chat's "Copy link", those it opens, a clicked
+    // banner's) are in this flavour's own scheme, before any is made.
+    if crew::MODE {
+        zeron_notify::set_scheme(zeron_cli::crew::URL_SCHEME);
+    }
     zeron_update::set_app_version(about::APP_VERSION);
     #[cfg(feature = "beta")]
     zeron_update::set_app_follows_channels();
@@ -275,9 +289,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for font in fonts() {
         application = application.font(font?);
     }
-    if cfg!(feature = "beta") {
+    // The Zeron app's links (`zeron://`: a clicked banner, a chat's link),
+    // delivered to the app as Zeron.app's are (src/links.rs). Crew: a Crew
+    // build's, in its own scheme, under its own id.
+    let links_id = if cfg!(feature = "beta") {
+        Some("sh.zeron.app")
+    } else if crew::MODE {
+        Some(zeron_cli::crew::BUNDLE_ID)
+    } else {
+        None
+    };
+    if let Some(id) = links_id {
         application = application
-            .application_id("sh.zeron.app")?
+            .application_id(id)?
             .on_application_event(|event, _| {
                 if let zgx_desktop::ApplicationEvent::OpenUrls(urls) = event {
                     for url in urls {
@@ -694,6 +718,12 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         about::install(cx, &host);
         links::install(&host);
         themes::install(cx, &host);
+        // Crew (src/crew.rs): the `crew` flag, and the account's calls
+        // answered with no Edge (after auth's and settings', which these
+        // replace).
+        crew::install(&host);
+        // Crew: Ashler Agent Board auto-enrollment and profile management.
+        crew_agent_board::install(&host);
     }
     host
 }
@@ -822,6 +852,8 @@ fn serve_with(
     pasted::install(&host, platform.clone());
     favicons::install(&host);
     previews::install(&host);
+    // Crew: the boards this device's chats lead, for a chat's Board button.
+    crew_board::install(&host);
     let looks_up = host.shared("looks_up", false);
     let view = host.view();
     let handle = cx.render(component(move |cx| {
@@ -1000,7 +1032,7 @@ fn run_menu_command(host: &ScriptHost, id: &str) {
 
 fn intro_window() -> WindowOptions {
     WindowOptions {
-        title: "Zeron".into(),
+        title: crew::TITLE.into(),
         transparent: true,
         decorations: false,
         resizable: false,
@@ -1017,7 +1049,7 @@ fn zeron_glass() -> Glass {
 
 fn zeron_window(width: f64, height: f64) -> WindowOptions {
     WindowOptions {
-        title: "Zeron".into(),
+        title: crew::TITLE.into(),
         width,
         height,
         decorations: cfg!(target_os = "macos"),

@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export ASHLER_INCREMENTAL_TSC_CHECKS=false
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PLATFORM="${1:-${PLATFORM_NAME:-iphonesimulator}}"
@@ -21,8 +22,10 @@ if [[ "${ZERON_SKIP_CORE:-}" == "1" && -f "$OUT/libzeron_mobile.a" ]]; then
   exit 0
 fi
 
-CARGO_DIRS="$HOME/.cargo/bin"
-if FOUND="$(command -v cargo)"; then CARGO_DIRS="$(dirname "$FOUND"):$CARGO_DIRS"; fi
+CARGO_DIRS="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin"
+if FOUND="$(command -v cargo || true)"; then
+  if [[ -n "$FOUND" ]]; then CARGO_DIRS="$(dirname "$FOUND"):$CARGO_DIRS"; fi
+fi
 KEEP=()
 for name in CARGO_HOME RUSTUP_HOME; do
   if [[ -n "${!name:-}" ]]; then KEEP+=("$name=${!name}"); fi
@@ -31,6 +34,7 @@ run_cargo() {
   env -i HOME="$HOME" USER="${USER:-}" TERM="${TERM:-dumb}" \
     ${KEEP[@]+"${KEEP[@]}"} \
     PATH="$CARGO_DIRS:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    ASHLER_INCREMENTAL_TSC_CHECKS=false \
     IPHONEOS_DEPLOYMENT_TARGET=26.0 \
     CARGO_TARGET_DIR="$ROOT/target" \
     ${CORE_ENV:-} \

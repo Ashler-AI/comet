@@ -292,7 +292,7 @@ final class CoreSessionSource: SessionSource {
         let note: String? = canSwitchProvider ? nil
             : turnRunning ? "You can switch provider when this turn ends."
             : hostSwitchesProviders ? nil
-            : "This computer needs a newer Zeron to switch provider."
+            : "This computer needs a newer Crew to switch provider."
         let host = row.isCloud ? (name: "Cloud", symbol: "cloud") : (name: app?.deviceName(hostDevice) ?? "This computer", symbol: "desktopcomputer")
         let current = row.model ?? defaultModel(for: row)?.id
         return ModelPickerViewController.sheet(tabs: tabs, harness: harness, model: current, host: host, note: note) { [weak self] pickedHarness, model in
@@ -340,7 +340,7 @@ final class CoreSessionSource: SessionSource {
 
     private func providers(cloud: Bool) -> [(id: String, label: String)] {
         if cloud {
-            return AppModel.cloudHarnesses.map { (id: $0, label: HarnessNames.label($0)) }
+            return []
         }
         return hostHarnesses.filter(\.offered).map { (id: $0.id, label: $0.label) }
     }

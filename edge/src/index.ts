@@ -1,15 +1,20 @@
-import { authenticate } from "./auth";
+/**
+ * Crew build (docs/crew/zgx-thin-port.md): crew/router.ts answers first, with
+ * Scaffold identities and scoped device grants in place of WorkOS, and hands
+ * on only authorized, trusted requests. Of the routes below, this build keeps
+ * /preview, /chat2, /registry, /device and /blob. WorkOS and /auth/*, the
+ * user directory, usernames, cards, onboarding, plugin keys, the vault,
+ * Cloud, runners, /admin, billing, the hosted model list, the public
+ * install surface and caller-device proof (device-link.ts) stay in the tree
+ * unrouted; the legacy session and workspace lanes answer 410.
+ */
+import { crewRoute } from "./crew/router";
+import { AuthGrant } from "./crew/auth-routes";
 import { chatRoute } from "./chat-route";
-import { dialDeviceRoom } from "./device-link";
 import { deviceParam, forward, isRegistryRowsSafeToRetry } from "./forward";
-import { handleAuthRoute } from "./auth-routes";
-import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
-import { publicCardGate } from "./card-gate";
 import type { Env } from "./env";
 import { SessionRoom } from "./session-room";
 import { previewRoute } from "./preview-route";
-import { modelListRoute } from "./model-list";
-import { releaseRoute } from "./releases";
 import { PreviewRoom } from "./preview-room";
 import { DeviceRoom } from "./device-room";
 import { RegistryRoom } from "./registry-room";
@@ -17,33 +22,15 @@ import { ChatRoom } from "./chat-room";
 import { CloudAccount } from "./cloud/cloud-account";
 import { CloudIndex } from "./cloud/cloud-index";
 import { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "./cloud/workflows";
-import { AccountPurgeWorkflow } from "./account-purge";
-import {
-  autoWakeCloudDevice,
-  handleBillingPublicRoute,
-  handleCloudRoute,
-  handleRunnerPublicRoute
-} from "./cloud/routes";
-import { handleAdminRoute, runCloudCron } from "./cloud/billing";
-import { cleanupExpiredMcpLoginStates } from "./admin-auth";
-import { sandboxProvider } from "./cloud/providers";
-import { FakeProvider } from "./cloud/providers/fake";
+import { runCloudCron } from "./cloud/billing";
 import { handleAttachmentBlob, handleToolSidecarBlob } from "./attachment-blobs";
 import { runnerChatGate, runnerDeviceGate } from "./runner-access";
 import type { RunnerDrop } from "./runner-revocation";
-import { runnerRefusal } from "./runner-policy";
-import { handleOnboardingRoute } from "./onboarding-routes";
-import { handlePluginKeyRoute } from "./plugin-keys";
-import { handleVaultRoute } from "./vault-routes";
-import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
-import { handleAdminDashboard, isAdminHost } from "./admin-ui";
-import { handlePublicPagesHost, isPublicPagesHost } from "./public-pages";
-import { PrReviewer } from "./pr-reviewer-do";
-import { captureWorkerError, handleErrorIngest, runErrorRetentionCron, withEdgeFetchErrorHandling } from "./errors";
-import installSh from "./install.sh";
+import { UserDirectory } from "./user-directory";
+import { captureWorkerError, runErrorRetentionCron, withEdgeFetchErrorHandling } from "./errors";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
-export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow, AccountPurgeWorkflow };
+export { AuthGrant, SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
+export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -63,104 +50,20 @@ const json = (value: unknown, status = 200): Response =>
     headers: { "content-type": "application/json" }
   });
 
-const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url: URL): Promise<Response> => {
-    if (isAdminHost(url)) {
-      return handleAdminDashboard(request, env, url);
-    }
-    if (isPublicPagesHost(url)) {
-      return handlePublicPagesHost(request, env, url);
-    }
-
+const routeFetch = async (request: Request, env: Env): Promise<Response> => {
+    // Crew: authenticate, authorize and answer Crew's own routes; only a
+    // trusted request for the room routing below comes back.
+    const crew = await crewRoute(request, env);
+    if (crew instanceof Response) return crew;
+    const { auth } = crew;
+    request = crew.request;
+    const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
-
-    if (url.pathname === "/health") {
-      return json({ ok: true, auth: env.AUTH_MODE === "dev" ? "dev" : "workos" });
-    }
-
-    if (url.pathname === "/install.sh" && (request.method === "GET" || request.method === "HEAD")) {
-      return new Response(request.method === "HEAD" ? null : installSh, {
-        headers: {
-          "content-type": "application/x-sh",
-          "cache-control": "public, max-age=0, must-revalidate"
-        }
-      });
-    }
-    const release = await releaseRoute(request, env, url);
-    if (release) return release;
-    const modelList = await modelListRoute(request, env, url);
-    if (modelList) return modelList;
-
-    const errorIngest = await handleErrorIngest(request, env, url);
-    if (errorIngest) return errorIngest;
-
-    const authRouted = await handleAuthRoute(request, env, url, ctx);
-    if (authRouted) return authRouted;
-
-    const adminRouted = await handleAdminRoute(request, env, url);
-    if (adminRouted) return adminRouted;
-    const billingRouted = await handleBillingPublicRoute(request, env, url);
-    if (billingRouted) return billingRouted;
-    const runnerRouted = await handleRunnerPublicRoute(request, env, url);
-    if (runnerRouted) return runnerRouted;
-    const usersRouted = await handleUserDirectoryRoute(request, env, url);
-    if (usersRouted) return usersRouted;
-    const cardRouted = await publicCardGate(request, env, url, () => handlePublicCardRoute(request, env, ctx, url));
-    if (cardRouted) return cardRouted;
-
-    const auth = await authenticate(env, request);
-    if (!auth) return json({ error: "unauthenticated" }, 401);
-
-    const refused = runnerRefusal(auth, request.method, url);
-    if (refused) return json({ error: "forbidden", message: refused }, 403);
-
-    if (url.pathname === "/dev/cloud/fake-sandboxes" && request.method === "GET") {
-      const fake = env.AUTH_MODE === "dev" ? sandboxProvider(env, "fake") : undefined;
-      return fake instanceof FakeProvider ? json({ sandboxes: fake.snapshot() }) : json({ error: "not_found" }, 404);
-    }
-
-    const usernameRouted = await handleUsernameRoute(request, env, auth, url);
-    if (usernameRouted) return usernameRouted;
-    const onboardingRouted = await handleOnboardingRoute(request, env, auth, url);
-    if (onboardingRouted) return onboardingRouted;
-    const pluginKeysRouted = await handlePluginKeyRoute(request, env, auth, url);
-    if (pluginKeysRouted) return pluginKeysRouted;
-
-    const cloudRouted = await handleCloudRoute(request, env, auth, url);
-    if (cloudRouted) return cloudRouted;
-    const vaultRouted = await handleVaultRoute(request, env, auth, url);
-    if (vaultRouted) return vaultRouted;
 
     const preview = previewRoute(request, env, auth);
     if (preview) return preview;
 
-    if (parts[0] === "session" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "ws") {
-      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-        return json({ error: "expected websocket" }, 426);
-      }
-      return forward(
-        env.SESSION_ROOMS,
-        `s2/${parts[1]}`,
-        request,
-        auth,
-        "/ws",
-        `?chatId=${parts[1]}${deviceParam(url)}`
-      );
-    }
-    if (parts[0] === "tail" && parts[1] && ID_RE.test(parts[1]) && request.method === "GET") {
-      return forward(env.SESSION_ROOMS, `s2/${parts[1]}`, request, auth, "/tail", "");
-    }
-    if (parts[0] === "stats" && parts[1] && ID_RE.test(parts[1]) && request.method === "GET") {
-      return forward(env.SESSION_ROOMS, `s2/${parts[1]}`, request, auth, "/stats", "");
-    }
-    if (parts[0] === "diff" && parts[1] && ID_RE.test(parts[1])) {
-      return forward(env.SESSION_ROOMS, `s2/${parts[1]}`, request, auth, "/diff", "");
-    }
-    if (parts[0] === "snapshot" && parts[1] && ID_RE.test(parts[1]) && request.method === "GET") {
-      return forward(env.SESSION_ROOMS, `s2/${parts[1]}`, request, auth, "/snapshot", "");
-    }
-    if (parts[0] === "append" && parts[1] && ID_RE.test(parts[1]) && request.method === "POST") {
-      return forward(env.SESSION_ROOMS, `s2/${parts[1]}`, request, auth, "/append", "");
-    }
+    // ── session rooms: the legacy Loro lanes, retired (crew/router.ts: 410) ──
 
     let chatRunner: RunnerDrop | undefined;
     if (parts[0] === "chat2" && parts[1] && ID_RE.test(parts[1])) {
@@ -168,47 +71,17 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
       if (admission.refused) return admission.refused;
       if (admission.epoch !== undefined && auth.deviceId) chatRunner = { device: auth.deviceId, epoch: admission.epoch };
     }
-    const chatResponse = chatRoute(request, env, auth.userId, auth.orgId, chatRunner);
+    // Crew: no org header, so a chat room never asks the registry who hosts
+    // it (`/chat-host`); only the relay layer, off in this build, would.
+    const chatResponse = chatRoute(request, env, auth.userId, undefined, chatRunner);
     if (chatResponse) return chatResponse;
 
-    if (parts[0] === "workspace" && parts[1] && ID_RE.test(parts[1])) {
-      const orgId = parts[1];
-      if (auth.orgId !== orgId) return json({ error: "forbidden" }, 403);
-      const room = `ws4/${orgId}/${auth.userId}`;
-      if (parts[2] === "ws") {
-        if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-          return json({ error: "expected websocket" }, 426);
-        }
-        return forward(
-          env.SESSION_ROOMS,
-          room,
-          request,
-          auth,
-          "/ws",
-          `?chatId=${encodeURIComponent(room)}${deviceParam(url)}`,
-          "workspace"
-        );
-      }
-      if (parts[2] === "tail" && request.method === "GET") {
-        return forward(env.SESSION_ROOMS, room, request, auth, "/tail", "", "workspace");
-      }
-      if (parts[2] === "stats" && request.method === "GET") {
-        return forward(env.SESSION_ROOMS, room, request, auth, "/stats", "", "workspace");
-      }
-      if (parts[2] === "snapshot" && request.method === "GET") {
-        return forward(env.SESSION_ROOMS, room, request, auth, "/snapshot", "", "workspace");
-      }
-      if (parts[2] === "reset-log" && request.method === "POST") {
-        return forward(env.SESSION_ROOMS, room, request, auth, "/reset-log", "", "workspace");
-      }
-      if (parts[2] === "append" && request.method === "POST") {
-        return forward(env.SESSION_ROOMS, room, request, auth, "/append", "", "workspace");
-      }
-    }
+    // ── workspace rooms: the legacy Loro workspace doc, retired (crew/router.ts: 410)
 
     if (parts[0] === "registry" && parts[1] && ID_RE.test(parts[1])) {
       const orgId = parts[1];
-      if (auth.orgId !== orgId) return json({ error: "forbidden" }, 403);
+      // Crew: the org is the Scaffold project (a device credential carries no org claim).
+      if ((auth.credential === "device" ? auth.projectScope : auth.orgId) !== orgId) return json({ error: "forbidden" }, 403);
       const room = `reg1/${orgId}/${auth.userId}`;
       if (parts[2] === "ws") {
         if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -257,7 +130,22 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
         if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
           return json({ error: "expected websocket" }, 426);
         }
-        return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch);
+        // Crew: dialDeviceRoom's caller-device proof needs plugin keys, which
+        // stay unrouted here, so no client dial is stamped (`fromDevice`).
+        const role = url.searchParams.get("role") === "host" ? "host" : "client";
+        const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
+        const nudgeAck = role === "host" && url.searchParams.get("nudgeAck") === "1" ? "&nudgeAck=1" : "";
+        return forward(
+          env.DEVICE_ROOMS,
+          `d2/${deviceId}`,
+          request,
+          auth,
+          "/ws",
+          `?role=${role}&connId=${encodeURIComponent(connId)}${nudgeAck}`,
+          undefined,
+          undefined,
+          runnerEpoch
+        );
       }
       if (parts[2] === "sidecar" && parts[3] && /^[a-z0-9-]{1,64}$/.test(parts[3])) {
         return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, `/sidecar/${parts[3]}`, "");
@@ -266,7 +154,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
         return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, "/status", "");
       }
       if (parts[2] === "nudge" && request.method === "POST") {
-        autoWakeCloudDevice(env, ctx, auth, deviceId, env.CLOUD_EDGE_URL ?? url.origin);
+        // (Crew: no Cloud machines to wake; the nudge queues as for any host.)
         return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, "/nudge", "");
       }
     }
@@ -283,9 +171,8 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
       return handleToolSidecarBlob(request, env, auth, parts[1], partId, MAX_TOOL_BLOB_BYTES);
     }
 
-    if (parts[0] === "attachments" && parts[1] && request.method === "PUT") {
-      return json({ ok: true });
-    }
+    // ── retired attachment mirror (clients ≤0.1.62): crew/router.ts answers
+    //    410, never acknowledging bytes it discards ──────────────────────────
 
     return json({ error: "not_found" }, 404);
 };
@@ -293,7 +180,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    return withEdgeFetchErrorHandling(request, env, ctx, url, () => routeFetch(request, env, ctx, url));
+    return withEdgeFetchErrorHandling(request, env, ctx, url, () => routeFetch(request, env));
   },
 
   scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): void {
@@ -306,10 +193,6 @@ export default {
         runErrorRetentionCron(env, controller.scheduledTime).catch((err) => {
           console.error("edge: error retention cron failed", String(err));
           return captureWorkerError(env, err, { handler: "scheduled", path: "cron:error-retention" });
-        }),
-        cleanupExpiredMcpLoginStates(env, controller.scheduledTime).catch((err) => {
-          console.error("edge: mcp login state cleanup failed", String(err));
-          return captureWorkerError(env, err, { handler: "scheduled", path: "cron:mcp-login-state-cleanup" });
         })
       ])
     );

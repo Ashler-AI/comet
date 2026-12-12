@@ -9,6 +9,7 @@ import {
   OverloadedDurableObjectError,
   TransientDurableObjectError
 } from "./errors";
+import { crewForwardHeaders } from "./crew/authority";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const CLOUDFLARE_INTERNAL_RETRY_DELAY_MS = 50;
@@ -160,6 +161,8 @@ export const forward = async (
   headers.delete(RUNNER_ACCOUNT_HEADER);
   headers.delete(RUNNER_EPOCH_HEADER);
   headers.delete(CALLER_DEVICE_HEADER);
+  // And Crew's x-crew-* headers: only the authority the Worker verified.
+  crewForwardHeaders(request, headers);
   headers.set(AUTH_USER_HEADER, auth.userId);
   if (callerDevice) headers.set(CALLER_DEVICE_HEADER, callerDevice);
   if (roomKind) headers.set(ROOM_KIND_HEADER, roomKind);

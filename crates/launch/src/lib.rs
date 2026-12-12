@@ -1,3 +1,6 @@
+
+pub mod crew;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,6 +74,8 @@ pub struct LaunchConfig {
 
 pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
     let mut command = engine_command(app_exe);
+    // Crew: nothing of another install's coordinates or credentials (crew).
+    crew::scrub_inherited(&mut command);
     command
         .env(MANAGED_ENV, "1")
         .env(APP_ENV, app_path(app_exe))

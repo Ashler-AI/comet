@@ -3,6 +3,9 @@ import UIKit
 
 @MainActor
 final class CloudStore {
+    /// Crew keeps the shared upstream ABI for compatibility, but does not
+    /// offer Zeron Cloud, WorkOS provider storage, or billing.
+    private static let enabled = false
     struct Agent: Equatable {
         let harness: String
         let name: String
@@ -39,7 +42,8 @@ final class CloudStore {
 
     private var client: CoreClient? { app?.client }
 
-    var available: Bool { info?.available ?? false }
+
+    var available: Bool { Self.enabled && (info?.available ?? false) }
     var credits: Double? { billing.map(\.creditsTotal) ?? info?.credits }
 
     var outOfCredits: Bool { (info?.credits ?? billing?.creditsTotal).map { $0 <= 0 } ?? false }
@@ -70,6 +74,7 @@ final class CloudStore {
     private var sessionsRead: Date?
 
     func refreshSessions() {
+        guard Self.enabled else { return }
         guard let client, available || info == nil else { return }
         if let last = sessionsRead, Date().timeIntervalSince(last) < 8 { return }
         sessionsRead = Date()
@@ -123,6 +128,7 @@ final class CloudStore {
     }
 
     func refresh() {
+        guard Self.enabled else { return }
         guard let client, refreshTask == nil else { return }
         loading = true
         refreshTask = Task { [weak self] in
@@ -179,6 +185,7 @@ final class CloudStore {
     private var retryDelay: Double = 30
 
     func refreshAccounts() {
+        guard Self.enabled else { return }
         guard let client else { return }
         Task { [weak self] in
             var lists: [String: [CloudAccountInfo]] = [:]
@@ -197,6 +204,7 @@ final class CloudStore {
     }
 
     func refreshUsage() {
+        guard Self.enabled else { return }
         guard let client else { return }
         let logins = Self.agents.flatMap { agent in
             (accounts[agent.login] ?? []).map { (agent.login, $0.slot) }
@@ -228,6 +236,7 @@ final class CloudStore {
     }
 
     func refreshGitHub() async {
+        guard Self.enabled else { return }
         guard let client else { return }
         let vault = try? await client.vaultStatus()
         let repos = try? await client.githubRepos(query: nil)
@@ -238,6 +247,7 @@ final class CloudStore {
     }
 
     func refreshBilling() async {
+        guard Self.enabled else { return }
         guard let client else { return }
         let read: Result<BillingInfo, Error>
         do {

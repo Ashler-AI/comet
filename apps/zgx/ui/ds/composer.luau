@@ -117,8 +117,12 @@ export type Props = {
 	on_remove_cargo: ((id: string) -> ())?,
 	on_retry_cargo: ((id: string) -> ())?,
 	on_open_cargo: ((id: string) -> ())?,
+	-- Inline atomic chips in the draft (mentions, commands, skills, dragged
+	-- cargo attachments), how a cargo chip becomes an inline chip on drag,
+	-- and reconciliation when inline chips are added/removed via edit/undo/redo.
 	atoms: State<{ ComposerAtoms.AtomEntry }>?,
 	cargo_chip: ((item: cargo.Item) -> ComposerAtoms.ChipSpec?)?,
+	on_reconcile_atoms: ((atoms: { ComposerAtoms.AtomEntry }) -> ())?,
 	on_paste_text: ((text: string) -> boolean)?,
 	on_paste_image: (() -> boolean)?,
 	on_files: ((files: { any }) -> ())?,
@@ -195,6 +199,9 @@ local function head_gap(): number
 end
 local NARROW = 480
 local VOICE_LIMIT, VOICE_WARN = 60, 10
+-- Single-select questions auto-advance/auto-submit after this beat so the
+-- chosen ring reads before the card moves on (matches Zeron's composer.rs).
+local AUTO_ADVANCE_MS = 220
 
 local function read<T>(v: T | () -> T): T
 	return if type(v) == "function" then (v :: () -> T)() else v :: T
@@ -696,8 +703,11 @@ local function place_line(p: Place): { Child }
 			end
 		end)
 	end
+	-- What leads: where it runs (a worktree's glyph, Cloud's, or a folder:
+	-- a local checkout's, or no project's; Cloud's for no project named in
+	-- a row of its own).
 	local function lead(): string
-		return if p.in_project() then p.glyph() or "folder" else "folder"
+		return if p.in_project() or has_project() then p.glyph() or "folder" else "folder"
 	end
 	return {
 		ui.text {
@@ -927,6 +937,74 @@ return ui.component(function(props: Props): Node
 	local function has_cargo(): boolean
 		return props.cargo ~= nil and #props.cargo:get() > 0
 	end
+	local visible_cargo: State<{ cargo.Item }>? = if props.cargo then ui.use_state({} :: { cargo.Item }) else nil
+	local function sync_visible_cargo(live_atoms_override: { ComposerAtoms.AtomEntry }?)
+		if not props.cargo or not visible_cargo then
+			return
+		end
+		local all = (props.cargo :: State<{ cargo.Item }>):peek()
+		local live = live_atoms_override or (if props.atoms then props.atoms:peek() else {})
+		local chipped: { [string]: boolean } = {}
+		for _, a in live do
+			if a.data and type(a.data.cargo_id) == "string" then
+				chipped[a.data.cargo_id] = true
+			end
+		end
+		local next_list: { cargo.Item } = {}
+		for _, item in all do
+			if not ((item :: any).inline_owned == true and chipped[item.id]) then
+				table.insert(next_list, item)
+			end
+		end
+		local cur = visible_cargo:peek()
+		if #cur == #next_list then
+			local same = true
+			for i, item in next_list do
+				if cur[i] ~= item then
+					same = false
+					break
+				end
+			end
+			if same then
+				return
+			end
+		end
+		visible_cargo:set(next_list)
+	end
+	if props.cargo then
+		sync_visible_cargo(nil)
+		ui.effect(function()
+			local _ = (props.cargo :: State<{ cargo.Item }>):get()
+			sync_visible_cargo(nil)
+		end)
+	end
+	local function has_visible_cargo(): boolean
+		return visible_cargo ~= nil and #visible_cargo:get() > 0
+	end
+	local cargo_lightbox = props.cargo ~= nil and not props.on_open_cargo
+	local cargo_group: string? = nil
+	local open_image: ((string) -> ())? = nil
+	if cargo_lightbox and props.cargo then
+		lightboxes += 1
+		local g = `composer{lightboxes}`
+		cargo_group = g
+		local all_items = props.cargo :: State<{ cargo.Item }>
+		open_image = function(id: string)
+			local images: { Lightbox.Item } = {}
+			local at = nil
+			for _, c in all_items:peek() do
+				if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
+					table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
+					if c.id == id then
+						at = #images
+					end
+				end
+			end
+			if at then
+				Lightbox.open(images, at, g)
+			end
+		end
+	end
 	local function picked(): number
 		local n = 0
 		if props.chosen then
@@ -941,7 +1019,31 @@ return ui.component(function(props: Props): Node
 	local function can_answer(): boolean
 		return picked() > 0 or has_text()
 	end
+	local advance_stop: (() -> ())? = nil
+	local function cancel_auto_advance()
+		if advance_stop then
+			advance_stop()
+			advance_stop = nil
+		end
+	end
+	ui.on_cleanup(cancel_auto_advance)
+	local function question_key(q: ask.Question?): string?
+		if not q then
+			return nil
+		end
+		local k = if props.draft_key then props.draft_key() else ""
+		return `{tostring(k or "")}:{q.text}:{q.page or 1}:{q.pages or 1}:{if q.multi then 1 else 0}`
+	end
+	ui.effect(function()
+		local _ = question_key(question())
+		cancel_auto_advance()
+	end)
+	ui.effect(function()
+		local _ = value:get()
+		cancel_auto_advance()
+	end)
 	local function answer()
+		cancel_auto_advance()
 		local q = question()
 		if not q or not can_answer() then
 			return
@@ -958,6 +1060,38 @@ return ui.component(function(props: Props): Node
 			props.on_answer({ values = values, text = value:peek() })
 		end
 		value:set("")
+	end
+	local function back_question()
+		cancel_auto_advance()
+		if props.on_back then
+			props.on_back()
+		end
+	end
+	local function close_question()
+		cancel_auto_advance()
+		if props.on_close_question then
+			props.on_close_question()
+		end
+	end
+	local function pick_option(option_value: string)
+		local q = if props.question then props.question:peek() else nil
+		if not q then
+			return
+		end
+		cancel_auto_advance()
+		if props.on_pick then
+			props.on_pick(option_value)
+		end
+		if not q.multi and props.on_answer then
+			local expected = question_key(q)
+			advance_stop = ui.after(AUTO_ADVANCE_MS, function()
+				advance_stop = nil
+				local current = if props.question then props.question:peek() else nil
+				if current and not current.multi and question_key(current) == expected then
+					answer()
+				end
+			end)
+		end
 	end
 	local function send()
 		if spoken and spoken.before_send() then
@@ -1042,7 +1176,7 @@ return ui.component(function(props: Props): Node
 			header_height = head_h_seen:get(),
 			header_gap = head_gap(),
 			expanded = read(props.expanded) == true,
-			cargo = has_cargo(),
+			cargo = has_visible_cargo(),
 			asking = asking(),
 			dictating = dictating(),
 			multiline = Draft.multiline(value),
@@ -1401,7 +1535,7 @@ return ui.component(function(props: Props): Node
 			ui.show(function()
 				local q = question()
 				return q ~= nil and (q.page or 1) > 1
-			end, Button { locale.t("ds.composer.back"), size = "sm", tone = "ghost", on_click = props.on_back }),
+			end, Button { locale.t("ds.composer.back"), size = "sm", tone = "ghost", on_click = if props.on_back then back_question else nil }),
 			ui.show(function()
 				return question() ~= nil
 			end, Button {
@@ -1551,38 +1685,15 @@ return ui.component(function(props: Props): Node
 
 	local dropping = props.dropping or ui.use_state(false)
 
-	local cargo_lightbox = props.cargo ~= nil and not props.on_open_cargo
 	local cargo_strip: Node? = nil
-	if props.cargo then
-		local items = props.cargo :: State<{ cargo.Item }>
-		local group: string? = nil
-		local open_image: ((string) -> ())? = nil
-		if cargo_lightbox then
-			lightboxes += 1
-			local g = `composer{lightboxes}`
-			group = g
-			open_image = function(id: string)
-				local images: { Lightbox.Item } = {}
-				local at = nil
-				for _, c in items:peek() do
-					if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
-						table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
-						if c.id == id then
-							at = #images
-						end
-					end
-				end
-				if at then
-					Lightbox.open(images, at, g)
-				end
-			end
-		end
+	if visible_cargo then
+		local group = cargo_group
 		cargo_strip = ui.show(
 			function(): boolean
 				return not asking()
 			end,
 			cargo.Strip {
-				items = items,
+				items = visible_cargo,
 				on_remove = props.on_remove_cargo,
 				on_retry = props.on_retry_cargo,
 				on_open = props.on_open_cargo or open_image,
@@ -1612,7 +1723,7 @@ return ui.component(function(props: Props): Node
 
 	local head: Node = ui.column {
 		on_resize = function(size: Size)
-			local v = if has_cargo() or asking() then size.h else 0
+			local v = if has_visible_cargo() or asking() then size.h else 0
 			if math.abs(head_h_seen:peek() - v) >= 0.5 then
 				head_h_seen:set(v)
 			end
@@ -1637,8 +1748,8 @@ return ui.component(function(props: Props): Node
 				return ask.Question {
 					question = q,
 					chosen = props.chosen or ui.use_state({} :: { [string]: boolean }),
-					on_pick = props.on_pick,
-					on_close = props.on_close_question,
+					on_pick = if props.on_pick then pick_option else nil,
+					on_close = if props.on_close_question then close_question else nil,
 					closes_on_escape = function()
 						return (q.page or 1) <= 1 and not can_answer()
 					end,
@@ -1792,6 +1903,23 @@ return ui.component(function(props: Props): Node
 				atom_style = if props.atoms
 					then { bg = "$zeron.chip.bg", color = "$text.primary", padding = { 2, 7, 2.4 }, radius = 5 }
 					else nil,
+				on_atoms = if props.atoms
+					then function(change: any)
+						local added = change.added or {}
+						local removed = change.removed or {}
+						local reason = change.reason
+						if #added == 0 and #removed == 0 and reason ~= "set" then
+							return
+						end
+						local live = change.atoms or {}
+						if (reason == "edit" or reason == "undo" or reason == "redo") and props.on_reconcile_atoms then
+							props.on_reconcile_atoms(live)
+						end
+						if sync_visible_cargo then
+							sync_visible_cargo(live)
+						end
+					end
+					else nil,
 				on_atom_hover = if props.atoms
 					then function(atom: any)
 						hovered_atom = atom
@@ -1801,6 +1929,13 @@ return ui.component(function(props: Props): Node
 					then function(atom: any)
 						if atom then
 							hovered_atom = atom
+							local data = atom.data
+							if type(data) == "table" and data.kind == "image" and type(data.cargo_id) == "string" then
+								local opener = props.on_open_cargo or open_image
+								if opener then
+									opener(data.cargo_id)
+								end
+							end
 						end
 						return true
 					end
@@ -1881,8 +2016,14 @@ return ui.component(function(props: Props): Node
 						spoken.on_caret()
 					end
 					else m.on_caret,
-				on_change = if spoken then spoken.on_change else nil,
+				on_change = function()
+					cancel_auto_advance()
+					if spoken and spoken.on_change then
+						spoken.on_change()
+					end
+				end,
 				on_focus = function()
+					cancel_auto_advance()
 					m.on_focus(true)
 					if spoken and spoken.on_focus then
 						spoken.on_focus()
@@ -1927,15 +2068,16 @@ return ui.component(function(props: Props): Node
 						if d and not has_text() and not e.cmd and not e.ctrl and not e.alt then
 							local o = q.options[tonumber(d) :: number]
 							if o and props.on_pick then
-								props.on_pick(o.value)
+								pick_option(o.value)
 							end
 							return true
 						end
 						if e.key == "Escape" then
+							cancel_auto_advance()
 							if (q.page or 1) > 1 and props.on_back then
-								props.on_back()
+								back_question()
 							elseif not can_answer() and props.on_close_question then
-								props.on_close_question()
+								close_question()
 							end
 							return true
 						end
@@ -2060,7 +2202,7 @@ return ui.component(function(props: Props): Node
 				return project == nil or project:get() ~= NO_PROJECT
 			end
 			local chosen_project_state = ui.computed(function(): Project?
-				if not project or not props.projects or not in_project() then
+				if not project or not props.projects then
 					return nil
 				end
 				local v = project:get()

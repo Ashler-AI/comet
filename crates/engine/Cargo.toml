@@ -45,7 +45,10 @@ tokio-util = { workspace = true, features = ["rt"] }
 sha2.workspace = true
 reqwest.workspace = true
 bytes = "1"
-hyper = { version = "1", features = ["http1"] }
+# Crew: and the loopback Agent Auth relay (crew_inference_relay.rs), which
+# serves; the same versions and features zeron-mcp already builds.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 zeron-plugin-guard.workspace = true
 ignore.workspace = true

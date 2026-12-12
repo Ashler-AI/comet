@@ -656,6 +656,11 @@ impl Client {
         &self,
         device_id: &str,
     ) -> Result<Arc<zeron_voice_session::RpcTransport>> {
+        if matches!(&self.inner.credentials, Credentials::Scaffold { .. }) {
+            return Err(ClientError::Unsupported(
+                "Voice is unavailable in managed Crew until the host supports Agent Auth voice routing".into(),
+            ));
+        }
         let live = self.inner.live().ok_or_else(|| {
             ClientError::Unsupported("remote voice requires a connected account".into())
         })?;
@@ -674,7 +679,7 @@ impl Client {
             return Err(ClientError::InvalidArgument("device_id is required".into()));
         }
         let events = EventPump::new(listener);
-        let tokens = TokenProvider::new(&credentials, config.edge_base(), events.clone());
+        let tokens = TokenProvider::new(&credentials, config.edge_base(), events.clone())?;
         let (registry, store) = if credentials.is_demo() {
             let mut registry = RegistryDoc::new(config.device_id.clone());
             registry.set_local_only(true);
@@ -730,13 +735,17 @@ impl Client {
                     } else {
                         format!("{user_id}@{org_id}")
                     }),
-                    Credentials::Demo(_) => None,
+                    // Crew's Edge has no telemetry route. Keep Scaffold credentials
+                    // inside the authenticated client that verifies their scope.
+                    Credentials::Scaffold { .. } | Credentials::Demo(_) => None,
                 };
-                crate::crash::maybe_spawn_startup_upload(
-                    inner.config.data_dir.clone(),
-                    inner.config.edge_base().to_owned(),
-                    initial_bearer,
-                );
+                if initial_bearer.is_some() {
+                    crate::crash::maybe_spawn_startup_upload(
+                        inner.config.data_dir.clone(),
+                        inner.config.edge_base().to_owned(),
+                        initial_bearer,
+                    );
+                }
                 catalog::DiskCatalog::new(&inner.config.data_dir).warm_labels();
                 inner.load_restored_dismissed();
                 LiveBackend::new(
@@ -1484,7 +1493,7 @@ impl Client {
             self.inner.credentials.org_id(),
             &self.inner.config.device_id,
         );
-        let token_value = self.inner.tokens.bearer().await?;
+        let token_value = self.inner.tokens.access_token().await?;
         let body = serde_json::json!({
             "token": token,
             "environment": environment,
@@ -1492,11 +1501,14 @@ impl Client {
         });
         let response = crate::auth::http()
             .post(url)
-            .bearer_auth(token_value)
+            .bearer_auth(&token_value.value)
             .json(&body)
             .send()
             .await
             .map_err(|e| ClientError::Network(e.to_string()))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.inner.tokens.invalidate(token_value.generation);
+        }
         if !response.status().is_success() {
             return Err(ClientError::HostError(format!(
                 "push registration http {}",
@@ -1515,13 +1527,16 @@ impl Client {
             self.inner.credentials.org_id(),
             &self.inner.config.device_id,
         );
-        let token_value = self.inner.tokens.bearer().await?;
+        let token_value = self.inner.tokens.access_token().await?;
         let response = crate::auth::http()
             .delete(url)
-            .bearer_auth(token_value)
+            .bearer_auth(&token_value.value)
             .send()
             .await
             .map_err(|e| ClientError::Network(e.to_string()))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.inner.tokens.invalidate(token_value.generation);
+        }
         if !response.status().is_success() {
             return Err(ClientError::HostError(format!(
                 "push removal http {}",
@@ -1678,7 +1693,7 @@ impl Client {
                 let file_name = attachments::upload_file_name(name);
                 let path = live
                     .relay
-                    .upload(device_id, &upload_id, &file_name, &data, progress)
+                    .upload(device_id, None, &upload_id, &file_name, &data, progress)
                     .await?;
                 self.inner
                     .attachment_cache

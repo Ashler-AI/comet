@@ -71,7 +71,25 @@ function M.hint(text: string | () -> string): Node
 	return ui.text { text, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
 end
 
+-- Its harness's mark, faint unless the session asks to be seen; an agent
+-- from the ACP registry's, in its colours; none, a faint dot. Crew: its
+-- state first (`status.CrewState`), as Crew's rows lead with it, the two
+-- in the mark's slot.
 function M.mark(cur: () -> Session, strong: () -> boolean): Node
+	if status.CREW then
+		return ui.row {
+			shrink = 0,
+			gap = ui.raw(3, "Crew fits the state and harness marks in one slot"),
+			items = "center",
+			status.CrewState { cur = cur :: any },
+			M.harness_mark(cur, strong),
+		}
+	end
+	return M.harness_mark(cur, strong)
+end
+
+-- Its harness's mark alone (`mark`'s, Crew's too).
+function M.harness_mark(cur: () -> Session, strong: () -> boolean): Node
 	local function registry(): string
 		local c = cur()
 		local h = c.harness or ""
@@ -137,7 +155,13 @@ function M.when(s: Session): string
 	return t or ""
 end
 
+-- (Crew: always how long ago; its state leads the row, `mark`.)
 function M.standing(cur: () -> Session): Node
+	if status.CREW then
+		return M.hint(function(): string
+			return M.when(cur())
+		end)
+	end
 	return ui.presence(function(): string
 		return cur().status or "time"
 	end, function(kind: string): Node
@@ -324,7 +348,9 @@ function M.on_tree(body: Node, now_tree: () -> Tree?, lead_at: () -> number, gap
 				c:fill(tree_line.branch {
 					x = x,
 					mid = M.SLOT / 2 + M.OPTICAL,
-					tip = M.gutter(t) + lead_at() - M.BREAK,
+					-- (Crew's slot starts with the state, 7.5 points before
+					-- the mark the sidebar places: `mark`.)
+					tip = M.gutter(t) + lead_at() - M.BREAK - (if status.CREW then 7.5 else 0),
 					h = h,
 					bend = M.BEND,
 					on = not t.last(),

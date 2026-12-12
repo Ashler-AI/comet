@@ -486,6 +486,10 @@ pub use zeron_proto::redact;
 pub use catalog_failure::{CatalogFailure, CatalogFailureCode};
 pub mod claude;
 pub mod codex;
+/// Crew: a managed (Agent Auth) run's launch contract.
+pub mod crew_inference;
+// Crew: OMP, Crew's build of the Pi coding agent (docs/crew/zgx-thin-port.md).
+pub mod crew_omp;
 pub mod agent_ports;
 pub mod cursor;
 pub(crate) mod executable;
@@ -542,6 +546,8 @@ pub fn compose_child_path_ahead(
 }
 
 pub fn apply_run_env(cmd: &mut process::Command, env: &std::collections::BTreeMap<String, String>) {
+    // Crew: a managed run's child inherits no provider credential.
+    crew_inference::strip_inherited(cmd, env);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -833,6 +839,7 @@ pub use cursor::CursorHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
 pub use pi::PiHarness;
+pub use crew_omp::OmpHarness;
 
 pub(crate) async fn shutdown_agent(
     child: &mut process::Child,

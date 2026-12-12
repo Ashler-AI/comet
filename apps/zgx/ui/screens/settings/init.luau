@@ -27,6 +27,8 @@ local about = require("@app/screens/settings/about")
 local cloud_page = require("@app/screens/settings/cloud")
 local billing_page = require("@app/screens/settings/billing")
 local cloud = require("@account/cloud")
+-- Crew: no profile to edit and no members to manage (ui/account/crew.luau).
+local crew = require("@account/crew")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 
@@ -59,14 +61,28 @@ add(voice, "microphone", "Personal")
 add(files, "folder", "Personal")
 add(shortcuts, "keyboard", "Personal")
 add(appshots, "gallery", "Personal")
-add(profile, "user-rounded", "Personal")
+-- (Crew: its own account page in Profile's place, without the edits.)
+add(if crew.on then require("@app/screens/settings/crew_account") else profile, "user-rounded", "Personal")
+if crew.on then
+	add(require("@app/screens/settings/crew_agent_board"), "users-group-rounded", "Personal")
+end
 add(browser, "global", "Browser")
 add(browser_history, "clock-circle", "Browser")
 add(providers, "widget", "Devices")
-add(mcp_page, "remote-server", "Devices", true)
+-- (Crew: no MCP servers yet. They sync through Zeron Vault, and Crew's Edge
+-- has none: the engine keeps a Scaffold profile's on the device alone.)
+if crew.on then
+	search.unindex(mcp_page.ID)
+else
+	add(mcp_page, "remote-server", "Devices", true)
+end
 add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
-add(members, "users-group-rounded", "Organization")
+if crew.on then
+	search.unindex(members.ID)
+else
+	add(members, "users-group-rounded", "Organization")
+end
 settings.add {
 	id = about.ID,
 	title = about.TITLE,
@@ -75,8 +91,15 @@ settings.add {
 	view = about.view,
 }
 
+-- Cloud and Billing, only while the account has Cloud (the shipping app's
+-- `cloud_offered`): listed ahead of Zeron's own, and found by the search
+-- only then. (Crew: its Cloud is its Scaffold sandboxes, with no sizes,
+-- reach, GitHub logins or billing to set: neither page.)
+local function cloud_pages(): boolean
+	return cloud.offered() and not crew.on
+end
 settings.extra("cloud", function(): { any }
-	if not cloud.offered() then
+	if not cloud_pages() then
 		return {}
 	end
 	return {
@@ -85,7 +108,7 @@ settings.extra("cloud", function(): { any }
 	}
 end)
 ui.effect(function()
-	if cloud.offered() then
+	if cloud_pages() then
 		search.index(cloud_page.ID, ui.t("settings.cloud.title"), cloud_page.TERMS, cloud_page.ROWS)
 		search.index(billing_page.ID, ui.t("settings.billing.title"), billing_page.TERMS, billing_page.ROWS)
 	else

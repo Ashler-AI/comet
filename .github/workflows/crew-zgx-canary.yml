@@ -1,0 +1,316 @@
+name: Crew zgx desktop (signed)
+
+# A Developer ID signed, notarized Crew zgx app (docs/crew/zgx-thin-port.md,
+# slice 7), which installs beside the other Crews and then updates itself.
+# Built only when a release tag is pushed, so pushes to a branch run nothing:
+#
+#   git tag crew-zgx-canary-YYYYMMDD-N <commit>       Crew zgx Canary.app, on staging
+#   git tag crew-zgx-production-YYYYMMDD-N <commit>   production's Crew.app
+#                                                     (docs/crew/zgx-production.md,
+#                                                     "The desktop app"): only a
+#                                                     commit a canary tag names
+#   git push origin <tag>
+#
+# The tag names the release: <workspace>-zgx.YYYYMMDD.N (0.3.20-zgx.20261130.1),
+# newer than every earlier one of its flavour. The zipped app is this run's
+# artifact, and the publish job puts the release in its flavour's private feed
+# (docs/crew/zgx-thin-port.md, "Updates"), where installed apps find it within
+# the hour: the canary's in crew-zgx-edge-staging's own bucket (comet-staging),
+# production's in crew-zgx-edge-production's (comet-production, whose reviewers
+# approve the job first).
+#
+# Signing is Crew's release credentials (release.yml's macos job), packaging
+# scripts/crew/package-zgx-app, the zgx toolchain upstream's (Zig 0.16 for
+# Ghostty).
+on:
+  push:
+    tags: ['crew-zgx-canary-*', 'crew-zgx-production-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ startsWith(github.ref_name, 'crew-zgx-production-') && 'crew-zgx-production' || 'crew-zgx-canary' }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    # (macOS 26: Xcode 26's asset tools, which compile the app icon, need its
+    # frameworks; upstream's zgx build runs on macos-latest too.)
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      COMET_MACOS_SIGNING_TEAM_ID: ${{ vars.MACOS_SIGNING_TEAM_ID }}
+      CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+      NOTARYTOOL_KEYCHAIN_PROFILE: crew-zgx
+      CREW_ZGX_PROFILE: release
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      flavor: ${{ steps.release.outputs.flavor }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require Apple silicon runner
+        run: test "$(uname -m)" = arm64
+      # The flavour's names, as scripts/crew/package-zgx-app writes them
+      # (crates/cli/src/crew.rs, crates/update `crew`): what the checks below
+      # hold the bundle and the feed's files to.
+      - name: Name the release from its tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^crew-zgx-(canary|production)-(20[0-9]{6})-([1-9][0-9]*)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME isn't crew-zgx-canary-YYYYMMDD-N or crew-zgx-production-YYYYMMDD-N"
+            exit 1
+          fi
+          flavor="${BASH_REMATCH[1]}"
+          workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
+          test -n "$workspace"
+          version="$workspace-zgx.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          case "$flavor" in
+            canary)
+              app="Crew zgx Canary" bundle_id=ai.ashler.crew.zgx-canary scheme=crew-zgx-canary
+              prefix=crew-zgx-canary manifest=desktop-zgx-canary-manifest.json ;;
+            production)
+              app="Crew" bundle_id=ai.ashler.crew.zgx-production scheme=crew
+              prefix=crew-zgx-production manifest=desktop-zgx-production-manifest.json
+              # Production ships only what the canary shipped first: a commit
+              # a canary tag names.
+              canary="$(git ls-remote --tags origin 'refs/tags/crew-zgx-canary-*' |
+                awk -v sha="$GITHUB_SHA" '$1 == sha { sub(/\^\{\}$/, "", $2); sub(/^refs\/tags\//, "", $2); print $2 }' |
+                sort -u | tail -1)"
+              if [[ -z "$canary" ]]; then
+                echo "::error::$GITHUB_SHA has no crew-zgx-canary-* tag: production's Crew.app ships only a commit the canary shipped"
+                exit 1
+              fi
+              echo "Promotes the commit of \`$canary\`." >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          {
+            echo "CREW_ZGX_FLAVOR=$flavor"
+            echo "CREW_ZGX_VERSION=$version"
+            echo "CREW_ZGX_APP=$app"
+            echo "CREW_ZGX_BUNDLE_ID=$bundle_id"
+            echo "CREW_ZGX_URL_SCHEME=$scheme"
+            echo "CREW_ZGX_FEED_PREFIX=$prefix"
+            echo "CREW_ZGX_FEED_MANIFEST=$manifest"
+          } >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "flavor=$flavor" >> "$GITHUB_OUTPUT"
+          echo "### $app $version ($flavor)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Import Developer ID and notarization credentials
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export CODESIGN_KEYCHAIN="$RUNNER_TEMP/crew-signing.keychain-db"
+          echo "CODESIGN_KEYCHAIN=$CODESIGN_KEYCHAIN" >> "$GITHUB_ENV"
+          for name in COMET_MACOS_SIGNING_TEAM_ID CODESIGN_IDENTITY MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing required macOS distribution credential: $name (see dist/README.md)"
+              exit 1
+            fi
+          done
+          if [[ "$APPLE_TEAM_ID" != "$COMET_MACOS_SIGNING_TEAM_ID" ]]; then
+            echo "::error::Notarization team must match vars.MACOS_SIGNING_TEAM_ID"
+            exit 1
+          fi
+          certificate="$RUNNER_TEMP/crew-signing.p12"
+          probe="$RUNNER_TEMP/crew-signing-probe"
+          trap 'rm -f "$certificate" "$probe"' EXIT
+          keychain_password="$(uuidgen)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$CODESIGN_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$CODESIGN_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$CODESIGN_KEYCHAIN"
+          # codesign still uses the search list for private-key/chain discovery.
+          python3 - "$CODESIGN_KEYCHAIN" <<'PY'
+          import shlex, subprocess, sys
+          keychains = shlex.split(subprocess.check_output(["security", "list-keychains", "-d", "user"], text=True))
+          if sys.argv[1] not in keychains:
+              subprocess.run(["security", "list-keychains", "-d", "user", "-s", *keychains, sys.argv[1]], check=True)
+          PY
+          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" -k "$CODESIGN_KEYCHAIN" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$CODESIGN_KEYCHAIN" >/dev/null
+          xcrun notarytool store-credentials "$NOTARYTOOL_KEYCHAIN_PROFILE" \
+            --keychain "$CODESIGN_KEYCHAIN" --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          cp /usr/bin/true "$probe"
+          codesign --force --options runtime --timestamp --verbose=4 \
+            --sign "$CODESIGN_IDENTITY" --keychain "$CODESIGN_KEYCHAIN" "$probe"
+          codesign --verify --strict --verbose=2 "$probe"
+      - name: Select checked-in Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # The app icon's asset catalog (dist/macos/Zeron.icon) compiles only
+      # with Xcode 26 (scripts/macos-app-icon.sh); the runner's default is
+      # older. Upstream's macos.yml selects it the same way.
+      - name: Select Xcode 26
+        run: |
+          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -1)"
+          if [ ! -d "$xcode" ]; then
+            echo "::error::No Xcode 26 on this runner (the app icon needs it)"
+            printf '%s\n' /Applications/Xcode*.app
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+      # zgx's terminals are Ghostty's, built with Zig 0.16 (zgx-ghostty-sys).
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Point the packager at Zig
+        run: echo "ZIG=$(command -v zig)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/zgx-ghostty
+          key: zgx-ghostty-${{ hashFiles('apps/zgx/Cargo.lock') }}
+          restore-keys: zgx-ghostty-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # (Both flavours share it: they differ only in Crew's own crates,
+          # which read CREW_FLAVOR. Kept when a later step fails: the
+          # release builds are most of the run.)
+          key: crew-zgx-canary
+          cache-on-failure: true
+          # (The packager builds zgx into <root>/target/zgx: relative to
+          # apps/zgx, as rust-cache reads a workspace's target.)
+          workspaces: |
+            . -> target
+            apps/zgx -> ../../target/zgx
+      - name: Use TCP for Apple ticket delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          # https://github.com/actions/runner-images/issues/14924 (release.yml's),
+          # where the image has the packet filter's anchor to hang it on.
+          if [[ "$(sudo pfctl -sr)" != *'anchor "com.apple/*"'* ]]; then
+            echo "::notice::No com.apple packet-filter anchor on this image; ticket delivery left as it is."
+            exit 0
+          fi
+          printf 'block return out quick proto udp from any to any port 443\n' |
+            sudo pfctl -a com.apple/crew-notary -f -
+          sudo pfctl -E
+      - name: Package, sign and notarize
+        run: scripts/crew/package-zgx-app
+      - name: Inspect the bundle
+        run: |
+          app="target/package-crew-zgx/$CREW_ZGX_APP.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = "$CREW_ZGX_BUNDLE_ID"
+          test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$plist")" = "$CREW_ZGX_URL_SCHEME"
+          test "$(plutil -extract CrewSourceCommit raw "$plist")" = "$GITHUB_SHA"
+          test ! -e "$app/Contents/Resources/plugins-builtin/parallax-scenes"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|Runtime)'
+          spctl --assess --type execute --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          du -sh "$app"
+          ls -la target/package-crew-zgx/
+      # What the updater compares (crates/update): the app's and the
+      # engine's version are the tag's, and so are the bundle's.
+      - name: Check the release's versions
+        run: |
+          set -euo pipefail
+          app="target/package-crew-zgx/$CREW_ZGX_APP.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract ZeronVersion raw "$plist")" = "$CREW_ZGX_VERSION"
+          test "$(plutil -extract ZeronEngineVersion raw "$plist")" = "$CREW_ZGX_VERSION"
+          test "$("$app/Contents/MacOS/zeron" --version)" = "zeron $CREW_ZGX_VERSION"
+          test "$("$app/Contents/MacOS/zeron-engine" --version)" = "zeron-engine $CREW_ZGX_VERSION"
+      # The feed's app as an installed one will see it: unpacked as the
+      # updater unpacks it, then the checks crates/update `crew` makes before
+      # anything in it runs (this team's Developer ID on the app and its
+      # engine, notarized).
+      - name: Check the feed's files
+        run: |
+          set -euo pipefail
+          feed=target/package-crew-zgx/feed
+          name="$CREW_ZGX_FEED_PREFIX-$CREW_ZGX_VERSION-macos-arm64-app.tar.gz"
+          manifest="$feed/$CREW_ZGX_FEED_MANIFEST"
+          test -f "$feed/$name" && test -f "$manifest"
+          test "$(find "$feed" -mindepth 1 | wc -l | tr -d ' ')" = 2
+          test "$(jq -r .version "$manifest")" = "$CREW_ZGX_VERSION"
+          test "$(jq -r --arg f "$name" '.files[$f].sha256' "$manifest")" = "$(shasum -a 256 "$feed/$name" | cut -d' ' -f1)"
+          check="$RUNNER_TEMP/feed-check"
+          rm -rf "$check"
+          mkdir -p "$check"
+          tar -xzf "$feed/$name" -C "$check"
+          test "$(ls "$check")" = "$CREW_ZGX_APP.app"
+          copy="$check/$CREW_ZGX_APP.app"
+          requirement() {
+            printf 'identifier "%s" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "%s"' \
+              "$1" "$COMET_MACOS_SIGNING_TEAM_ID"
+          }
+          codesign --verify --deep --strict --test-requirement "=$(requirement "$CREW_ZGX_BUNDLE_ID")" "$copy"
+          codesign --verify --strict --test-requirement "=$(requirement "$CREW_ZGX_BUNDLE_ID.engine")" "$copy/Contents/MacOS/zeron-engine"
+          spctl --assess --type execute --ignore-cache --no-cache --verbose=2 "$copy"
+          xcrun stapler validate "$copy"
+          ls -la "$feed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-zgx-${{ steps.release.outputs.flavor }}-macos-arm64
+          path: target/package-crew-zgx/*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-zgx-${{ steps.release.outputs.flavor }}-feed
+          path: target/package-crew-zgx/feed/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove temporary signing credentials
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "${CODESIGN_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN"
+          fi
+          rm -f "$RUNNER_TEMP/crew-signing.p12"
+
+  publish:
+    # The release into its flavour's private feed: its Edge's own bucket,
+    # which that Edge serves to the signed in (docs/crew/zgx-thin-port.md,
+    # "Updates"). The canary's goes through comet-staging, production's
+    # through comet-production, whose reviewers approve this job before it
+    # runs. Either environment's Cloudflare token can write other buckets in
+    # Crew's account, so scripts/crew/publish-zgx-app.mjs names each feed's
+    # one bucket itself and publishes only a newer release: the app first,
+    # then the manifest that names it.
+    needs: macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ needs.macos.outputs.flavor == 'production' && 'comet-production' || 'comet-staging' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install the Edge's wrangler
+        run: npm ci --prefix edge
+      - name: Test the publisher
+        run: node --test scripts/crew/publish-zgx-app.test.mjs
+      - uses: actions/download-artifact@v4
+        with:
+          name: crew-zgx-${{ needs.macos.outputs.flavor }}-feed
+          path: ${{ runner.temp }}/feed
+      - name: Publish to its feed
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+          FLAVOR: ${{ needs.macos.outputs.flavor }}
+          VERSION: ${{ needs.macos.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test -n "$VERSION"
+          node scripts/crew/publish-zgx-app.mjs "$FLAVOR" "$RUNNER_TEMP/feed" "$VERSION" edge/node_modules/.bin/wrangler
+          echo "### Published Crew zgx ($FLAVOR) $VERSION to its feed" >> "$GITHUB_STEP_SUMMARY"

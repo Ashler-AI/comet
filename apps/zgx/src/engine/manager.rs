@@ -1,9 +1,22 @@
+//! **Crew** (docs/crew/zgx-thin-port.md): a development build's engine is
+//! this flavour's own (`zeron_cli::crew`: `~/.crew-zgx-dev`, port 27960), with
+//! a home of its own under its data dir unless `ZERON_ZGX_ENGINE_HOME` names
+//! one. Every build refuses any other Crew's or Zeron's engine and store
+//! (`zeron_cli::crew::refusal`), with no variable to allow it, and starts its
+//! engine without the coordinates or credentials it inherited
+//! (`zeron_launch::crew`). In Crew mode (src/crew.rs) the engine it starts
+//! gets no edge or WorkOS client either (it reads its own
+//! `crew-runtime.json`), and the sign-in callback's port 0.
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const PRODUCTION_DATA: &[&str] = &[".zeron", ".comet-native"];
 
-const PRODUCTION_PORTS: &[u16] = &[zeron_cli::DEFAULT_IPC_PORT, 27655];
+/// The ports the production engine serves: Zeron's, and the one Zeron v3's
+/// Windows install serves beside it. (Crew: not `zeron_cli::DEFAULT_IPC_PORT`,
+/// which is this flavour's own.)
+const PRODUCTION_PORTS: &[u16] = &[27654, 27655];
 
 fn production_dirs(var: &impl Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = PRODUCTION_DATA.iter().map(|dir| home.join(dir)).collect();
@@ -84,7 +97,7 @@ impl Config {
         if BETA {
             Self::zeron_app(var, home, exe, edge, client, callback_port)
         } else {
-            Self::staging(var, home, edge, client, callback_port)
+            Self::staging(var, home, exe, edge, client, callback_port)
         }
     }
 
@@ -111,6 +124,9 @@ impl Config {
         if same_dir(&data_dir, &home.join(STAGING_DATA)) {
             return Err(format!("~/{STAGING_DATA} is the staging engine's"));
         }
+        if let Some(why) = zeron_cli::crew::refusal(&data_dir, port) {
+            return Err(why);
+        }
         Ok(Self {
             port,
             data_dir,
@@ -127,6 +143,7 @@ impl Config {
     fn staging(
         var: impl Fn(&str) -> Option<String>,
         home: &Path,
+        exe: Option<&Path>,
         edge: &str,
         client: &str,
         callback_port: u16,
@@ -136,11 +153,15 @@ impl Config {
                 .trim()
                 .parse()
                 .map_err(|_| format!("ZERON_ZGX_ENGINE_PORT `{raw}` isn't a port"))?,
-            None => STAGING_PORT,
+            // Crew: this flavour's engine, not Zeron staging's.
+            None => zeron_cli::crew::DEFAULT_IPC_PORT,
         };
         let data_dir = var("ZERON_ZGX_ENGINE_DATA")
             .map(|dir| expand(&dir, home))
-            .unwrap_or_else(|| home.join(STAGING_DATA));
+            .unwrap_or_else(|| home.join(zeron_cli::crew::DATA_DIR_NAME));
+        if let Some(why) = zeron_cli::crew::refusal(&data_dir, port) {
+            return Err(why);
+        }
         if var("ZERON_ZGX_ENGINE_PRODUCTION").as_deref() != Some("1") {
             if PRODUCTION_PORTS.contains(&port) {
                 return Err(format!("port {port} is the production engine's (ZERON_ZGX_ENGINE_PRODUCTION=1 to use it anyway)"));
@@ -149,18 +170,28 @@ impl Config {
                 return Err(format!("{} is the production engine's (ZERON_ZGX_ENGINE_PRODUCTION=1 to use it anyway)", dir.display()));
             }
         }
-        let bin = var("ZERON_ZGX_ENGINE_BIN").map(|p| expand(&p, home)).or_else(|| {
-            find_checkout_engine_in(
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-                cfg!(debug_assertions),
-                std::env::consts::EXE_SUFFIX,
-            )
-        });
+        let bin = var("ZERON_ZGX_ENGINE_BIN")
+            .map(|p| expand(&p, home))
+            // Crew: an installed build's engine, packaged beside it
+            // (scripts/crew/package-zgx-app), before any checkout's.
+            .or_else(|| exe.and_then(zeron_launch::engine_executable))
+            .or_else(|| {
+                find_checkout_engine_in(
+                    &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                    cfg!(debug_assertions),
+                    std::env::consts::EXE_SUFFIX,
+                )
+            });
+        // Crew: the agents' logins, worktrees and caches are the engine's own
+        // unless a home is named, never this Mac's or another Crew's.
+        let engine_home = var("ZERON_ZGX_ENGINE_HOME")
+            .map(|dir| expand(&dir, home))
+            .unwrap_or_else(|| data_dir.join("home"));
         Ok(Self {
             port,
             data_dir,
             bin,
-            home: var("ZERON_ZGX_ENGINE_HOME").map(|dir| expand(&dir, home)),
+            home: Some(engine_home),
             spawn: var("ZERON_ZGX_ENGINE_SPAWN").as_deref() != Some("0"),
             edge: edge.into(),
             client: client.into(),
@@ -286,11 +317,23 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
     let started = config.data_dir.join(STARTED);
     let _ = std::fs::remove_file(&started);
     let mut command = std::process::Command::new(bin);
+    // Crew: nothing of another install's coordinates or credentials.
+    zeron_launch::crew::scrub_inherited(&mut command);
+    if crate::crew::MODE {
+        // Crew: the engine reads its Edge and sign-in from its own
+        // crew-runtime.json (src/crew.rs); this app names neither. Its
+        // inference is managed unless this app was launched with the
+        // development switch.
+        command.env_remove("ZERON_EDGE_URL").env_remove("ZERON_WORKOS_CLIENT_ID");
+        if let Some((name, mode)) = crate::crew::engine_inference_mode() {
+            command.env(name, mode);
+        }
+    } else {
+        command.env("ZERON_EDGE_URL", &config.edge).env("ZERON_WORKOS_CLIENT_ID", &config.client);
+    }
     command
         .env("ZERON_DATA_DIR", &config.data_dir)
         .env("ZERON_IPC_PORT", config.port.to_string())
-        .env("ZERON_EDGE_URL", &config.edge)
-        .env("ZERON_WORKOS_CLIENT_ID", &config.client)
         .env("ZERON_CALLBACK_PORT", config.callback_port.to_string())
         .env_remove("ZERON_APP")
         .env_remove("ZERON_ORIGIN")
@@ -389,17 +432,60 @@ mod tests {
         assert!(config_of(&[("ZERON_ZGX_ENGINE_DATA", "~/.zeron")], home, None, edge).is_err());
         assert!(config_of(&[("ZERON_ZGX_ENGINE_DATA", "~/.comet-native")], home, None, edge).is_err());
         assert!(config_of(&[("ZERON_ZGX_ENGINE_PORT", "27655")], home, None, edge).is_err());
-        let production = config_of(&[("ZERON_ZGX_ENGINE_PORT", "27655"), ("ZERON_ZGX_ENGINE_DATA", "~/.zeron"), ("ZERON_ZGX_ENGINE_PRODUCTION", "1")], home, None, edge).unwrap();
-        assert_eq!((production.port, production.data_dir.clone()), (27655, home.join(".zeron")));
+        // Crew: not even asked for by name.
+        assert!(config_of(&[("ZERON_ZGX_ENGINE_PORT", "27655"), ("ZERON_ZGX_ENGINE_DATA", "~/.zeron"), ("ZERON_ZGX_ENGINE_PRODUCTION", "1")], home, None, edge).is_err());
         if cfg!(windows) {
             let local = [("LOCALAPPDATA", r"C:\Users\someone\AppData\Local"), ("ZERON_ZGX_ENGINE_DATA", r"C:\Users\someone\AppData\Local\Zeron")];
             assert!(config_of(&local, home, None, edge).is_err());
             let profile = [("USERPROFILE", r"C:\Users\someone"), ("ZERON_ZGX_ENGINE_DATA", r"C:\Users\someone\AppData\Local\Zeron")];
             assert!(config_of(&profile, home, None, edge).is_err());
         }
-        let staging = config_of(&[], home, None, edge).unwrap();
-        assert_eq!((staging.port, staging.data_dir.clone()), (STAGING_PORT, home.join(STAGING_DATA)));
-        assert!(!staging.follows_bundle());
+        let own = config_of(&[], home, None, edge).unwrap();
+        let data = home.join(zeron_cli::crew::DATA_DIR_NAME);
+        assert_eq!((own.port, own.data_dir.clone()), (zeron_cli::crew::DEFAULT_IPC_PORT, data.clone()));
+        assert_eq!(own.home, Some(data.join("home")), "the engine's own home by default");
+        assert!(!own.follows_bundle());
+    }
+
+    /// Crew: no other Crew's engine or store, however it's named, and no
+    /// variable that allows one.
+    #[cfg(not(feature = "beta"))]
+    #[test]
+    fn a_development_build_refuses_every_other_crew() {
+        let home = Path::new("/Users/someone");
+        let edge = "https://staging.zeron.sh";
+        for data in ["~/.crew-staging", "~/.crew", "~/.crew-staging/profiles/x", "~/.zeron-staging", "/Users/someone/.crew-zgx-dev/../.crew-staging"] {
+            for production in [None, Some("1")] {
+                let mut vars = vec![("ZERON_ZGX_ENGINE_DATA", data)];
+                vars.extend(production.map(|one| ("ZERON_ZGX_ENGINE_PRODUCTION", one)));
+                assert!(config_of(&vars, home, None, edge).is_err(), "{data} {production:?}");
+            }
+        }
+        for port in ["27654", "27655", "27871"] {
+            assert!(config_of(&[("ZERON_ZGX_ENGINE_PORT", port)], home, None, edge).is_err(), "{port}");
+        }
+        // Somewhere of its own is fine, and its home can be named.
+        let elsewhere = config_of(&[("ZERON_ZGX_ENGINE_DATA", "/tmp/crew-zgx-test"), ("ZERON_ZGX_ENGINE_PORT", "27961"), ("ZERON_ZGX_ENGINE_HOME", "/tmp/crew-zgx-home")], home, None, edge).unwrap();
+        assert_eq!((elsewhere.port, elsewhere.home.clone()), (27961, Some(PathBuf::from("/tmp/crew-zgx-home"))));
+    }
+
+    /// Crew: an installed build (scripts/crew/package-zgx-app) starts the
+    /// engine packaged beside it, not a checkout's; a named one still wins.
+    #[cfg(all(target_os = "macos", not(feature = "beta")))]
+    #[test]
+    fn an_installed_crew_build_starts_its_own_engine() {
+        let bundle = tempfile::tempdir().unwrap();
+        let macos = bundle.path().join("Crew zgx Canary.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("zeron");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(macos.join("zeron-engine"), "").unwrap();
+        let home = Path::new("/Users/someone");
+        let edge = "https://staging.zeron.sh";
+        let installed = config_of(&[], home, Some(&exe), edge).unwrap();
+        assert_eq!(installed.bin, Some(macos.join("zeron-engine")));
+        let named = config_of(&[("ZERON_ZGX_ENGINE_BIN", "/opt/engine")], home, Some(&exe), edge).unwrap();
+        assert_eq!(named.bin, Some(PathBuf::from("/opt/engine")));
     }
 
     #[cfg(feature = "beta")]
@@ -414,7 +500,8 @@ mod tests {
         let home = Path::new("/Users/someone");
         let prod = crate::auth::production();
         let beta = config_of(&[], home, Some(&exe), &prod.edge).unwrap();
-        assert_eq!((beta.port, beta.data_dir.clone()), (27654, home.join(".zeron")));
+        // Crew: this flavour's port and data dir, not Zeron.app's.
+        assert_eq!((beta.port, beta.data_dir.clone()), (zeron_cli::crew::DEFAULT_IPC_PORT, home.join(zeron_cli::crew::DATA_DIR_NAME)));
         assert_eq!(beta.startable(), Some(macos.join("Zeron Engine").as_path()));
         assert_eq!((beta.edge.as_str(), beta.client.as_str(), beta.callback_port), (prod.edge.as_str(), prod.client.as_str(), 27641));
         assert!(beta.follows_bundle());
@@ -452,6 +539,52 @@ mod tests {
         assert!(!spawner.start_if_due(&config), "held: nothing started");
         lock.unlock().unwrap();
         assert!(spawner.start_if_due(&config), "let go: started at once");
+    }
+
+    /// Crew: the engine this app starts reads its Edge and sign-in from its
+    /// own runtime configuration. It's given its data dir, its port and the
+    /// sign-in callback's port 0, and no edge or WorkOS client, whatever the
+    /// config holds. (A stand-in that writes down what it was started with.)
+    #[cfg(all(unix, not(feature = "beta")))]
+    #[test]
+    fn a_crew_engine_is_started_with_no_edge_or_workos_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("engine");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$1\" = --build-id ] && exit 0\nenv > \"$ZERON_DATA_DIR/env.part\" && mv \"$ZERON_DATA_DIR/env.part\" \"$ZERON_DATA_DIR/env.txt\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let crew = crate::crew::endpoint_at(None);
+        let config = Config {
+            port: 27961,
+            data_dir: dir.path().join("data"),
+            bin: Some(bin),
+            home: Some(dir.path().join("home")),
+            spawn: true,
+            // (Upstream's, had they been passed on.)
+            edge: "https://edge.zeron.sh".into(),
+            client: "client_01KWD0EAKZKD50YCQJNYSRE4BY".into(),
+            callback_port: crew.port,
+            managed: false,
+        };
+        assert!(Spawner::new().start_if_due(&config), "started");
+        let written = config.data_dir.join("env.txt");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !written.is_file() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let env = std::fs::read_to_string(&written).expect("the stand-in wrote down its environment");
+        let var = |name: &str| env.lines().find_map(|line| line.strip_prefix(&format!("{name}=")).map(str::to_owned));
+        assert_eq!(var("ZERON_EDGE_URL"), None);
+        assert_eq!(var("ZERON_WORKOS_CLIENT_ID"), None);
+        assert_eq!(var("ZERON_CALLBACK_PORT").as_deref(), Some("0"));
+        assert_eq!(var("ZERON_IPC_PORT").as_deref(), Some("27961"));
+        assert_eq!(var("ZERON_DATA_DIR").map(PathBuf::from), Some(config.data_dir.clone()));
+        assert_eq!(var("HOME").map(PathBuf::from), Some(dir.path().join("home")));
+        assert!(env.lines().all(|line| !line.contains("zeron.sh")), "nothing of Zeron's servers:\n{env}");
     }
 
     #[test]
