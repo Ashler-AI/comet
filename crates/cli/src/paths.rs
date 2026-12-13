@@ -1,5 +1,3 @@
-//! Application storage paths. Provider credentials keep their own locations.
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -8,17 +6,12 @@ pub fn data_dir() -> PathBuf {
     crate::crew_args::data_dir().unwrap_or_else(|| resolve_data_dir(|name| std::env::var_os(name)))
 }
 
-/// [`data_dir`] from `env` (`ZERON_DATA_DIR`, `HOME`, and on Windows
-/// `LOCALAPPDATA`/`USERPROFILE`): for an app resolving it as Zeron does.
 pub fn resolve_data_dir(mut env: impl FnMut(&str) -> Option<OsString>) -> PathBuf {
     if let Some(dir) = env("ZERON_DATA_DIR") {
         return PathBuf::from(dir);
     }
     #[cfg(windows)]
     {
-        // Explorer does not set HOME. Do not let a shell-specific HOME select
-        // a different workspace from a desktop launch, or migrate credentials
-        // between Unix-style and native Windows directories implicitly.
         let local = env("LOCALAPPDATA")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)

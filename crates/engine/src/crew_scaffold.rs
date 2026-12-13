@@ -98,8 +98,10 @@ pub(crate) fn host_capabilities() -> Vec<String> {
     .to_vec()
 }
 
+#[cfg(test)]
+pub(crate) use zeron_proto::crew::AgentProvider;
 pub(crate) use zeron_proto::crew::{
-    AgentProvider, AgentRoute, CollaborationScope,
+    AgentRoute, CollaborationScope,
     ScaffoldControlGrant as ControlGrant, ScaffoldDatabaseEnvironment as DatabaseEnvironment,
     ScaffoldLifecycle as Lifecycle, UnknownFields,
 };

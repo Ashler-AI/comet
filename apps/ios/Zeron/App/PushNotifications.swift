@@ -1,11 +1,6 @@
 import UIKit
 import UserNotifications
 
-/// Session notifications, like the desktop's: a run finished, a session is
-/// waiting on you, a run failed. The edge decides and sends them (APNs); this
-/// asks for permission, hands the edge this phone's token and choices, stays
-/// quiet while the app is open (the desktop's "only in the background"), and
-/// opens the session a notification is about.
 @MainActor
 final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let shared = PushNotifications()
@@ -34,7 +29,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
     }
     /// Retain identity with cold-start taps; never reinterpret a tap after account switch.
     private var pendingTarget: Target?
-    /// Opens a chat once the shell is up (set by the scene).
     var openChat: ((String) -> Bool)?
 
     private let defaults: UserDefaults
@@ -47,10 +41,7 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         super.init()
     }
 
-    // MARK: Choices
 
-    /// The master switch (on unless turned off here; the system permission
-    /// is separate).
     var enabled: Bool {
         get { defaults.object(forKey: Self.enabledKey) as? Bool ?? true }
         set {
@@ -68,9 +59,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     private var prefs: PushPrefs { PushPrefs(done: isOn(.done), input: isOn(.input), failed: isOn(.failed)) }
 
-    // MARK: Lifecycle
-
-    /// At launch: route taps; once signed in, keep the edge's registration fresh.
     func install(app: AppModel) {
         currentClient = { [weak app] in app?.client }
         UNUserNotificationCenter.current().delegate = self
@@ -90,8 +78,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// The first time a session is started from this phone: the moment the
-    /// ask makes sense ("tell me when it's done").
     func askAfterFirstSession() {
         guard let client = currentClient(), !client.isDemo(), enabled, !defaults.bool(forKey: Self.askedKey) else { return }
         defaults.set(true, forKey: Self.askedKey)
@@ -102,7 +88,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Ask the system (once; later it's the Settings app's call).
     @discardableResult
     func requestPermission() async -> Bool {
         guard let client = currentClient() else { return false }
@@ -129,7 +114,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         status == .authorized || status == .provisional || status == .ephemeral
     }
 
-    /// Signing out: this phone stops getting the account's notifications.
     func signingOut(client: CoreClient?) {
         accountGeneration &+= 1
         token = nil
@@ -146,8 +130,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         UIApplication.shared.unregisterForRemoteNotifications()
     }
 
-    // MARK: Token
-
     func didRegister(deviceToken: Data) {
         token = deviceToken.map { String(format: "%02x", $0) }.joined()
         sync()
@@ -157,7 +139,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         NSLog("push registration failed: \(error)")
     }
 
-    /// Tell the edge what this phone wants now (or that it wants nothing).
     private func sync() {
         guard let client = currentClient(), !client.isDemo() else { return }
         let generation = accountGeneration
@@ -179,9 +160,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Which APNs this build's tokens belong to: development-signed builds
-    /// (Xcode) say so in their provisioning profile; App Store / TestFlight
-    /// builds carry none and are production.
     static let apnsEnvironment: String = {
         #if targetEnvironment(simulator)
         return "sandbox"
@@ -195,12 +173,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         #endif
     }()
 
-    // MARK: Delivery
-
-    // Completion-handler forms, on the main queue: the async variants
-    // complete off the main thread, which UIKit asserts on (crash on tap).
-
-    /// In the app: no banner (the list and the session already show it).
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -209,7 +181,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         completionHandler([])
     }
 
-    /// Tapped: open that session.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
@@ -245,7 +216,6 @@ final class PushNotifications: NSObject, UNUserNotificationCenterDelegate {
         if openChat?(target.chatId) != true { pendingTarget = target }
     }
 
-    /// The shell is up: open a chat tapped before it was.
     func shellReady() {
         guard let target = pendingTarget else { return }
         pendingTarget = nil

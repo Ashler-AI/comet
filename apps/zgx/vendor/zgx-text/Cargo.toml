@@ -1,4 +1,4 @@
-# Crew: zgx's zgx-text at 7a8d5a4298c6, every macOS glyph drawn by Core Text
+# Crew: zgx's zgx-text at 72036e0f9f52, every macOS glyph drawn by Core Text
 # (CREW.md). Its workspace's fields written out; zgx and its cosmic-text
 # from the same commit, as the rest of zgx.
 [package]
@@ -22,8 +22,8 @@ hyphens = ["zgx/hyphens", "dep:hypher"]
 [dependencies]
 hypher = { version = "0.1.8", optional = true }
 smallvec = "1.16"
-zgx = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", default-features = false }
-cosmic-text = { package = "zgx-cosmic-text", git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", features = ["shape-run-cache"] }
+zgx = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", default-features = false }
+cosmic-text = { package = "zgx-cosmic-text", git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", features = ["shape-run-cache"] }
 unicode-segmentation = "1.12"
 rustc-hash = "2.1"
 

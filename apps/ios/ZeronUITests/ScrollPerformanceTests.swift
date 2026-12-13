@@ -17,7 +17,6 @@ final class ScrollPerformanceTests: XCTestCase {
         return app
     }
 
-    /// Flinging through a 300-turn (≈3,300 row) transcript.
     func testFlingLongTranscript() {
         let app = launchLab()
         let list = app.scrollViews.firstMatch
@@ -32,7 +31,6 @@ final class ScrollPerformanceTests: XCTestCase {
         }
     }
 
-    /// Scrolling while a reply streams in (layout + paint under load).
     func testScrollWhileStreaming() {
         let app = launchLab(["-autostream"])
         let list = app.scrollViews.firstMatch
@@ -46,16 +44,10 @@ final class ScrollPerformanceTests: XCTestCase {
         }
     }
 
-    /// In-app frame pacing (works on simulators too): display-link flings
-    /// through ~3,300 rows, idle and while streaming. Asserts Apple's "good"
-    /// hitch ratio (< 5 ms of lateness per second of scrolling).
     func testHitchRatioInApp() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-lab", "-turns", "300", "-bench"]
         app.launch()
-        // Don't poll while it runs: every XCUITest query snapshots the app's
-        // accessibility tree on its main thread (30–50ms) and would itself
-        // cause the hitches being measured. Sleep through, read once.
         Thread.sleep(forTimeInterval: 32)
         let result = app.staticTexts["bench-result"]
         XCTAssertTrue(result.waitForExistence(timeout: 30))
@@ -75,7 +67,6 @@ final class ScrollPerformanceTests: XCTestCase {
         }
     }
 
-    /// Cold launch into a long transcript.
     func testLaunchIntoLongTranscript() {
         measure(metrics: [XCTApplicationLaunchMetric(waitUntilResponsive: true)]) {
             let app = XCUIApplication()

@@ -51,13 +51,13 @@ export function visibleRow(row: Row, a: SocketAuthority): boolean {
 // upstream's field-clear encoding; identity columns are checked separately.
 // v0.3.4 (crates/doc/src/registry.rs) adds a space's `icon`, a chat's
 // `childKind` and sleep (`sleepUntil`, `sleptAt`, `sleepWokeAt`), and a
-// session's `backgroundTasks` and `waiting`. Its user-level kinds
+// session's `backgroundTasks`, `waiting`, and `blockedOnWait`. Its user-level kinds
 // (`preferences`, `sidebarPins`, `repositoryLooks`) stay outside host scope.
 export const registryColumns: Record<string, Record<string, string>> = {
   devices: { id: "string", name: "string", platform: "string", devboxProvider: "devboxProvider", devboxId: "string", lastSeenAt: "number", createdAt: "number", version: "string", cursorSdkVersion: "string", cursorSdkEngineVersion: "string", capabilities: "strings" },
   spaces: { id: "string", deviceId: "string", path: "string", name: "string", gitDetected: "boolean", gitCheckedAt: "number", checkoutId: "string", repositoryId: "string", createdAt: "number", githubRepo: "string", icon: "object" },
   chats: { id: "string", deviceId: "string", title: "string", archived: "boolean", cwd: "string", branch: "string", checkoutId: "string", sourceContext: "object", config: "object", crew: "object", lastMessagePreview: "string", lastMessageAt: "number", createdAt: "number", harnessSessionId: "string", harnessSessionCwd: "string", harnessSessionHarness: "string", spaceId: "string", parentChatId: "string", childKind: "string", lastSeenAt: "number", roomGen: "number", sleepUntil: "number", sleptAt: "number", sleepWokeAt: "number" },
-  sessions: { chatId: "string", deviceId: "string", status: "status", lastCompletedTurn: "string", lastTurnOutcome: "object", terminalActivity: "object", startedAt: "number", updatedAt: "number", runningSubagents: "number", backgroundTasks: "objects", waiting: "object" },
+  sessions: { chatId: "string", deviceId: "string", status: "status", lastCompletedTurn: "string", lastTurnOutcome: "object", terminalActivity: "object", startedAt: "number", updatedAt: "number", runningSubagents: "number", backgroundTasks: "objects", waiting: "object", blockedOnWait: "boolean" },
 };
 function validValue(value: FieldValue, type?: string): boolean {
   if (!type) return false;

@@ -362,14 +362,18 @@ export class Viewport {
       // a redacted disconnected state. Reconnect requires fresh snapshots.
     } finally { this.emitting = false; }
   }
-  async approvedModel(model, harness) {
+  async approvedModel(model, harness, reasoning) {
     // Claude Code and Codex take the model with the run, on the engine's own route:
     // only one their agent offers. OMP's runs on the session's Scaffold route, which
     // the owner authorizes for it first (the Worker's model-route).
     if (harness !== 'omp') {
       requireValue(SANDBOX_HARNESSES.has(harness), 'Unsupported Crew agent', 409);
       const models = this.modelsHarness === harness && this.models.length ? this.models : await this.refreshModels();
-      requireValue(models.some(entry => entry?.id === model), 'Model unavailable for this session', 409);
+      const selected = models.find(entry => entry?.id === model);
+      requireValue(selected, 'Model unavailable for this session', 409);
+      if (reasoning === 'persistent') {
+        requireValue(selected.reasoningLevels?.includes(reasoning), 'Invalid reasoning');
+      }
       return;
     }
     const path = join(this.config.runtimeDir, 'omp-inference', 'profile.json');
@@ -424,9 +428,10 @@ export class Viewport {
       const model = input.model || state.model;
       requireValue(typeof model === 'string' && model.length < 256, 'Model required');
       const reasoning = Object.hasOwn(input, 'reasoning') ? input.reasoning : state.reasoning ?? null;
-      requireValue(reasoning === null || ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode', 'ultrathink'].includes(reasoning), 'Invalid reasoning');
       const harness = this.context.config.harness;
-      await this.approvedModel(model, harness);
+      requireValue(reasoning === null || (harness === 'codex' && reasoning === 'persistent')
+        || ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode', 'ultrathink'].includes(reasoning), 'Invalid reasoning');
+      await this.approvedModel(model, harness, reasoning);
       requireValue(generation === this.generation && this.ready(), 'Crew session state changed; retry', 503);
       const currentState = this.state().session;
       if (['working', 'awaitingInput'].includes(currentState.status)) {

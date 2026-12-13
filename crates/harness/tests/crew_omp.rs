@@ -63,6 +63,8 @@ impl Rig {
             extra_mcp: Vec::new(),
             code_mode: false,
             zeron_mcp_only: false,
+            system_instructions: None,
+            disable_native_subagents: false,
             env: BTreeMap::from([
                 ("OMP_ARGV_LOG".to_owned(), log("argv")),
                 ("OMP_ENV_LOG".to_owned(), log("env")),

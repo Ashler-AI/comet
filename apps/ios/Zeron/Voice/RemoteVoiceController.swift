@@ -1,14 +1,9 @@
 import AudioToolbox
 import UIKit
 
-/// The app-wide voice orchestrator call. Audio runs on this phone; Codex, its
-/// credentials and the orchestrator chat run on a registered execution host
-/// (any device advertising `voice-client-media-v1`). One call at a time, no
-/// automatic reconnect: a dropped call explains itself and waits for a tap.
 @MainActor
 final class RemoteVoiceController {
     static let capability = voiceHostCapability()
-    /// Development override: offer voice before any host advertises it.
     static var forced: Bool {
         ProcessInfo.processInfo.arguments.contains("-remote-voice") || ProcessInfo.processInfo.environment["ZERON_REMOTE_VOICE"] == "1"
     }
@@ -19,16 +14,13 @@ final class RemoteVoiceController {
     private var generation: UInt64 = 0
     private var observers: [UUID: () -> Void] = [:]
     private var proximity: NSObjectProtocol?
-    /// The call in the Dynamic Island and on the Lock Screen.
     private let liveActivity = VoiceActivityController()
 
     private(set) var state: VoiceCallState?
-    /// Why the last call ended on its own; cleared by the next start.
     private(set) var endReason: VoiceEndReason?
     private(set) var muted = false
     private(set) var hostName = ""
     private(set) var activeSince: Date?
-    /// Styles the last host offered.
     private(set) var styles: [String] = defaultVoiceStyles()
 
     var live: Bool {
@@ -46,16 +38,12 @@ final class RemoteVoiceController {
         liveActivity.attach(to: self)
     }
 
-    // MARK: Hosts and preferences
-
     static func compatible(_ device: DeviceView) -> Bool {
         device.isExecutionHost && device.capabilities.contains(capability)
     }
 
-    /// Registered hosts that can take a call right now.
     var hosts: [DeviceView] { app?.client?.devices().filter { $0.online && Self.compatible($0) } ?? [] }
 
-    /// Voice controls appear once any registered host can run them.
     var available: Bool {
         if app?.crewStorageKey != nil { return false }
         return Self.forced || (app?.client?.devices().contains(where: Self.compatible) ?? false)
@@ -73,7 +61,6 @@ final class RemoteVoiceController {
         set { UserDefaults.standard.set(newValue, forKey: preferenceKey + ".style"); changed() }
     }
 
-    /// The host a plain tap calls: the chosen one, or the only one online.
     var startHost: DeviceView? {
         let hosts = self.hosts
         if let id = selectedHost, let host = hosts.first(where: { $0.id == id }) { return host }
@@ -87,10 +74,6 @@ final class RemoteVoiceController {
     }
     private func changed() { for callback in observers.values { callback() } }
 
-    // MARK: Call
-
-    /// Calls `host` (remembered for next time) or the default host. False
-    /// when there is no host to call; the caller offers the picker.
     @discardableResult
     func start(host: DeviceView? = nil) -> Bool {
         guard app?.crewStorageKey == nil, !live, let client = app?.client, let device = host ?? startHost else { return false }
@@ -109,10 +92,8 @@ final class RemoteVoiceController {
         let call = client.startVoice(hostDeviceId: device.id, voice: selectedStyle, media: media, listener: listener)
         self.call = call
         media.call = call
-        // A call keeps the screen awake, like the phone app.
         UIApplication.shared.isIdleTimerDisabled = true
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        // The call sounds as it is placed, well before the microphone opens.
         CallSound.start.play()
         changed()
         return true
@@ -127,7 +108,6 @@ final class RemoteVoiceController {
         changed()
     }
 
-    /// The user hangs up. Local capture stops before any remote control.
     func stop() {
         guard live else { return }
         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
@@ -146,12 +126,9 @@ final class RemoteVoiceController {
         previewTimer?.invalidate()
         #endif
         generation &+= 1
-        // A hang-up or a connected call ending sounds; a failure to connect
-        // only explains itself.
         let sounds = call != nil && (activeSince != nil || reason == nil)
         media?.close()
         call?.stop()
-        // After close: the call's audio session no longer ducks it.
         if sounds { CallSound.end.play() }
         call = nil; media = nil; state = nil; activeSince = nil
         endReason = reason
@@ -159,7 +136,6 @@ final class RemoteVoiceController {
         UIApplication.shared.isIdleTimerDisabled = false
         if let reason {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
-            // The stage explains a failure itself; elsewhere a toast does.
             if let window = Self.keyWindow, !(Self.top(window.rootViewController) is VoiceStageViewController) {
                 endReason = nil
                 Toast.show(message(for: reason), action: reason == .microphoneDenied ? "Settings" : "Retry", in: window) { [weak self] in
@@ -202,8 +178,6 @@ final class RemoteVoiceController {
         finish(reason: reason)
     }
 
-    /// Held to the ear the screen goes dark and audio moves to the earpiece;
-    /// in hand it plays on the loudspeaker. No-op on devices without a sensor.
     private func setProximityMonitoring(_ on: Bool) {
         UIDevice.current.isProximityMonitoringEnabled = on
         if on, proximity == nil {
@@ -216,9 +190,6 @@ final class RemoteVoiceController {
         }
     }
 
-    // MARK: Presentation
-
-    /// `m:ss`, or `h:mm:ss` past the hour (desktop `format_elapsed`).
     var elapsedText: String? {
         guard let activeSince else { return nil }
         let seconds = max(0, Int(Date().timeIntervalSince(activeSince)))
@@ -226,7 +197,6 @@ final class RemoteVoiceController {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
-    /// One line for what the call is doing now.
     var statusText: String {
         guard let state else { return live ? "Calling \(hostName)…" : "Codex voice" }
         if state.phase == .connecting { return "Connecting to \(hostName)…" }
@@ -261,9 +231,6 @@ final class RemoteVoiceController {
     private var previewing = false
     private var previewTimer: Timer?
 
-    /// `-voice-preview`: a scripted call for screenshots and UI work — the
-    /// orb walks through listening, speaking and working with synthetic
-    /// levels. No audio, host or relay is involved.
     func preview() {
         previewing = true
         hostName = "Fedora"
@@ -281,7 +248,6 @@ final class RemoteVoiceController {
                 let turn = (step / 40) % script.count
                 let (orb, work, caption, speaker) = script[turn]
                 let wave = Float(abs(sin(Double(step) / 2.3)))
-                // Words stream in, about three per second, like a live partial.
                 let words = caption.split(separator: " ")
                 let streamed = words.prefix(1 + (step % 40) / 3).joined(separator: " ")
                 self.state = VoiceCallState(phase: .active, orb: orb, chatId: "voice-orchestrator-preview", work: work, muted: self.muted, speaking: orb == .speaking, caption: streamed, captionSpeaker: speaker, captionItem: "preview-\(turn)", microphone: orb == .listening ? wave : 0, speaker: orb == .speaking ? wave : 0, voices: [])
@@ -299,8 +265,6 @@ final class RemoteVoiceController {
     }
 }
 
-/// The call's two sounds, as system sounds: they play beside the call's own
-/// audio session and follow the ringer switch, like the phone's.
 @MainActor
 private enum CallSound: String {
     case start = "voice-start"

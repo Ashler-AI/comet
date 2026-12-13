@@ -14,6 +14,9 @@
   },
   "settings": {
     "general": {
+      "error_reporting": {
+        "description": "允许 Crew 及其引擎将脱敏后的崩溃和错误报告发送到配置的 Crew 服务器，即使未登录时也可以发送。"
+      },
       "language": {
         "chosen": "菜单栏将在下次打开 Crew 时更改。"
       },

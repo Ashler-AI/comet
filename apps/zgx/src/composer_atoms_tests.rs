@@ -1,16 +1,3 @@
-//! End-to-end verification and performance proof for:
-//! 1. Inline atomic chips in the composer (`ds/composer_atoms.luau` + `ds/composer.luau`):
-//!    - `@` / `/` / `$` mentions become inline atomic chips with icons and wash.
-//!    - Deleting an inline chip in composer text leaves the file attached in cargo.
-//!    - Removing an attachment from the cargo strip deletes all inline chips mentioning it.
-//!    - Dragging an inline chip inside the composer moves it cleanly to the dropped caret offset.
-//!    - Dragging an attachment chip from the cargo strip into the composer inserts an inline chip
-//!      without duplicating the attachment in cargo.
-//! 2. Lightbox anti-flicker regression coverage across morph open and morph→rest handoff.
-//! 3. Composer performance proof at short (20 lines) vs long (5,000 lines) drafts with and
-//!    without inline chips (typing both after and before chips), proving O(1) script calls
-//!    and no latency regression.
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -170,7 +157,6 @@ fn composer_inline_chips_backspace_keeps_attachment_and_removing_attachment_dele
     let initial_cargo = cargo_len(&app);
     assert!(initial_cargo >= 3, "attach_odd should attach multiple items");
 
-    // 1. Pick `@Screenshot`: inserted as an inline atomic chip with transcript-matching style + well.
     pick_mention(&mut app, "Screenshot");
     {
         let editor = app.ui.editor_within(field).expect("editor");
@@ -193,8 +179,6 @@ fn composer_inline_chips_backspace_keeps_attachment_and_removing_attachment_dele
         assert_eq!(icon.radius, 3.0);
     }
 
-    // 2. Delete the trailing space + atomic chip with Backspace:
-    //    chip disappears in 1 backspace while the attachment stays in cargo!
     send_key(&mut app, Key::Backspace);
     send_key(&mut app, Key::Backspace);
     {
@@ -210,8 +194,6 @@ fn composer_inline_chips_backspace_keeps_attachment_and_removing_attachment_dele
         );
     }
 
-    // 3. Insert TWO chips for Screenshot and ONE for notes, then remove Screenshot from cargo:
-    //    both Screenshot chips are deleted while the notes chip stays intact.
     pick_mention(&mut app, "Screenshot");
     app.type_text(FIELD, "compare ");
     pick_mention(&mut app, "notes");
@@ -271,7 +253,6 @@ fn composer_inline_chips_drag_from_cargo_and_reorder_inside_composer() {
     app.type_text(FIELD, "hello world ");
     app.frames(10);
 
-    // 1. Drag the Screenshot thumbnail chip from the cargo strip into the end of the composer.
     let shot_label = "Screenshot 1.10.14 PM.png";
     let shot_node = app
         .find(&format!("role:button \"{shot_label}\""))
@@ -310,7 +291,6 @@ fn composer_inline_chips_drag_from_cargo_and_reorder_inside_composer() {
         atoms[0].id
     };
 
-    // 2. Drag the inline chip inside the composer to the start (before "hello world").
     let chip_rect = find_atom_rect(&mut app, field, atom_id)
         .expect("rendered inline chip should have hit-testable rect");
     let chip_center = (
@@ -337,7 +317,6 @@ fn composer_inline_chips_drag_from_cargo_and_reorder_inside_composer() {
         );
     }
 
-    // 3. Send and verify the canonical link is emitted at the moved position (before "hello world").
     send_key(&mut app, Key::Enter);
     app.frames(20);
     let calls = match read_state(&app, "calls") {
@@ -360,7 +339,6 @@ fn composer_inline_chip_icon_well_and_drag_preview_position() {
     pick_mention(&mut app, "Screenshot");
     app.frames(10);
 
-    // 1. Verify the rendered inline chip has a 17×17 icon well with equal ~2pt spacing.
     app.ui.prepare_frame();
     let (chip_rect, well_rect) = {
         let editor = app.ui.editor_within(field).expect("editor");
@@ -407,8 +385,6 @@ fn composer_inline_chip_icon_well_and_drag_preview_position() {
         "icon well should sit vertically centered with ~2pt top/bottom gap, got top={top_gap:.2}, bottom={bottom_gap:.2}"
     );
 
-    // 2. Start dragging the inline chip and verify the drag preview tracks centered on the pointer
-    //    (anchor {0.5, 0.5}, offset {0, -4}) instead of hanging off the bottom-right corner.
     let start = (
         chip_rect.x + chip_rect.width * 0.5,
         chip_rect.y + chip_rect.height * 0.5,
@@ -439,7 +415,6 @@ fn composer_inline_chip_icon_well_and_drag_preview_position() {
             if let NodeKind::Text { text, .. } = scene.kind(id) {
                 if text.as_ref() == "Screenshot 1.10.14 PM.png" {
                     let b = scene.transformed_bounds(id);
-                    // Exclude the inline textarea text; find the floating preview near `mid`.
                     if (b.x - mid.0).abs() < 200.0 && (b.y - mid.1).abs() < 60.0 {
                         if let Some(parent) = scene.parent(id) {
                             found = Some(scene.transformed_bounds(parent));
@@ -500,7 +475,6 @@ fn lightbox_morph_to_rest_handoff_never_blanks_a_frame() {
     run_cmd(&app, "test.lightbox_snapshots");
     app.frames(6);
 
-    // Click the first thumbnail to trigger a morph-in open.
     app.click("\"Open shell.png\"");
 
     let count_visible_lightbox_images = |app: &mut TestApp| -> (usize, usize) {
@@ -530,7 +504,6 @@ fn lightbox_morph_to_rest_handoff_never_blanks_a_frame() {
 
     let mut saw_prewarm = false;
     let mut blank_frames = 0usize;
-    // Step through the entire morph (280ms ~ 17 frames) plus the 180ms handoff grace (~45 frames).
     for frame in 0..45 {
         app.frames(1);
         let (visible, prewarm) = count_visible_lightbox_images(&mut app);
@@ -578,11 +551,6 @@ fn lightbox_luau_suite_passes() {
     }
 }
 
-/// Proves zero performance degradation in the composer at any text length,
-/// comparing 20-line vs 5,000-line drafts across:
-///   (a) Plain text (no inline chips)
-///   (b) With inline chips, typing AFTER the chips
-///   (c) With inline chips, typing BEFORE the chips (shifting atom offsets every keystroke)
 #[test]
 fn typing_with_inline_chips_in_a_long_draft_costs_what_a_short_one_does() {
     #[derive(Clone, Copy)]
@@ -608,7 +576,6 @@ fn typing_with_inline_chips_in_a_long_draft_costs_what_a_short_one_does() {
                 app.frames(25);
             }
             Mode::AfterChips => {
-                // Insert 5 inline chips at the top, then append `lines` lines and type at the end.
                 for _ in 0..3 {
                     pick_mention(&mut app, "Screenshot");
                 }
@@ -624,8 +591,6 @@ fn typing_with_inline_chips_in_a_long_draft_costs_what_a_short_one_does() {
                 assert_eq!(editor.atoms().len(), 5, "all 5 inline chips must remain intact");
             }
             Mode::BeforeChips => {
-                // Build `lines` lines followed by 5 inline chips at the end, then move caret to
-                // byte 0 and type BEFORE all 5 chips so every keystroke shifts atom offsets.
                 app.fill(FIELD, &body);
                 app.frames(15);
                 app.click(FIELD);
@@ -740,11 +705,9 @@ fn zeron_v2_composer_has_mention_tabs_and_inline_chips() {
     app.frames(25);
     assert!(app.error().is_none(), "zeron-v2 chat_fixture errored: {:?}", app.error());
 
-    // Attach an image so Attachments section has an item alongside Files / Chats.
     run_cmd(&app, "attach_odd");
     app.frames(15);
 
-    // 1. Typing `@` opens the launcher WITH section tabs (Files / Attachments).
     app.type_text(FIELD, "@");
     app.frames(15);
     app.ui.prepare_frame();
@@ -764,7 +727,6 @@ fn zeron_v2_composer_has_mention_tabs_and_inline_chips() {
         "zeron-v2 @ launcher must show section tabs (All / Files / Attachments), saw texts={texts:?}"
     );
 
-    // 2. Filter to the attached screenshot and press Enter: creates an inline chip atom.
     app.ui.dispatch(InputEvent::Text("Screenshot".into()));
     app.settle();
     app.frames(12);
@@ -780,7 +742,6 @@ fn zeron_v2_composer_has_mention_tabs_and_inline_chips() {
         assert_eq!(&text[atoms[0].range.clone()], "Screenshot 1.10.14 PM.png");
     }
 
-    // 3. Send and verify canonical attachment link serialization.
     send_key(&mut app, Key::Enter);
     app.frames(20);
     let calls = match read_state(&app, "calls") {
@@ -792,7 +753,6 @@ fn zeron_v2_composer_has_mention_tabs_and_inline_chips() {
         "zeron-v2 send must serialize inline attachment chip, got calls={calls:?}"
     );
 
-    // 4. Drag/drop a file onto zeron-v2's composer: attaches to cargo AND inserts inline chip.
     let composer = app.bounds("#chat-composer");
     app.ui.dispatch(InputEvent::FilesDrop {
         x: composer.x + composer.width * 0.5,
@@ -854,7 +814,6 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         );
     }
 
-    // 2. Drop an OS file directly onto the composer pill: attaches 1 more item and inserts 1 more chip (no double-drop!).
     let composer = app.bounds("#chat-composer");
     let cx = composer.x + composer.width * 0.5;
     let cy = composer.y + composer.height * 0.5;
@@ -899,7 +858,6 @@ fn dragging_files_to_attach_inserts_inline_chips() {
         assert_eq!(&text[atoms[1].range.clone()], "notes.md");
     }
 
-    // 4. Drag a project file from the Files pane onto the transcript: attaches and inserts chip.
     let from_node = app.bounds("#fixture-drag-files");
     let from = (from_node.x + from_node.width * 0.5, from_node.y + from_node.height * 0.5);
     let tx_now = app.bounds("#transcript");
@@ -1190,7 +1148,6 @@ fn side_chat_attach_and_drop_insert_inline_chips() {
         assert_eq!(report.failed(), 0, "{report:?}");
     }
 
-    // Also verify the dropped file in a side chat becomes an inline atomic chip in the side chat's editor.
     let mut app = mount_fixture("lanes_fixture.luau");
     app.click(r#"#session-lanes >> role:button "Open side chat Looking at the tests""#);
     app.frames(30);

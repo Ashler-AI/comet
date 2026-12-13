@@ -1,21 +1,3 @@
-//! Managed MCP servers, for Settings → MCP: the engine's presets, configured
-//! servers, Vault vs local storage status, and interactive OAuth flows.
-//!
-//! What scripts see:
-//!   `mcp.servers`  { loaded, storage = "vault" | "local", vaultAvailable,
-//!                    presets = { Preset }, servers = { Server } }
-//!   `mcp.auth`     { [serverId] = { phase = "authorizing" | "error" | "done",
-//!                                   flowId?, error? } }
-//!
-//! Actions (async):
-//!   `mcp.refresh`          RefreshMcpServers
-//!   `mcp.upsert`           UpsertMcpServer
-//!   `mcp.set_enabled`      SetMcpServerEnabled
-//!   `mcp.delete`           DeleteMcpServer
-//!   `mcp.disconnect_auth`  DisconnectMcpAuth
-//!   `mcp.cancel_auth`      CancelMcpAuth
-//!   `mcp.start_auth`       StartMcpAuth + open browser + poll PollMcpAuth
-
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -238,8 +220,6 @@ impl Mcp {
                         if !mcp.is_current_generation(&id, generation) {
                             return;
                         }
-                        // Keep polling across transient reconnects until timeout;
-                        // surface explicit engine errors.
                         if error == "closed" || error == "offline" {
                             continue;
                         }
@@ -260,9 +240,6 @@ impl Mcp {
     }
 }
 
-/// Validates an MCP OAuth URL before opening it in the system browser:
-/// allows `https://` and loopback `http://127.0.0.1` / `http://localhost`
-/// (with optional port/path), rejecting control characters and other schemes.
 fn openable_auth_url(url: &str) -> bool {
     if url.is_empty() || url.chars().any(char::is_control) {
         return false;
@@ -281,9 +258,6 @@ fn openable_auth_url(url: &str) -> bool {
     false
 }
 
-/// Normalizes empty Luau tables (`{}`) that serialize ambiguously between
-/// JSON arrays and objects so `UpsertMcpServerRequest` always deserializes
-/// cleanly.
 fn normalize_upsert_body(mut body: Json) -> Json {
     if let Json::Object(ref mut map) = body {
         for key in ["args", "oauthScopes"] {
@@ -349,14 +323,14 @@ pub fn install(host: &ScriptHost) {
     host.async_action("mcp.upsert", move |args| {
         let m = m.clone();
         let params = normalize_upsert_body(value_json(&args));
-        async move {
-            crate::plugins::preview::refuse("mcp.upsert")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.upsert"); async move {
+            allowed?;
             let reply = engine::get().call("UpsertMcpServer", params).await?;
             if reply.is_object() {
                 m.take_snapshot(reply.clone());
             }
             Ok(json_value(&reply))
-        }
+        } }
     });
 
     let m = mcp.clone();
@@ -364,8 +338,8 @@ pub fn install(host: &ScriptHost) {
         let m = m.clone();
         let id = args.field("id").map(text).unwrap_or_default();
         let enabled = matches!(args.field("enabled"), Some(Value::Bool(true)));
-        async move {
-            crate::plugins::preview::refuse("mcp.set_enabled")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.set_enabled"); async move {
+            allowed?;
             let reply = engine::get()
                 .call(
                     "SetMcpServerEnabled",
@@ -376,7 +350,7 @@ pub fn install(host: &ScriptHost) {
                 m.take_snapshot(reply.clone());
             }
             Ok(json_value(&reply))
-        }
+        } }
     });
 
     let m = mcp.clone();
@@ -386,8 +360,8 @@ pub fn install(host: &ScriptHost) {
             Some(v) => text(&v),
             None => text(&args),
         };
-        async move {
-            crate::plugins::preview::refuse("mcp.delete")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.delete"); async move {
+            allowed?;
             let reply = engine::get()
                 .call("DeleteMcpServer", json!({ "id": id }))
                 .await?;
@@ -396,29 +370,26 @@ pub fn install(host: &ScriptHost) {
                 m.take_snapshot(reply.clone());
             }
             Ok(json_value(&reply))
-        }
+        } }
     });
 
-    // The person's answer to what an agent asked (only this app can give
-    // it: the engine refuses it from an agent's token or another device).
     let m = mcp.clone();
     host.async_action("mcp.resolve_request", move |args| {
         let m = m.clone();
         let id = args.field("id").map(|v| text(&v)).unwrap_or_default();
         let approve = matches!(args.field("approve"), Some(Value::Bool(true)));
-        async move {
-            crate::plugins::preview::refuse("mcp.resolve_request")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.resolve_request"); async move {
+            allowed?;
             let reply = engine::get()
                 .call("ResolveMcpRequest", json!({ "id": id, "approve": approve }))
                 .await?;
-            // (The list as it now stands, the server it made with it.)
             if let Ok(snapshot) = engine::get().call("ListMcpServers", json!({})).await
                 && snapshot.is_object()
             {
                 m.take_snapshot(snapshot);
             }
             Ok(json_value(&reply))
-        }
+        } }
     });
 
     let m = mcp.clone();
@@ -428,8 +399,8 @@ pub fn install(host: &ScriptHost) {
             Some(v) => text(&v),
             None => text(&args),
         };
-        async move {
-            crate::plugins::preview::refuse("mcp.disconnect_auth")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.disconnect_auth"); async move {
+            allowed?;
             let reply = engine::get()
                 .call("DisconnectMcpAuth", json!({ "id": id }))
                 .await?;
@@ -438,7 +409,7 @@ pub fn install(host: &ScriptHost) {
                 m.take_snapshot(reply.clone());
             }
             Ok(json_value(&reply))
-        }
+        } }
     });
 
     let m = mcp.clone();
@@ -450,8 +421,8 @@ pub fn install(host: &ScriptHost) {
             .or_else(|| args.field("flow_id"))
             .map(text)
             .filter(|s| !s.is_empty());
-        async move {
-            crate::plugins::preview::refuse("mcp.cancel_auth")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.cancel_auth"); async move {
+            allowed?;
             let stored_flow = if !id.is_empty() {
                 m.clear_auth(&id)
             } else {
@@ -464,7 +435,7 @@ pub fn install(host: &ScriptHost) {
                     .await;
             }
             Ok(Value::Nil)
-        }
+        } }
     });
 
     let m = mcp;
@@ -486,8 +457,8 @@ pub fn install(host: &ScriptHost) {
             .filter(|s| !s.is_empty());
         let scopes = string_list_field(&args, "scopes");
 
-        async move {
-            crate::plugins::preview::refuse("mcp.start_auth")?;
+        { let allowed = crate::plugins::preview::refuse("mcp.start_auth"); async move {
+            allowed?;
             let mut params = serde_json::Map::new();
             params.insert("id".to_string(), json!(id));
             if let Some(cid) = client_id {
@@ -594,7 +565,7 @@ pub fn install(host: &ScriptHost) {
             );
             m.spawn_poll(id, flow_id, generation);
             Ok(json_value(&reply))
-        }
+        } }
     });
 }
 
@@ -778,7 +749,6 @@ mod tests {
 
         let texts = app.texts();
         assert!(texts.iter().any(|t| t == "Your servers"), "missing servers section: {texts:?}");
-        // What an agent asked for, waiting for the person.
         assert!(texts.iter().any(|t| t == "Waiting for you"), "missing requests: {texts:?}");
         assert!(texts.iter().any(|t| t == "Add Context7"), "missing request: {texts:?}");
         assert!(
@@ -787,23 +757,18 @@ mod tests {
         );
         assert!(texts.iter().any(|t| t == "Allow") && texts.iter().any(|t| t == "Decline"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "Linear"), "missing configured server Linear: {texts:?}");
-        // Two accounts of Linear, each with its name beside the service's.
         assert!(texts.iter().any(|t| t == "Work"), "missing account Work: {texts:?}");
         assert!(texts.iter().any(|t| t == "Personal"), "missing account Personal: {texts:?}");
         assert!(texts.iter().any(|t| t == "Local Files"), "missing stdio server: {texts:?}");
         assert!(texts.iter().any(|t| t == "Context7"), "missing preset Context7: {texts:?}");
-        // No storage banner: the page's line under its title says it.
         assert!(!texts.iter().any(|t| t == "Zeron Vault"), "storage banner is back: {texts:?}");
-        // Linear is added (one card, two accounts), so it's not offered again.
         assert_eq!(texts.iter().filter(|t| *t == "Linear").count(), 1, "{texts:?}");
         assert!(texts.iter().any(|t| t == "mcp.linear.app · 2 accounts"), "{texts:?}");
 
-        // Each account its own row in Linear's card, with what agents call it.
         assert!(texts.iter().any(|t| t == "linear_work"), "missing agent name: {texts:?}");
         assert!(texts.iter().any(|t| t == "linear_personal"), "missing agent name: {texts:?}");
         assert!(texts.iter().any(|t| t == "Add account"), "missing Add account: {texts:?}");
 
-        // An account's ⋯: renaming it, in a dialog of its own.
         app.click("#settings-page >> role:button \"Linear · Work actions\"");
         app.frames(20);
         assert_eq!(app.error(), None);
@@ -819,7 +784,6 @@ mod tests {
         app.keys("Escape");
         app.frames(20);
 
-        // Add account: a name (optional), then the browser.
         app.click("#settings-page >> role:button \"Add account\"");
         app.frames(20);
         assert_eq!(app.error(), None);
@@ -832,7 +796,6 @@ mod tests {
         app.keys("Escape");
         app.frames(20);
 
-        // A server with no client registration: Connect asks for its app.
         app.click("#settings-page >> role:button \"Connect\"[1]");
         app.frames(20);
         assert_eq!(app.error(), None);

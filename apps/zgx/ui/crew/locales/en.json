@@ -19,6 +19,9 @@
   },
   "settings": {
     "general": {
+      "error_reporting": {
+        "description": "Allow Crew and its engine to send scrubbed crash and error reports to the configured Crew server, even when signed out."
+      },
       "language": {
         "chosen": "The menu bar changes the next time Crew opens."
       },

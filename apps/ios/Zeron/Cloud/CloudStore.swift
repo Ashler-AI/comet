@@ -1,23 +1,16 @@
 import AuthenticationServices
 import UIKit
 
-/// Cloud for this account: status and credits, GitHub, the agents' logins,
-/// billing. Every screen reads it and observes it; reads are cached so a
-/// screen paints at once and revalidates. Main-thread only.
 @MainActor
 final class CloudStore {
     /// Crew keeps the shared upstream ABI for compatibility, but does not
     /// offer Zeron Cloud, WorkOS provider storage, or billing.
     private static let enabled = false
-    /// The agents Cloud runs, with the vault providers behind them.
     struct Agent: Equatable {
         let harness: String
         let name: String
-        /// Subscription sign-in provider (`claude` · `codex`).
         let login: String
-        /// API key provider (`anthropic-key` · `openai-key`).
         let key: String
-        /// What signing in is called ("Sign in with Claude").
         let signInTitle: String
         let keyName: String
     }
@@ -31,14 +24,10 @@ final class CloudStore {
     private(set) var vault: VaultInfo?
     private(set) var repos: [GithubRepoInfo]?
     private(set) var accounts: [String: [CloudAccountInfo]] = [:]
-    /// Each Cloud login's plan usage, by `provider:slot` (read by the vault),
-    /// and why it couldn't be read.
     private(set) var usage: [String: CloudUsageInfo] = [:]
     private(set) var usageErrors: [String: String] = [:]
     private(set) var billing: BillingInfo?
-    /// Why the last billing read failed (shown with Retry until one succeeds).
     private(set) var billingError: String?
-    /// The account's session machines (read when a Cloud chat needs them).
     private(set) var sessions: [CloudSessionInfo] = []
     private(set) var loading = false
     private(set) var error: String?
@@ -53,19 +42,15 @@ final class CloudStore {
 
     private var client: CoreClient? { app?.client }
 
-    // MARK: Reading
 
     var available: Bool { Self.enabled && (info?.available ?? false) }
     var credits: Double? { billing.map(\.creditsTotal) ?? info?.credits }
 
-    /// Cloud can't start or wake a machine (the desktop's rule).
     var outOfCredits: Bool { (info?.credits ?? billing?.creditsTotal).map { $0 <= 0 } ?? false }
 
-    /// What's wrong with Cloud as a whole, for the top of its page.
     struct Problem {
         let title: String
         let detail: String
-        /// Credits fix it: the row leads to Billing.
         let billing: Bool
     }
 
@@ -80,7 +65,6 @@ final class CloudStore {
         return nil
     }
 
-    /// Why a Cloud chat's machine isn't running, when the edge said.
     func sessionError(chat chatId: String, device: String?) -> String? {
         let session = sessions.first { $0.chatId == chatId } ?? sessions.first { $0.deviceId == device }
         guard let session, session.state == "error" else { return nil }
@@ -89,7 +73,6 @@ final class CloudStore {
 
     private var sessionsRead: Date?
 
-    /// Re-read the session machines (at most every few seconds).
     func refreshSessions() {
         guard Self.enabled else { return }
         guard let client, available || info == nil else { return }
@@ -113,7 +96,6 @@ final class CloudStore {
         vault?.connections.contains { $0.provider == "github" && !$0.needsReconnect } ?? false
     }
 
-    /// The active login (or key) Cloud uses for `agent`, by its friendliest name.
     func activeAccount(_ agent: Agent) -> CloudAccountInfo? {
         accounts[agent.login]?.first(where: \.active) ?? accounts[agent.key]?.first(where: \.active)
     }
@@ -123,13 +105,10 @@ final class CloudStore {
             || vault?.connections.contains { ($0.provider == agent.login || $0.provider == agent.key) && $0.accounts > 0 } == true
     }
 
-    /// Cloud reaches `repo` (`owner/name`): its sessions can run there.
     func reaches(_ repo: String?) -> Bool {
         guard available, let repo, let repos else { return false }
         return repos.contains { $0.fullName.caseInsensitiveCompare(repo) == .orderedSame }
     }
-
-    // MARK: Observation
 
     @discardableResult
     func observe(_ handler: @escaping () -> Void) -> AnyObject {
@@ -148,19 +127,12 @@ final class CloudStore {
         observers.values.forEach { $0() }
     }
 
-    // MARK: Loading
-
-    /// Re-read everything (status first: the rest needs Cloud set up).
     func refresh() {
         guard Self.enabled else { return }
         guard let client, refreshTask == nil else { return }
         loading = true
-        // The task is recorded before anyone hears of the change: an observer
-        // that re-renders and asks again must find this read in flight.
         refreshTask = Task { [weak self] in
             defer {
-                // Signed out (or into another account) meanwhile: reset()
-                // already cleared this; never clobber the new account's.
                 if self?.client === client {
                     self?.refreshTask = nil
                     self?.loading = false
@@ -169,7 +141,6 @@ final class CloudStore {
             }
             do {
                 var info = try await client.cloudStatus()
-                // Cloud is part of every signed-in account: set it up.
                 if info.available, info.state == "off" {
                     info = (try? await client.cloudEnable()) ?? info
                 }
@@ -197,8 +168,6 @@ final class CloudStore {
             } catch {
                 guard let self, self.client === client else { return }
                 self.error = Self.message(error)
-                // Until a read answers, Cloud reads as not offered: ask again
-                // (30 s, doubling to 5 min) rather than hide it for good.
                 let delay = self.retryDelay
                 self.retryDelay = min(delay * 2, 300)
                 Task { [weak self] in
@@ -213,7 +182,6 @@ final class CloudStore {
         changed()
     }
 
-    /// How long until a failed status read is tried again.
     private var retryDelay: Double = 30
 
     func refreshAccounts() {
@@ -235,7 +203,6 @@ final class CloudStore {
         }
     }
 
-    /// Re-read every Cloud login's plan usage (keys have none).
     func refreshUsage() {
         guard Self.enabled else { return }
         guard let client else { return }
@@ -301,7 +268,6 @@ final class CloudStore {
         changed()
     }
 
-    /// Forget everything (sign-out).
     func reset() {
         refreshTask?.cancel()
         refreshTask = nil
@@ -319,8 +285,6 @@ final class CloudStore {
         error = nil
         changed()
     }
-
-    // MARK: Accounts
 
     func activate(_ account: CloudAccountInfo, provider: String) async throws {
         guard let client else { return }
@@ -340,8 +304,6 @@ final class CloudStore {
         try await client.vaultPutApiKey(provider: agent.key, key: key)
         refreshAccounts()
     }
-
-    // MARK: Projects and sessions
 
     @discardableResult
     func createProject(repo: String) async throws -> String {
@@ -363,9 +325,6 @@ final class CloudStore {
     }
 }
 
-/// Signs in to Claude or ChatGPT for Cloud: the provider's own page in the
-/// system auth sheet, which closes by itself once the provider answers; the
-/// login then lands in Cloud's vault (no token stays on the phone).
 @MainActor
 final class ProviderSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
@@ -383,8 +342,6 @@ final class ProviderSignIn: NSObject, ASWebAuthenticationPresentationContextProv
                 cont.resume(returning: wasCancelled)
             }
             s.presentationContextProvider = self
-            // The browser's own cookies: already signed in to claude.ai or
-            // chatgpt.com there means one tap.
             s.prefersEphemeralWebBrowserSession = false
             session = s
             if !s.start() { cont.resume(returning: true) }

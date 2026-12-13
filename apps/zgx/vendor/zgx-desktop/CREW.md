@@ -1,7 +1,7 @@
 # zgx-desktop, Crew's copy
 
 zgx's `crates/zgx-desktop` at the commit `apps/zgx/Cargo.toml` pins
-(`7a8d5a4298c6`), patched in through that manifest's
+(`72036e0f9f52`), patched in through that manifest's
 `[patch."https://github.com/zeronsh/zgx"]`. Its `Cargo.toml` writes out the
 fields it took from zgx's workspace and takes sibling `zgx*` crates from the
 same commit by git, as the rest of zgx comes (examples and integration tests
