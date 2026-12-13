@@ -472,6 +472,31 @@ On 2026-12-11 the owner approved production for #295, after a canary check
     (#205, at 04:19Z) to no chat, since Cloud chats weren't candidates yet. A decided message isn't
     scored again, so the first hand-off waits for the next message about one of them.
 
+### Release of 2026-12-13 with Codex Persistent
+
+All five tags name `7e5970354` (#299). Both desktop feeds replaced `0.3.20-zgx.20261211.1`
+with `0.3.31-zgx.20261213.1`. The desktop offers Persistent for Codex models that advertise
+it, including GPT-6.3-Astra. Crew uses the desktop engine's catalog for Cloud chats.
+Running a Persistent turn in a sandbox also requires an updated host.
+
+| Tag | Run | Result (UTC) |
+| --- | --- | --- |
+| `crew-zgx-edge-staging-20261213-1` | [49132988374](https://github.com/Ashler-AI/comet/actions/runs/49132988374) | Worker `70c5c4ee-9a6a-4dd6-beb0-a36bacdd7fb8` at 16:17 |
+| `crew-zgx-edge-production-20261213-1` | [49133155021](https://github.com/Ashler-AI/comet/actions/runs/49133155021) | Worker `a3f67983-d1de-42be-9155-35e9fc4a3e01` at 16:20 |
+| `crew-zgx-linux-0.3.31-zgx.1` | [49132988561](https://github.com/Ashler-AI/comet/actions/runs/49132988561) | Archive verified. This release did not roll out to the live Scaffold pools. |
+| `crew-zgx-canary-20261213-1` | [49132988225](https://github.com/Ashler-AI/comet/actions/runs/49132988225) | Canary feed published at 17:04 |
+| `crew-zgx-production-20261213-1` | [49133155138](https://github.com/Ashler-AI/comet/actions/runs/49133155138) | Production feed published at 17:11 |
+
+Both Edge health checks reported the expected Scaffold environment. Anonymous requests to
+the manifests returned 401. Each publisher read back its new manifest. The downloaded apps
+matched the release commit and passed signature, Gatekeeper and stapled ticket checks.
+
+| Archive | SHA-256 |
+| --- | --- |
+| Canary app | `8ed70d09c2efe2bb46089c6c23421b28ef5611c2e3c5546b69e6663d60b38cfb` |
+| Production app | `42e4344d3e7789372b369e37fe8ab343e52416c240935fcddfd77c111150cb08` |
+| Linux `0.3.31-zgx.1` | `775e001e05e2c738df501ffc4e604e4ed6f3f6f809372d6c562096cec9b99f48` |
+
 ## Retiring Crew 0.2
 
 *Added 2026-12-04, at the owner's request to get rid of the code that isn't zgx; completed

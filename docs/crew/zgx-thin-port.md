@@ -19,6 +19,14 @@ The first builds from `main` (`728aec7e2`):
 
 ## Pins
 
+**Current upstream as of 2026-12-13.** [Zeron 0.3.31 plus the Cloud catalog update](https://github.com/zeronsh/comet/commit/6defff6f8d1531c02130a7fa77a620ea5d95c9ff)
+at `6defff6f8` adds 147 commits since `fbb4083a4`. Crew #299 rebased the active customizations
+through `536618f1d` onto that pin. The squash on `main` (`7e5970354`) has the same tree as the
+rebased commit `2add92570`. For the next port, compare Crew against `6defff6f8` directly.
+The squash leaves Git's merge base at the earlier import.
+
+### Earlier pins
+
 - Upstream: `zeronsh/zeron` `fbb4083a4` (main, 2026-11-24, after 0.3.20), merged in as
   `e2f795b28` and `b1ebb2133` on 2026-11-25 ("Merged upstream 0.3.20", below). It was
   `e393c4a84` (2026-11-19, merged in as `a3dad815f`) until then.
