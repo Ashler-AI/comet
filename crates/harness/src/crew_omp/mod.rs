@@ -285,6 +285,14 @@ impl OmpHarness {
         // The relay's token reaches OMP only as the gateway's own.
         cmd.env_remove(crate::crew_inference::TOKEN_ENV).env_remove(PI_CONFIG_FILES);
         self.rpc_mode(&mut cmd);
+        if let Some(instructions) = request
+            .system_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            cmd.args(["--append-system-prompt", instructions]);
+        }
         if let Some(journal) = resume {
             cmd.arg("--resume").arg(journal);
         }
@@ -450,7 +458,11 @@ fn thinking_flag(level: ReasoningLevel) -> &'static str {
         ReasoningLevel::Medium => "medium",
         ReasoningLevel::High => "high",
         ReasoningLevel::XHigh => "xhigh",
-        ReasoningLevel::Max | ReasoningLevel::Ultra | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => "max",
+        ReasoningLevel::Max
+        | ReasoningLevel::Ultra
+        | ReasoningLevel::Persistent
+        | ReasoningLevel::Ultracode
+        | ReasoningLevel::Ultrathink => "max",
     }
 }
 
@@ -881,6 +893,8 @@ mod tests {
             code_mode: false,
             zeron_mcp_only: false,
             env: Default::default(),
+            system_instructions: None,
+            disable_native_subagents: false,
         }
     }
 
@@ -1036,12 +1050,14 @@ mod tests {
         let scratch = crate::scratch::ScratchDir::new("omp-test").unwrap();
         let mut run = request(Some("anthropic/claude-sonnet-5-5"));
         run.reasoning = Some(ReasoningLevel::Ultrathink);
+        run.system_instructions = Some("Use the zeron CLI for chat tools.".into());
         assert!(managed(&run).unwrap().is_none());
         let resume = scratch.path().join("journal.jsonl");
         let cmd = harness.run_command(Path::new("omp"), &run, Some(&resume), None, &scratch).unwrap();
         let argv = args(&cmd);
         assert_eq!(after(&argv, "--model"), ["anthropic/claude-sonnet-5-5"]);
         assert_eq!(after(&argv, "--thinking"), ["max"]);
+        assert_eq!(after(&argv, "--append-system-prompt"), ["Use the zeron CLI for chat tools."]);
         assert_eq!(after(&argv, "--resume"), [resume.to_str().unwrap()]);
         assert!(after(&argv, "--extension").is_empty());
         let overlay = std::fs::read_to_string(after(&argv, "--config").last().unwrap()).unwrap();
@@ -1051,6 +1067,7 @@ mod tests {
         // OMP's own default model: no `--model` at all.
         let cmd = harness.run_command(Path::new("omp"), &request(Some("default")), None, None, &scratch).unwrap();
         assert!(after(&args(&cmd), "--model").is_empty());
+        assert!(after(&args(&cmd), "--append-system-prompt").is_empty());
     }
 
     #[test]
@@ -1096,6 +1113,7 @@ mod tests {
     #[test]
     fn thinking_levels_and_versions_read_as_omp_s() {
         assert_eq!(thinking_flag(ReasoningLevel::XHigh), "xhigh");
+        assert_eq!(thinking_flag(ReasoningLevel::Persistent), "max");
         assert_eq!(thinking_flag(ReasoningLevel::Ultracode), "max");
         assert_eq!(parse_version("omp/18.22.1\n"), Some(semver::Version::new(18, 22, 1)));
         assert_eq!(parse_version("omp v17.2.9"), Some(MIN_OMP_VERSION));

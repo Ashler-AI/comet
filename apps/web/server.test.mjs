@@ -322,6 +322,20 @@ test('a Claude Code or Codex sandbox chat opens, lists its own models and runs o
   }
 });
 
+test('only a Codex model offering Persistent can start a persistent turn', async t => {
+  const f = await fixture(t, true, profile, 'codex');
+  const send = { ...message, model: 'gpt-6.3-astra', reasoning: 'persistent' };
+  f.viewport.models.push({ id: send.model, reasoningLevels: ['high', 'persistent'] });
+  assert.equal((await f.post('/api/message', send)).status, 202);
+  assert.equal(f.commands.get('crew-web:1:request-a').payload.request.reasoning, 'persistent');
+  assert.equal((await f.post('/api/message', { ...send, requestId: 'other', model: AGENT_MODEL.codex })).status, 400);
+  assert.equal(f.commands.size, 1);
+
+  const omp = await fixture(t);
+  assert.equal((await omp.post('/api/message', { ...message, reasoning: 'persistent' })).status, 400);
+  assert.equal(omp.commands.size, 0);
+});
+
 test('an OMP chat still needs its Scaffold route authorized for the model it sends', async t => {
   const f = await fixture(t);
   assert.equal((await (await f.get('/api/session')).json()).session.harness, 'omp');

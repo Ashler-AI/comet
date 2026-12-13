@@ -1,4 +1,4 @@
-# Crew: zgx's zgx-desktop at 7a8d5a4298c6, with macOS multi-display popup
+# Crew: zgx's zgx-desktop at 72036e0f9f52, with macOS multi-display popup
 # bounds clipping and window-move/zoom popup tracking (CREW.md). Its
 # workspace's fields written out; sibling zgx crates come from the same commit
 # by git, as the rest of zgx.
@@ -69,16 +69,16 @@ mimalloc = ["dep:mimalloc"]
 audio = ["dep:zgx-audio", "zgx-audio/device"]
 
 [dependencies]
-zgx = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", default-features = false }
-zgx-terminal = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", optional = true }
-zgx-audio = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", optional = true }
+zgx = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", default-features = false }
+zgx-terminal = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", optional = true }
+zgx-audio = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
-zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", default-features = false }
+zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", default-features = false }
 winit = "0.30.13"
 softbuffer = "0.4.8"
 fontdue = "0.9.3"
-cosmic-text = { package = "zgx-cosmic-text", version = "0.19.14", git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a" }
-arboard = { package = "zgx-arboard", version = "3.6.2", git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", default-features = false, features = ["image-data"] }
+cosmic-text = { package = "zgx-cosmic-text", version = "0.19.14", git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c" }
+arboard = { package = "zgx-arboard", version = "3.6.2", git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", default-features = false, features = ["image-data"] }
 accesskit = "0.24.1"
 # The adapters' (through accesskit_winit), named for its `links` metadata:
 # with the repository's (vendor/accesskit_consumer) a field's error message
@@ -123,7 +123,7 @@ webview2-com = { version = "0.39", optional = true }
 # A drag handed to Windows (src/native_drag.rs) is a COM drop source.
 windows-core = "0.62"
 # Popup windows draw into DirectComposition visuals (src/popup_window/win32.rs).
-zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", default-features = false, features = ["composition"] }
+zgx-gpu = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", default-features = false, features = ["composition"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "=0.18.0", default-features = false }
@@ -132,7 +132,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSObject", "NSString", "NSURL", "NSAppleEventManager", "NSAppleEventDescriptor", "objc2-core-services", "NSDictionary", "NSError", "NSURLRequest", "NSUUID", "NSKeyValueObserving", "NSValue", "NSData", "NSJSONSerialization", "NSGeometry", "objc2-core-foundation", "NSAttributedString", "NSRange", "NSURLResponse", "NSNotification", "NSOperation", "block2", "NSOrthography", "NSTextCheckingResult", "NSLocale", "NSBundle", "NSProgress"] }
 # System notifications (src/notify.rs).
 objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNNotification", "UNNotificationResponse"] }
-zgx-ghostty-sys = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", optional = true }
+zgx-ghostty-sys = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", optional = true }
 libc = { version = "0.2", optional = true }
 # Native views over zgx (src/native_host): web pages, clipping masks, backdrops.
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKBackForwardList", "WKBackForwardListItem", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKNavigationResponse", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKUserContentController", "WKUserScript", "WKScriptMessageHandler", "WKScriptMessage", "WKUIDelegate", "WKWindowFeatures", "WKFrameInfo", "WKSecurityOrigin", "WKPreferences", "WKURLSchemeHandler", "WKURLSchemeTask", "WKOpenPanelParameters", "WKFindConfiguration", "WKFindResult", "WKDownload", "WKDownloadDelegate"] }
@@ -145,10 +145,10 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 
 [build-dependencies]
 # `terminal-bundle`: compiles the terminal example's scripts (build.rs).
-zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a", version = "0.1.10", optional = true }
+zgx-script = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", version = "0.1.10", optional = true }
 
 [dev-dependencies]
-zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "7a8d5a4298c6c4ca7b47f922a18ddab563158c9a" }
+zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c" }
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

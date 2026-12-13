@@ -7,7 +7,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
-        // Before launch finishes, so a tap that launched the app is delivered.
         UNUserNotificationCenter.current().delegate = PushNotifications.shared
         // Before any scene connects.
         LegacySceneRepair.install()

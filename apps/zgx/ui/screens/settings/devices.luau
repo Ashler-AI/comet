@@ -1,20 +1,5 @@
--- Settings → Devices: the computers your sessions sync across, the
--- shipping app's Devices (crates/ui settings/devices.rs): this one first,
--- each with its system, the Zeron it runs, and whether it's there now or
--- when it last was. Each row's ⋯ renames it in place (every device then
--- shows the name) and removes another one from your account: gone from the
--- list everywhere and never dialed again, its sessions and projects kept
--- (the engine's `removeDevice`). Not this device (its own Zeron writes it
--- back as it starts), and not one online now (its Zeron is running, maybe
--- with sessions working, and they'd drop out from under it): Remove says
--- why instead. Cloud's machines aren't listed (they come and go with their
 -- sessions). Crew: an away devbox's ⋯ wakes it (the engine's `WakeDevice`,
 -- with this Mac's Boat or Namespace sign-in), saying when it's up or why not.
---
--- The list is the engine's (account/sessions `now.devices`), a keyed
--- `Settings.Each`, so a device coming online, renamed, or arriving changes
--- its row alone. Before the engine answers, skeleton rows hold its place;
--- with no engine, a callout says so.
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -44,14 +29,11 @@ local PLATFORMS: { [string]: string } = {
 	android = "Android",
 }
 
--- What the line under a device's name says: its system, its Zeron, and
--- whether it's there (in the locale shown: read where it's drawn).
 function M.describe(d: sessions.Device, now: number): string
 	local parts = { PLATFORMS[d.platform] or d.platform }
 	if d.version then
 		table.insert(parts, `v{d.version}`)
 	end
-	-- (This device says so in its badge, as the gallery's device rows do.)
 	if d.here then
 		return table.concat(parts, " · ")
 	elseif d.online then
@@ -65,18 +47,12 @@ function M.describe(d: sessions.Device, now: number): string
 end
 
 
--- Renaming: which device (its id; "" none) and the name being typed.
--- Removing: which one is asked about, and whether that's on its way.
 local renaming = ui.state("settings_device_renaming", "")
 local new_name = ui.state("settings_device_name", "")
 local removing = ui.state("settings_device_removing", "")
--- (Its name as it was asked about: the dialog keeps it while it leaves, the
--- device gone by then.)
 local removing_name = ui.state("settings_device_removing_name", "")
 local removing_open = ui.state("settings_device_removing_open", false)
 local removing_busy = ui.state("settings_device_removing_busy", false)
--- Names saved and not yet back from the engine, by device: shown meanwhile,
--- so a rename never flickers back to the old name.
 local pending = ui.state("settings_device_pending_names", {} :: { [string]: string })
 
 local function device(id: string): sessions.Device?
@@ -100,7 +76,6 @@ local function set_pending(id: string, name: string?)
 	pending:set_key(id, name)
 end
 
--- What the engine sends back settles a pending name.
 ui.effect(function()
 	local waiting = pending:get()
 	for id, name in waiting do
@@ -111,7 +86,6 @@ ui.effect(function()
 	end
 end)
 
--- Why a change didn't go, in words (an outcome word from the host).
 local function why(err: any): string
 	local word = if type(err) == "string" then err elseif type(err) == "table" or type(err) == "userdata" then err.message else nil
 	if word == "offline" then
@@ -181,20 +155,11 @@ local function remove()
 	end)
 end
 
--- A device's glyph, by its system (Settings' pages draw devices with it).
 function M.icon(platform: string): any
 	return if platform == "linux" then "remote-server" elseif platform == "ios" or platform == "android" then "smartphone" else "laptop"
 end
 local icon_of = M.icon
 
--- Which computer a per-device page shows (Providers, Plugins): a choice at
--- its title's end once there's more than this one, this one first, one
--- that's away saying so. `shown` is the device shown (nil: this one);
--- choosing one calls `choose` with its id. Built once: its options follow
--- the devices as they come, go and are renamed, and the choice follows
--- `shown`.
--- (`extra`: more choices after the computers, each `{ value, label, icon }`:
--- Providers' Cloud, whose accounts every Cloud machine uses.)
 function M.picker(shown: () -> string?, choose: (id: string) -> (), extra: (() -> { any })?): Node
 	local function computers(): { sessions.Device }
 		return sessions.computers(sessions.devices:get(), true)
@@ -248,12 +213,8 @@ function M.picker(shown: () -> string?, choose: (id: string) -> (), extra: (() -
 	)
 end
 
--- The page's clock, which ticks the "last seen" lines over once a minute
--- while the page shows (M.view makes it; its rows read it).
 local clock: State<number> = ui.state("settings_devices_clock", 0)
 
--- A device's row: its name (a field in its place while renaming), its
--- system and whether it's there, and its ⋯.
 local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Device>): Node
 	local id = d:peek().id
 	local menu_open = ui.use_state(false)
@@ -261,7 +222,6 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 	local function editing(): boolean
 		return renaming:get() == id
 	end
-	-- (Back on the ⋯ once a rename is done, so the keyboard carries on.)
 	local function refocus()
 		ui.after(0, function()
 			local el = trigger:peek()
@@ -307,7 +267,6 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 			wake(id, name_of(d:peek()))
 		end,
 	}
-	-- (Online now: there, saying why it can't go yet.)
 	local remove_later = Menu.Row {
 		icon = "trash-bin-minimalistic",
 		label = locale.s("settings.devices.remove"),
@@ -330,7 +289,6 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 				end,
 			},
 		},
-		-- (Never this device: its own Zeron writes it back as it starts.)
 		if d:peek().here
 			then nil
 			else ui.column {
@@ -381,8 +339,6 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 	}
 end
 
--- What the list shows: the devices, or (none yet) whether they're on their
--- way, there's no engine to ask, or there are none.
 local function list_kind(list: State<{ sessions.Device }>): string
 	if #list:get() > 0 then
 		return "devices"
@@ -413,8 +369,6 @@ function M.view(): Node
 						return list_kind(list)
 					end, function(kind: string): Node
 						if kind == "loading" then
-							-- (Said, not only drawn: the bars are hidden from assistive
-							-- technology.)
 							return ui.column {
 								w_full = true,
 								label = ui.t("common.loading"),

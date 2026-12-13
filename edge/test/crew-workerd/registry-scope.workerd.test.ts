@@ -1,5 +1,7 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { decodeDeviceFrame, encodeDeviceFrame } from "../../src/device-room";
+import { enqueueNudge, pendingNudges } from "../../src/device-nudges";
 import { AUTHORITY_HEADER, requestAuthority, trustedRequest, type SocketAuthority } from "../../src/crew/authority";
 import { authenticateDeviceToken } from "../../src/crew/auth-routes";
 import { AUTH_USER_HEADER, type Env } from "../../src/env";
@@ -181,6 +183,46 @@ async function issuedHost(): Promise<SocketAuthority> {
   expect(identity).toBeDefined();
   return requestAuthority(trustedRequest(new Request("https://registry/", { headers: { authorization: `Bearer ${accessToken}` } }), identity!))!;
 }
+
+it("replays only the bound session's wake and keeps checking the grant after its ACK", async () => {
+  const bound = await issuedHost();
+  const stub = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(crypto.randomUUID()));
+  await runInDurableObject(stub, (_room, state) => {
+    enqueueNudge(state.storage.sql, "two", "unrelated");
+    enqueueNudge(state.storage.sql, "one", "bound");
+  });
+  const response = await stub.fetch("https://device/ws?role=host&nudgeAck=1", {
+    headers: { ...headers(bound), upgrade: "websocket" },
+  });
+  const ws = response.webSocket!;
+  ws.accept();
+  ws.binaryType = "arraybuffer";
+  const wakes: string[] = [];
+  ws.addEventListener("message", event => {
+    const frame = decodeDeviceFrame(new Uint8Array(event.data as ArrayBuffer));
+    wakes.push(JSON.parse(new TextDecoder().decode(frame.payload)).chatId);
+  });
+  try {
+    await expect.poll(() => wakes.length).toBe(1);
+    expect(wakes).toEqual(["one"]);
+    const deadline = await runInDurableObject(stub, (_room, state) => state.storage.getAlarm());
+    expect(deadline).not.toBeNull();
+    expect(deadline!).toBeLessThanOrEqual(Date.now() + 5_000);
+    const ack = (chatId: string, token: string) => ws.send(encodeDeviceFrame(
+      { s: chatId, k: "nudgeAck" }, new TextEncoder().encode(JSON.stringify({ chatId, token }))
+    ));
+    ack("two", "unrelated");
+    ack("one", "bound");
+    await expect.poll(() => runInDurableObject(stub, (_room, state) =>
+      pendingNudges(state.storage.sql).map(n => n.chat_id)
+    )).toEqual(["two"]);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await runInDurableObject(stub, (_room, state) => state.storage.getAlarm())).not.toBeNull();
+    expect(wakes).toEqual(["one"]);
+  } finally {
+    ws.close();
+  }
+});
 
 function nextFrame(ws: WebSocket, kind: string): Promise<Record<string, unknown>> {
   const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();

@@ -33,7 +33,8 @@ function fixture(env: Partial<Env> = {}) {
   databases.push(db);
   const sql = {
     exec(query: string, ...args: unknown[]) {
-      return db.prepare(query).all(...args.map(value => value instanceof ArrayBuffer ? new Uint8Array(value) : value) as SQLInputValue[]);
+      const rows = db.prepare(query).all(...args.map(value => value instanceof ArrayBuffer ? new Uint8Array(value) : value) as SQLInputValue[]);
+      return Object.assign(rows, { toArray: () => [...rows] });
     },
   } as unknown as SqlStorage;
   // Real SQLite and production appendRow; only the DO host/alarm surface is adapted.
@@ -41,6 +42,17 @@ function fixture(env: Partial<Env> = {}) {
     storage: {
       sql,
       transaction: <T>(work: () => Promise<T>) => work(),
+      transactionSync<T>(work: () => T) {
+        db.exec("BEGIN");
+        try {
+          const result = work();
+          db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      },
       getAlarm: async () => null,
       setAlarm: async () => {},
     },
