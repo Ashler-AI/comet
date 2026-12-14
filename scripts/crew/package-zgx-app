@@ -130,6 +130,12 @@ cargo_build --manifest-path "$root/apps/zgx/Cargo.toml" --config "$root/apps/zgx
 engine="$target/$profile/zeron-engine"
 interface="$target/zgx/$profile/zeron-zgx"
 [[ -x "$engine" && -x "$interface" ]] || die "the build left no $engine or $interface"
+engine_version_out="$("$engine" --version)"
+[[ "$engine_version_out" == "zeron-engine $version" ]] ||
+  die "$engine reported '$engine_version_out', expected 'zeron-engine $version'"
+engine_builtins_digest="$("$engine" --builtin-plugins-digest | tr -d '\r\n')"
+[[ "$engine_builtins_digest" =~ ^[0-9a-f]{64}$ ]] ||
+  die "$engine didn't report a valid --builtin-plugins-digest (got '$engine_builtins_digest')"
 
 # What it was built from (the engine's own build id can name an older commit:
 # crates/engine/build.rs reads git only when it changes).
@@ -165,11 +171,94 @@ plutil -lint "$plist" >/dev/null
 # and not Zeron's member-card scenes (a Crew account has no member's card).
 rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
   "$root/apps/zgx/ui/" "$app/Contents/Resources/ui/"
-rsync -a --exclude '.zgx/' --exclude '.DS_Store' --exclude '/parallax-scenes/' \
+# Exclude all dot-named files and directories in built-in plugins to match
+# runtime plugin hashing/snapshot inspection (`crates/engine/src/plugins/files.rs`).
+rsync -a --exclude '.*' --exclude '/parallax-scenes/' \
   "$root/apps/zgx/plugins-builtin/" "$app/Contents/Resources/plugins-builtin/"
 for dir in "$app/Contents/Resources/plugins-builtin/"*/; do
   cp "$root/apps/zgx/plugins-sdk/zeron.luau" "$dir/zeron.luau"
 done
+python3 - "$app/Contents/Resources" "$version" "$engine_builtins_digest" <<'PY'
+import hashlib, json, os, struct, sys
+
+res_root, engine_version, expected_digest = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+def walk_files(base: str, *, reject_dots: bool) -> dict[str, str]:
+    files = {}
+    for root, dirs, names in os.walk(base, followlinks=False):
+        for entry in list(dirs) + list(names):
+            full = os.path.join(root, entry)
+            if os.path.islink(full):
+                raise SystemExit(f"unexpected symlink in packaged resources: {full}")
+            if reject_dots and entry.startswith("."):
+                raise SystemExit(f"unexpected hidden entry in plugins-builtin: {full}")
+        for name in names:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, base).replace(os.sep, "/")
+            files[rel] = sha256_file(full)
+    return {k: files[k] for k in sorted(files.keys(), key=lambda s: s.encode("utf-8"))}
+
+ui_sha = walk_files(os.path.join(res_root, "ui"), reject_dots=False)
+if not ui_sha:
+    raise SystemExit("packaged ui/ directory is empty")
+
+builtins_dir = os.path.join(res_root, "plugins-builtin")
+builtins: dict[str, list[str]] = {}
+builtins_sha: dict[str, dict[str, str]] = {}
+for entry in sorted(os.listdir(builtins_dir), key=lambda s: s.encode("utf-8")):
+    full = os.path.join(builtins_dir, entry)
+    if os.path.islink(full):
+        raise SystemExit(f"unexpected symlink in plugins-builtin: {full}")
+    if entry.startswith(".") or not os.path.isdir(full):
+        raise SystemExit(f"unexpected entry in plugins-builtin: {full}")
+    plugin_sha = walk_files(full, reject_dots=True)
+    if not plugin_sha:
+        raise SystemExit(f"built-in plugin directory is empty: {full}")
+    builtins[entry] = list(plugin_sha.keys())
+    builtins_sha[entry] = plugin_sha
+
+if not builtins:
+    raise SystemExit("packaged plugins-builtin/ directory has no plugins")
+
+manifest = {
+    "engine_version": engine_version,
+    "ui": list(ui_sha.keys()),
+    "ui_sha256": ui_sha,
+    "builtins": builtins,
+    "builtins_sha256": builtins_sha,
+}
+manifest_path = os.path.join(res_root, "package-manifest.json")
+with open(manifest_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+
+h = hashlib.sha256()
+h.update(b"zeron-builtins-v1\n")
+for plugin_id in sorted(builtins_sha.keys(), key=lambda s: s.encode("utf-8")):
+    pid_b = plugin_id.encode("utf-8")
+    for rel_path in sorted(builtins_sha[plugin_id].keys(), key=lambda s: s.encode("utf-8")):
+        rel_b = rel_path.encode("utf-8")
+        dig_b = builtins_sha[plugin_id][rel_path].lower().encode("utf-8")
+        h.update(struct.pack("<Q", len(pid_b)))
+        h.update(pid_b)
+        h.update(struct.pack("<Q", len(rel_b)))
+        h.update(rel_b)
+        h.update(struct.pack("<Q", len(dig_b)))
+        h.update(dig_b)
+staged_digest = h.hexdigest()
+if staged_digest != expected_digest:
+    raise SystemExit(
+        f"built-in plugins digest mismatch: engine embeds {expected_digest}, "
+        f"but staged package-manifest.json hashes to {staged_digest}"
+    )
+PY
 mkdir -p "$app/Contents/Resources/licenses/fonts"
 cp "$root/assets/fonts/licenses/"* "$root/apps/zgx/fonts/"*-OFL.txt "$app/Contents/Resources/licenses/fonts/"
 cp "$root/THIRD_PARTY_NOTICES.md" "$root/LICENSE" "$app/Contents/Resources/licenses/"
@@ -189,6 +278,7 @@ fi
 codesign "${sign[@]}" --identifier "$BUNDLE_ID.engine" "$app/Contents/MacOS/zeron-engine"
 codesign "${sign[@]}" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+"$app/Contents/MacOS/zeron" --verify-package
 
 # Notarized and stapled, then zipped to hand out (as scripts/package-macos.sh
 # notarizes Crew's: accepted, or the build fails).

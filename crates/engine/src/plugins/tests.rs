@@ -1648,10 +1648,17 @@ fn repo_builtins_snapshot() -> &'static RepoBuiltinsSnapshot {
         let sdk_bytes = std::fs::read(repo_root.join("apps/zgx/plugins-sdk/zeron.luau")).unwrap();
         let mut by_plugin: std::collections::BTreeMap<String, Vec<(String, Vec<u8>, String)>> =
             std::collections::BTreeMap::new();
+        let exclude_parallax = matches!(
+            option_env!("CREW_FLAVOR"),
+            Some("zgx-canary" | "zgx-production")
+        );
         for entry in std::fs::read_dir(&builtins_root).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
             if name.starts_with('.') || !entry.path().is_dir() {
+                continue;
+            }
+            if exclude_parallax && name == "parallax-scenes" {
                 continue;
             }
             let mut files = std::collections::BTreeMap::new();
@@ -1946,6 +1953,30 @@ fn plugins_bundled_builtin_dir_resolves_only_verified_packaged_layouts() {
     );
     assert_eq!(super::bundled_builtin_dir_for(&mac_beta_exe, "macos", "0.3.23-beta.1"), None);
     assert_eq!(super::bundled_builtin_dir_for(&mac_beta_exe, "macos", "0.3.23"), None);
+
+    // Crew macOS .app bundle uses `zeron-engine` beside `zeron`.
+    let crew_bundle = root.join("Crew zgx Canary.app");
+    std::fs::create_dir_all(crew_bundle.join("Contents/MacOS")).unwrap();
+    std::fs::write(crew_bundle.join("Contents/MacOS/zeron"), "").unwrap();
+    let crew_exe = crew_bundle.join("Contents/MacOS/zeron-engine");
+    std::fs::write(&crew_exe, "").unwrap();
+    std::fs::write(
+        crew_bundle.join("Contents/Info.plist"),
+        "<plist><dict><key>ZeronEngineVersion</key><string>0.3.31-zgx.20261214.1</string></dict></plist>",
+    )
+    .unwrap();
+    write_packaged_desktop_resources(
+        &crew_bundle.join("Contents/Resources"),
+        Some("0.3.31-zgx.20261214.1"),
+    );
+    assert_eq!(
+        super::bundled_builtin_dir_for(&crew_exe, "macos", "0.3.31-zgx.20261214.1"),
+        Some(crew_bundle.join("Contents/Resources/plugins-builtin"))
+    );
+    assert_eq!(
+        super::bundled_builtin_dir_for(&crew_exe, "macos", "0.3.31-zgx.20261214.2"),
+        None
+    );
 
     // Valid Linux desktop package with package-manifest.json vs version mismatch vs unversioned
     let linux_pkg = root.join("linux-pkg");

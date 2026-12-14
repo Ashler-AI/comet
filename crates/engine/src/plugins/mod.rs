@@ -291,7 +291,7 @@ fn detect_bundled_install_for(
 ) -> Option<BundledInstallSpec> {
     match os {
         "macos" => {
-            if exe.file_name()?.to_str()? != "Zeron Engine" {
+            if !matches!(exe.file_name()?.to_str()?, "Zeron Engine" | "zeron-engine") {
                 return None;
             }
             let macos = exe.parent()?;

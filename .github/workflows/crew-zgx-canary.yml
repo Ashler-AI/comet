@@ -206,6 +206,8 @@ jobs:
           test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$plist")" = "$CREW_ZGX_URL_SCHEME"
           test "$(plutil -extract CrewSourceCommit raw "$plist")" = "$GITHUB_SHA"
           test ! -e "$app/Contents/Resources/plugins-builtin/parallax-scenes"
+          test -f "$app/Contents/Resources/package-manifest.json"
+          "$app/Contents/MacOS/zeron" --verify-package
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|Runtime)'
           spctl --assess --type execute --verbose=2 "$app"
@@ -251,6 +253,7 @@ jobs:
           codesign --verify --strict --test-requirement "=$(requirement "$CREW_ZGX_BUNDLE_ID.engine")" "$copy/Contents/MacOS/zeron-engine"
           spctl --assess --type execute --ignore-cache --no-cache --verbose=2 "$copy"
           xcrun stapler validate "$copy"
+          "$copy/Contents/MacOS/zeron" --verify-package
           ls -la "$feed"
       - uses: actions/upload-artifact@v4
         with:
