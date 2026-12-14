@@ -38,6 +38,14 @@ fn main() {
     // (Run again only when this script or the packaged built-in plugin inputs
     // change: the build's own time is the executable's, read as it runs.)
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CREW_FLAVOR");
+}
+
+fn is_crew_packaged_flavor() -> bool {
+    matches!(
+        std::env::var("CREW_FLAVOR").ok().as_deref(),
+        Some("zgx-canary" | "zgx-production")
+    )
 }
 
 fn compute_builtin_plugins_metadata(repo_root: &Path) -> Option<(String, String)> {
@@ -48,6 +56,7 @@ fn compute_builtin_plugins_metadata(repo_root: &Path) -> Option<(String, String)
 
     let sdk_bytes = std::fs::read(&sdk_path).ok()?;
     let sdk_sha256 = sha256_hex(&sdk_bytes);
+    let exclude_parallax = is_crew_packaged_flavor();
 
     let mut inventory: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let entries = std::fs::read_dir(&builtins_root).ok()?;
@@ -55,6 +64,9 @@ fn compute_builtin_plugins_metadata(repo_root: &Path) -> Option<(String, String)
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
         if name.starts_with('.') {
+            continue;
+        }
+        if exclude_parallax && name == "parallax-scenes" {
             continue;
         }
         let path = entry.path();
