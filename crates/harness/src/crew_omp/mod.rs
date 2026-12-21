@@ -300,10 +300,12 @@ impl OmpHarness {
             Some(managed) => Some(managed.model.as_str()),
             None => request.model.as_deref().map(str::trim).filter(|model| !model.is_empty() && *model != "default"),
         };
-        // Opus 5.5 runs at medium unless asked otherwise, as in Crew.
+        // Opus 5.5 and the 5.6 models run at medium unless asked otherwise, as in Crew.
         let reasoning = request.reasoning.or_else(|| {
             model
-                .is_some_and(|model| model.rsplit('/').next() == Some("claude-opus-5-5"))
+                .is_some_and(|model| {
+                    matches!(model.rsplit('/').next(), Some("claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-6"))
+                })
                 .then_some(ReasoningLevel::Medium)
         });
         if let Some(level) = reasoning {
@@ -494,7 +496,7 @@ fn model_from_row(row: &Value) -> Option<Model> {
     // Crew's ladder for the models it was tuned on: low through max.
     let max_ladder = matches!(
         id.as_str(),
-        "claude-opus-5-5" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna"
+        "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-6" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-luna"
     );
     let reasoning_levels = row
         .get("thinking")
@@ -955,6 +957,38 @@ mod tests {
         assert_eq!(Provider::for_model(HarnessId::Omp, &models[0].id), Some(Provider::Anthropic));
         assert_eq!(Provider::for_model(HarnessId::Omp, &models[1].id), Some(Provider::Openai));
         assert!(models_from_catalog(b"{}").is_err());
+    }
+
+    /// Opus and Sonnet 5.6 get the ladder and medium default Crew gives Opus
+    /// 5.5; a look-alike id gets neither.
+    #[test]
+    fn the_5_6_models_run_on_crew_s_ladder_at_medium() {
+        let listed = br#"{"models":[
+            {"provider":"anthropic","kind":"chat","id":"claude-opus-5-6","name":"Claude Opus 5.6","thinking":["minimal","low","medium","high","xhigh","max"]},
+            {"provider":"anthropic","kind":"chat","id":"claude-opus-5-60","name":"Not Opus 5.6","thinking":["minimal","low"]},
+            {"provider":"anthropic","kind":"chat","id":"claude-sonnet-5-6","name":"Claude Sonnet 5.6","thinking":["minimal","low","medium","high","xhigh","max"]}
+        ]}"#;
+        let models = models_from_catalog(listed).unwrap();
+        assert_eq!(
+            models[0].reasoning_levels,
+            [ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High, ReasoningLevel::XHigh, ReasoningLevel::Max]
+        );
+        assert_eq!(models[1].reasoning_levels, [ReasoningLevel::Minimal, ReasoningLevel::Low]);
+        assert_eq!(models[2].reasoning_levels, models[0].reasoning_levels);
+        let harness = OmpHarness::new();
+        let scratch = crate::scratch::ScratchDir::new("omp-test").unwrap();
+        let thinking = |model: &str, reasoning: Option<ReasoningLevel>| {
+            let mut run = request(Some(model));
+            run.env = route(Provider::Anthropic);
+            run.reasoning = reasoning;
+            let launch = managed(&run).unwrap().unwrap();
+            let cmd = harness.run_command(Path::new("omp"), &run, None, Some(&launch), &scratch).unwrap();
+            after(&args(&cmd), "--thinking").into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(thinking("claude-opus-5-6", None), ["medium"]);
+        assert_eq!(thinking("claude-opus-5-6", Some(ReasoningLevel::XHigh)), ["xhigh"]);
+        assert_eq!(thinking("claude-sonnet-5-6", None), ["medium"]);
+        assert!(thinking("claude-opus-5-60", None).is_empty());
     }
 
     /// A managed run reaches the relay through the gateway alone: its model
