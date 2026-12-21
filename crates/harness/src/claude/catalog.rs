@@ -141,10 +141,12 @@ pub(crate) fn fallback_models(cli: Option<&str>) -> Vec<Model> {
 const MIN_CLI: &[(&str, &str)] = &[
     ("claude-fable-5-2", "2.1.290"),
     ("claude-fable-5-1", "2.1.257"),
+    ("claude-opus-5-6", "2.1.354"),
     ("claude-opus-5-5", "2.1.280"),
     ("claude-opus-5", "2.1.219"),
     ("claude-opus-4-8", "2.1.154"),
     ("claude-opus-4-7", "2.1.111"),
+    ("claude-sonnet-5-6", "2.1.354"),
     ("claude-sonnet-5-5", "2.1.284"),
     ("claude-haiku-5-5", "2.1.293"),
 ];
@@ -421,6 +423,16 @@ pub fn static_models() -> Vec<Model> {
             FULL_LADDER,
             vec![native_1m_context_window()],
         ),
+        // Claude Code 2.1.354 runs Opus 5.6 fast only on Google Cloud, so no
+        // fast-mode toggle here; Opus 5.5 keeps its own. Opus and Sonnet 5.6
+        // both have a native 1M context.
+        model(
+            "claude-opus-5-6",
+            "Opus 5.6",
+            "Newest Opus, for complex, long-running work",
+            FULL_LADDER,
+            vec![native_1m_context_window()],
+        ),
         model(
             "claude-opus-5-5",
             "Opus 5.5",
@@ -441,6 +453,13 @@ pub fn static_models() -> Vec<Model> {
             "Older generation Opus",
             XHIGH_LADDER,
             vec![toggle("fastMode", "Fast Mode")],
+        ),
+        model(
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "Newest Sonnet, fast and efficient for everyday work",
+            XHIGH_LADDER,
+            vec![native_1m_context_window()],
         ),
         model(
             "claude-sonnet-5-5",
@@ -612,11 +631,13 @@ mod tests {
                 "claude-fable-5-2",
                 "claude-fable-5-1",
                 "claude-fable-5",
+                "claude-opus-5-6",
                 "claude-opus-5-5",
                 "claude-opus-5",
                 "claude-opus-4-8",
                 "claude-opus-4-7",
                 "claude-opus-4-6",
+                "claude-sonnet-5-6",
                 "claude-sonnet-5-5",
                 "claude-sonnet-5",
                 "claude-sonnet-4-6",
@@ -642,6 +663,51 @@ mod tests {
 
     fn ids_of_options(model: &Model) -> Vec<&str> {
         model.options.iter().map(|o| &*o.id).collect()
+    }
+
+    #[test]
+    fn opus_5_6_is_offered_beside_opus_5_5_which_stays_the_default() {
+        let models = static_models();
+        let at = |id: &str| models.iter().position(|m| m.id == id).unwrap();
+        assert_eq!(at("claude-opus-5-6") + 1, at("claude-opus-5-5"));
+        let opus = &models[at("claude-opus-5-6")];
+        assert_eq!(opus.label, "Opus 5.6");
+        assert_eq!(opus.reasoning_levels, FULL_LADDER);
+        // Native 1M context; Claude Code 2.1.354 has no fast mode for it off
+        // Google Cloud.
+        assert_eq!(ids_of_options(opus), ["contextWindow"]);
+        assert_eq!(opus.options[0].default_choice, "1m");
+        assert_eq!(
+            to_effort(Some(ReasoningLevel::XHigh), Some(&opus.id)),
+            Some("xhigh")
+        );
+        let defaults: Vec<_> = models
+            .iter()
+            .filter(|m| m.default)
+            .map(|m| &*m.id)
+            .collect();
+        assert_eq!(defaults, ["claude-opus-5-5"]);
+        assert!(too_old_for("claude-opus-5-6", Some("2.1.353")));
+        assert!(!too_old_for("claude-opus-5-6", Some("2.1.354")));
+    }
+
+    #[test]
+    fn sonnet_5_6_is_offered_above_sonnet_5_5() {
+        let models = static_models();
+        let at = |id: &str| models.iter().position(|m| m.id == id).unwrap();
+        assert_eq!(at("claude-sonnet-5-6") + 1, at("claude-sonnet-5-5"));
+        let sonnet = &models[at("claude-sonnet-5-6")];
+        assert_eq!(sonnet.label, "Sonnet 5.6");
+        assert!(!sonnet.default);
+        assert_eq!(sonnet.reasoning_levels, XHIGH_LADDER);
+        assert_eq!(ids_of_options(sonnet), ["contextWindow"]);
+        assert_eq!(sonnet.options[0].default_choice, "1m");
+        assert_eq!(
+            to_effort(Some(ReasoningLevel::XHigh), Some(&sonnet.id)),
+            Some("xhigh")
+        );
+        assert!(too_old_for("claude-sonnet-5-6", Some("2.1.353")));
+        assert!(!too_old_for("claude-sonnet-5-6", Some("2.1.354")));
     }
 
     #[test]
@@ -765,7 +831,12 @@ mod tests {
             assert!(too_old_for(id, Some(&below)), "{id}");
         }
         let fallback = fallback_models(Some("2.1.285"));
-        for id in ["claude-fable-5-2", "claude-haiku-5-5"] {
+        for id in [
+            "claude-fable-5-2",
+            "claude-haiku-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+        ] {
             assert!(fallback.iter().all(|m| m.id != id), "{id}");
         }
         for id in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"] {
@@ -854,6 +925,8 @@ mod tests {
         assert!(supports_xhigh("claude-fable-5-1"));
         assert!(supports_xhigh("claude-opus-5"));
         assert!(supports_xhigh("claude-opus-5-5"));
+        assert!(supports_xhigh("claude-opus-5-6"));
+        assert!(supports_xhigh("claude-sonnet-5-6"));
         assert!(supports_xhigh("claude-opus-5-5[1m]"));
         assert!(supports_xhigh("claude-opus-4-7-20260101"));
         assert!(!supports_xhigh("claude-opus-4-5"));

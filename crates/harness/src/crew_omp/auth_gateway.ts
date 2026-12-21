@@ -70,12 +70,22 @@ const OPENAI_MODEL_CARD_COSTS = new Map([
   ["gpt-6-luna", { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 }],
 ]);
 
+// Anthropic's published shape for these models: 1M context, 128K output and
+// always-on adaptive thinking (default medium), with base per-million-token
+// rates (cache read and 5-minute cache write).
+const ANTHROPIC_ADAPTIVE_MODELS = new Map([
+  ["claude-opus-5-5", { name: "Opus 5.5", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } }],
+  ["claude-opus-5-6", { name: "Opus 5.6", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 } }],
+  ["claude-sonnet-5-6", { name: "Sonnet 5.6", cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 } }],
+]);
+
 function modelConfig(model: GatewayModel) {
   const id = stripProviderPrefix(model);
-  if (model.owned_by === "anthropic" && id === "claude-opus-5-5") {
+  const adaptive = model.owned_by === "anthropic" ? ANTHROPIC_ADAPTIVE_MODELS.get(id) : undefined;
+  if (adaptive) {
     return {
       id,
-      name: "Opus 5.5",
+      name: adaptive.name,
       reasoning: true,
       thinking: {
         mode: "anthropic-adaptive" as const,
@@ -85,7 +95,7 @@ function modelConfig(model: GatewayModel) {
         prefixBinding: true,
       },
       input: ["text", "image"] as Array<"text" | "image">,
-      cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      cost: adaptive.cost,
       contextWindow: 1_000_000,
       maxTokens: 128_000,
       compat: {

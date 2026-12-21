@@ -336,9 +336,23 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
             ),
             model(
+                "claude-opus-5-6",
+                "Opus 5.6",
+                "Newest Opus, for complex, long-running work",
+                FULL_LADDER,
+                vec![context_window("200k")],
+            ),
+            model(
                 "claude-fable-5-1",
                 "Fable 5.1",
                 "Most intelligent model for building agents",
+                FULL_LADDER,
+                vec![context_window("200k")],
+            ),
+            model(
+                "claude-sonnet-5-6",
+                "Sonnet 5.6",
+                "Newest Sonnet, fast and efficient for everyday work",
                 FULL_LADDER,
                 vec![context_window("200k")],
             ),
